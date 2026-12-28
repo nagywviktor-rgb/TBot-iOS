@@ -6,16 +6,16 @@ pub const FILMPARSER_SOURCE: &str = "不太灵（filmparser.xyz)";
 
 pub const SOURCE_ROUTES: &[(&str, Route)] = &[
     ("AList", Route::Direct),
-    ("Knaben", Route::Proxy),
-    ("Mini4k", Route::Proxy),
-    ("BitSearch API", Route::Proxy),
-    ("BT4G", Route::Proxy),
-    ("LimeTorrents", Route::Proxy),
+    ("Knaben", Route::Direct),
+    ("Mini4k", Route::Direct),
+    ("BitSearch API", Route::Direct),
+    ("BT4G", Route::Direct),
+    ("LimeTorrents", Route::Direct),
     (FILMPARSER_SOURCE, Route::Direct),
-    ("SeedHub", Route::Proxy),
-    ("Torrent Claw (VIP)", Route::Proxy),
-    ("WatchSoMuch", Route::Proxy),
-    ("Torrentela", Route::Proxy),
+    ("SeedHub", Route::Direct),
+    ("Torrent Claw (VIP)", Route::Direct),
+    ("WatchSoMuch", Route::Direct),
+    ("Torrentela", Route::Direct),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -164,7 +164,8 @@ pub fn choose(
                 direct_route()
             }
         }
-        Some(Route::Proxy) => return Transport::Proxy,
+        Some(Route::Proxy) if settings.enabled => return Transport::Proxy,
+        Some(Route::Proxy) => return Transport::Plain,
         Some(Route::Plain) => return Transport::Plain,
         Some(Route::Lan) => {
             if settings.bypass_tun && !loopback {
@@ -193,5 +194,23 @@ pub fn browser_goes_direct(url: &url::Url, lab: bool) -> bool {
         Some(Route::Direct) => true,
         Some(Route::Proxy) => false,
         _ => is_bypass_host(host) || is_prefer_direct_host(host),
+    }
+}
+
+#[test]
+fn phone_sources_do_not_require_a_desktop_proxy() {
+    let settings = ProxySettings {
+        enabled: false,
+        bypass_tun: false,
+        ..Default::default()
+    };
+    for &(name, host) in SOURCE_HOSTS {
+        let url = url::Url::parse(&format!("https://{host}/")).unwrap();
+        for route in [None, Some(Route::Proxy)] {
+            assert_eq!(
+                choose(&url, Some(name), route, &settings, false, || None),
+                Transport::Plain
+            );
+        }
     }
 }
