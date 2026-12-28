@@ -63,10 +63,11 @@ struct EditAccount: View {
                 ForEach(account.rows("fields").indices,id:\.self) { i in
                     let field = account.rows("fields")[i]
                     let key = field.str("key")
+                    let input = Binding<String>(get: { values[key] ?? "" }, set: { values[key] = $0 })
                     if field.str("type") == "password" {
-                        SecureField(field.str("label") + (field["stored"] as? Bool == true ? " (re-enter to save)" : ""),text:$values[key,default:""])
+                        SecureField(field.str("label") + (field["stored"] as? Bool == true ? " (re-enter to save)" : ""),text:input)
                     } else {
-                        TextField(field.str("label"),text:$values[key,default:""])
+                        TextField(field.str("label"),text:input)
                     }
                 }
             } footer: { Text(account.str("description")) }

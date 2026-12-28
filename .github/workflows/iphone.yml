@@ -21,7 +21,7 @@ jobs:
       - name: Check Swift before compiling dependencies
         run: |
           xcodebuild -version
-          xcrun --sdk iphoneos swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -import-objc-header App/Engine.h App/*.swift
+          xcrun --sdk iphoneos swiftc -typecheck -whole-module-optimization -parse-as-library -swift-version 5 -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -import-objc-header App/Engine.h App/*.swift
       - uses: actions/cache/restore@v4
         id: engine
         with:
