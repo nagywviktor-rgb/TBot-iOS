@@ -1,0 +1,47 @@
+name: iPhone
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: iphone
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '26.0'
+      LIBRARY: Engine/target/aarch64-apple-ios/release/libtbot_mobile.a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check Swift before compiling dependencies
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -import-objc-header App/Engine.h App/*.swift
+      - uses: actions/cache/restore@v4
+        id: engine
+        with:
+          path: ${{ env.LIBRARY }}
+          key: iphone-v1-${{ hashFiles('Engine/Cargo.*', 'Engine/src/**') }}
+      - name: Compile on-device engine
+        if: steps.engine.outputs.cache-hit != 'true'
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo build --manifest-path Engine/Cargo.toml --release --locked --target aarch64-apple-ios --lib
+      - uses: actions/cache/save@v4
+        if: steps.engine.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.LIBRARY }}
+          key: ${{ steps.engine.outputs.cache-primary-key }}
+      - name: Package iPhone application
+        run: bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TBot-iOS
+          path: TBot.ipa
+          if-no-files-found: error
+          retention-days: 1

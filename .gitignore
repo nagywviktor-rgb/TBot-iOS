@@ -1,0 +1,11 @@
+**/target/
+*.log
+.env*
+*.db*
+*.ipa
+*.zip
+*.mobileprovision
+*.p12
+.DS_Store
+Payload/
+build/
