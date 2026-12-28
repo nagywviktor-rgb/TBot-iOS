@@ -1,0 +1,33 @@
+use std::ffi::{CStr, CString};
+use tbot_mobile::mobile::{tbot_call, tbot_free, tbot_start};
+
+fn invoke(path: &str, body: &str) -> serde_json::Value {
+    let path = CString::new(path).unwrap();
+    let body = CString::new(body).unwrap();
+    unsafe {
+        let p = tbot_call(path.as_ptr(), body.as_ptr());
+        assert!(!p.is_null());
+        let data = CStr::from_ptr(p).to_bytes().to_vec();
+        tbot_free(p);
+        serde_json::from_slice(&data).unwrap()
+    }
+}
+
+#[test]
+fn private_fields_are_not_returned_to_swift() {
+    let root = std::env::temp_dir().join(format!("bridge-test-{}", rand::random::<u64>()));
+    let path = CString::new(root.to_str().unwrap()).unwrap();
+    assert!(unsafe { tbot_start(path.as_ptr()) });
+    let sentinel = format!("test-{}", rand::random::<u64>());
+    let route = "/api/source-credentials";
+    let save = serde_json::json!({"source":"guangya","values":{"clientID":sentinel}});
+    let result = invoke(route, &save.to_string());
+    assert_eq!(result["value"]["source"]["configured"], true);
+    assert!(!result.to_string().contains(&sentinel));
+    let list = invoke(route, "");
+    assert!(!list.to_string().contains(&sentinel));
+    let clear = invoke(route, r#"{"source":"guangya","values":{}}"#);
+    assert_eq!(clear["value"]["source"]["configured"], false);
+    assert!(invoke("/api/guangya/qr/token", "")["error"].is_string());
+    assert!(invoke("/api/115/delete", "{}")["error"].is_string());
+}
