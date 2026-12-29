@@ -78,13 +78,28 @@ struct PresentationTests {
         precondition(first.deleteBody?.str("parentCid") == "42")
         precondition(first.deleteBody?["confirmed"] as? Bool == true)
         precondition(CloudFile(row,provider:.yun,listing:[:],art:[:]).deleteBody == nil)
-        let art = [first.key:CloudArt(title:"Example",poster:"/art.jpg")]
+        let art = [first.key:CloudArt(title:"Example Official",poster:"/art.jpg")]
         first.posterPath = "/art.jpg"
-        precondition(first.displayName == "Example.2026")
+        precondition(first.displayName == "Example")
         let second = CloudFile(row,provider:.yun,listing:listing,art:art)
-        precondition(second.displayName == "Example" && second.name == first.name)
+        precondition(second.displayName == "Example Official" && second.name == first.name)
         let other = CloudFile(row,provider:.yun,listing:["session":"other"],art:art)
-        precondition(other.displayName == first.name)
+        precondition(other.displayName == "Example" && other.posterPath.isEmpty)
+        let mixed = CloudRelease("示例.The.Example.2026.USA.UHD.Blu-ray.2160p")
+        precondition(mixed.title == "The Example" && mixed.years == ["2026"])
+        let dual = CloudRelease("Sample.2025.2026.2160p.UHD.BluRay.Remux")
+        precondition(dual.title == "Sample" && dual.years == ["2025","2026"])
+        let candidate:Object = ["title":"Sample","year":"2025","mediaType":"movie","posterPath":"/art.jpg"]
+        var remake = candidate
+        remake["year"] = "2026"
+        precondition(dual.fallback([candidate])?.poster == "/art.jpg")
+        precondition(dual.fallback([candidate,remake]) == nil)
+        remake["year"] = "1998"
+        precondition(dual.fallback([remake]) == nil)
+        precondition(CloudRelease("Sample.S01.2160p.WEB-DL").fallback([candidate]) == nil)
+        precondition(CloudRelease("My.Series.S01.2160p.NF.WEB-DL").title == "My Series")
+        precondition(CloudRelease("1917.2019.1080p.mkv").title == "1917")
+        precondition(CloudRelease("My.Archive").title == "My.Archive")
         let files = [1,2].map { n in
             CloudFile(["id":"\(n)","name":"Show.S01E0\(n).mkv","size":1000],provider:.yun,listing:listing,art:[:])
         }

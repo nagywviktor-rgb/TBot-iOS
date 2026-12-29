@@ -4,6 +4,26 @@ import CoreImage.CIFilterBuiltins
 extension CloudFile {
     @MainActor private static var fetching = 0
 
+    func findArtwork() async -> CloudArt? {
+        var params = ["name":name,"item":id,"cloud":provider.rawValue]
+        if folder { params["folder"] = id }
+        if !hash.isEmpty { params["hash"] = hash }
+        let result = try? await Engine.call("/api/115/poster",params)
+        if let result, !artURL(result.str("posterPath")).isEmpty {
+            return CloudArt(title:result.str("title"),poster:result.str("posterPath"))
+        }
+        // Only send a parsed media title to the existing suggestions service.
+        if !Task.isCancelled, release.title != name, release.tv || !release.years.isEmpty,
+           let rows = try? await Engine.call("/api/suggestions",["q":release.title,"envelope":"1"]),
+           let match = release.fallback(rows.rows("results")) {
+            return match
+        }
+        if let result, !result.str("title").isEmpty {
+            return CloudArt(title:result.str("title"),poster:"")
+        }
+        return nil
+    }
+
     @MainActor func fetchSize() async {
         guard size == nil, !sizeFailed, !loadingSize else { return }
         guard folder, !id.isEmpty, !session.isEmpty else { sizeFailed = true; return }
@@ -140,6 +160,9 @@ private struct CloudCard: View {
     @Binding var info: CloudFile?
     @State private var expanded = false
     private var file: CloudFile { group.first }
+    private var placeholder: some View {
+        Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary)
+    }
     private var multiple: Bool { group.files.count > 1 }
     private var sorted: [CloudFile] {
         group.files.sorted { ($0.episode ?? "").localizedStandardCompare($1.episode ?? "") == .orderedAscending }
@@ -152,7 +175,12 @@ private struct CloudCard: View {
                 HStack(spacing:14) {
                     AsyncImage(url:file.posterPath.isEmpty ? nil : URL(string:artURL(file.posterPath,size:"w185"))) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
-                        else { Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary) }
+                        else if phase.error != nil, file.posterPath.hasPrefix("/") {
+                            AsyncImage(url:URL(string:artURL(file.posterPath,size:"w342"))) { retry in
+                                if let image = retry.image { image.resizable().scaledToFill() }
+                                else { placeholder }
+                            }
+                        } else { placeholder }
                     }.frame(width:76,height:112).background(.quaternary).clipShape(.rect(cornerRadius:12))
                     VStack(alignment:.leading,spacing:7) {
                         Text(file.displayName).font(.headline).lineLimit(3)
@@ -199,17 +227,10 @@ private struct CloudCard: View {
         .task(id:ObjectIdentifier(file)) {
             let item = file
             guard item.posterPath.isEmpty else { return }
-            var params = ["name":item.name,"item":item.id,"cloud":item.provider.rawValue]
-            if item.folder { params["folder"] = item.id }
-            if !item.hash.isEmpty { params["hash"] = item.hash }
             do { try await Task.sleep(for:.milliseconds(220)) } catch { return }
-            if let result = try? await Engine.call("/api/115/poster",params) {
-                let art = CloudArt(title:result.str("title"),poster:result.str("posterPath"))
-                if !art.title.isEmpty || !art.poster.isEmpty {
-                    item.posterPath = art.poster
-                    await CloudArtCache.shared.store(art,for:item.key)
-                }
-            }
+            guard let art = await item.findArtwork(), !Task.isCancelled else { return }
+            item.posterPath = art.poster
+            await CloudArtCache.shared.store(art,for:item.key)
         }
     }
     @ViewBuilder private func fileMenu(_ row:CloudFile) -> some View {

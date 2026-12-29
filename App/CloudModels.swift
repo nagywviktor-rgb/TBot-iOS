@@ -9,6 +9,54 @@ enum Provider: String, CaseIterable, Identifiable {
     var base: String { "/api/\(rawValue)/" }
 }
 
+// Derive a stable heading before the first frame. Never rewrite the storage name.
+struct CloudRelease {
+    let title: String
+    let years: [String]
+    let tv: Bool
+
+    private static let marker = try! NSRegularExpression(pattern:
+        #"(?i)(?:[._\s\[(]+)(S\d{1,3}(?:E\d{1,4})?|season[._\s]*\d+|(?:19|20)\d{2}|(?:2160|1080|720)[pi]|4K|UHD|Blu[ .-]?Ray|WEB[ .-]?(?:DL|Rip)|REMUX|HDTV|x26[45])(?=$|[._\s\])\-])"#)
+    init(_ name: String) {
+        let stem = name.replacingOccurrences(of:#"(?i)\.(?:mkv|mp4|m4v|avi|mov|webm|iso|m2ts|ts|wmv)$"#,with:"",options:.regularExpression)
+        let matches = Self.marker.matches(in:stem,range:NSRange(stem.startIndex...,in:stem))
+        let tokens = matches.map { (stem as NSString).substring(with:$0.range(at:1)) }
+        years = tokens.filter { $0.count == 4 && Int($0) != nil }
+        tv = tokens.contains { $0.lowercased().hasPrefix("s") }
+        guard let marker = matches.first, let cut = Range(marker.range,in:stem) else {
+            title = stem.isEmpty ? name : stem
+            return
+        }
+        var base = String(stem[..<cut.lowerBound])
+            .replacingOccurrences(of:#"[._\s]+"#,with:" ",options:.regularExpression)
+            .trimmingCharacters(in:.whitespaces.union(CharacterSet(charactersIn:"-")))
+        // A bilingual release can carry a localized prefix before the original title.
+        if let english = base.range(of:#"^\p{Han}[\p{Han}\s·：:，-]*\s+(?=[A-Za-z])"#,options:.regularExpression) {
+            base.removeSubrange(english)
+        }
+        title = base.isEmpty ? name : base
+    }
+
+    func fallback(_ rows:[Object]) -> CloudArt? {
+        func normalized(_ text:String) -> String {
+            text.lowercased().filter { $0.isLetter || $0.isNumber }
+        }
+        let key = normalized(title)
+        guard !key.isEmpty else { return nil }
+        let matches = rows.filter { row in
+            let kind = row.str("mediaType").isEmpty ? row.str("type") : row.str("mediaType")
+            let show = ["TV Shows","tv"].contains(kind)
+            return (show || (!tv && ["Movies","movie"].contains(kind)))
+                && (years.isEmpty || years.contains(row.str("year")))
+                && normalized(row.str("title")) == key
+        }
+        guard matches.count == 1, let row = matches.first else { return nil }
+        let path = row.str("posterPath").isEmpty ? row.str("poster") : row.str("posterPath")
+        guard path.hasPrefix("/") || path.hasPrefix("https://image.tmdb.org/") else { return nil }
+        return CloudArt(title:row.str("title"),poster:path)
+    }
+}
+
 struct CloudArt: Codable {
     let title: String
     let poster: String
@@ -62,6 +110,7 @@ actor CloudArtCache {
     let parent: String
     let key: String
     let displayName: String
+    let release: CloudRelease
     var posterPath: String
     var size: Int64?
     var sizeFailed = false
@@ -86,13 +135,14 @@ actor CloudArtCache {
         folder = o["isFolder"] as? Bool == true
         size = Int64(o.str("totalSize")) ?? (o["isFolder"] as? Bool == true ? nil : Int64(o.str("size")))
         let raw = o.str("name")
-        var heading = raw
+        let parsed = CloudRelease(raw)
+        release = parsed
+        var heading = parsed.title
         if let range = raw.range(of:#"(?i)(?<![a-z0-9])S\d{1,3}E\d{1,4}(?!\d)"#,options:.regularExpression) {
             let base = String(raw[..<range.lowerBound]).replacingOccurrences(of:#"[._\s]+"#,with:" ",options:.regularExpression)
                 .trimmingCharacters(in:.whitespaces.union(CharacterSet(charactersIn:"-")))
             series = base.isEmpty ? nil : base
             episode = String(raw[range]).uppercased()
-            if !base.isEmpty { heading = base }
         } else { series = nil; episode = nil }
         if let cached, !cached.title.isEmpty { heading = cached.title }
         displayName = heading
