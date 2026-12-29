@@ -65,22 +65,65 @@ struct Title: Identifiable, Hashable, Codable {
     var poster = ""
     var seasons = [Int]()
     var series: Bool { kind == "series" }
-    var image: String { poster.isEmpty ? "https://images.metahub.space/poster/small/\(id)/img" : poster }
-    var subtitle: String { [year,genre,duration].filter { !$0.isEmpty }.joined(separator:"  ·  ") }
-    static let featured = [
-        Title(id:"tt16311594", name:"F1 The Movie",year:"2025",genre:"Drama",duration:"2h 35m",artwork:"https://is1-ssl.mzstatic.com/image/thumb/ZBJu4aifHuc_51WYSqdk4w/640x1138nr.webp",logo:"https://is1-ssl.mzstatic.com/image/thumb/RHO4MKL0MT0Daq-hINei5w/432x162.png"),
-        Title(id:"tt11280740",name:"Severance",kind:"series",year:"2022",genre:"Sci-Fi",artwork:"https://is1-ssl.mzstatic.com/image/thumb/_705uGqVmFkkNIXfLCXHRw/640x1138nr.webp",logo:"https://is1-ssl.mzstatic.com/image/thumb/l9HZvLGoIYC_wGWFjIniIA/500x150.png"),
-        Title(id:"tt15239678",name:"Dune: Part Two",year:"2024",genre:"Sci-Fi",duration:"2h 46m")
-    ]
+    var image: String { poster.isEmpty && id.hasPrefix("tt") ? "https://images.metahub.space/poster/small/\(id)/img" : poster }
+    var tmdbID: Int?
+    var rating: Double?
+    var media: String { series ? "tv" : "movie" }
+    var category: String { series ? "TV Show" : "Movie" }
+    var caption: String { [year,category].filter { !$0.isEmpty }.joined(separator:" · ") }
+    var key: String { tmdbID.map { "\(media):\($0)" } ?? id }
+
+    static func tmdb(_ o: Object) -> Title? {
+        let type = o.str("mediaType").isEmpty ? o.str("type") : o.str("mediaType")
+        guard let n = Int(o.str("id")), n > 0, !o.str("title").isEmpty,
+              ["Movies","TV Shows","movie","tv"].contains(type) else { return nil }
+        let tv = type == "tv" || type == "TV Shows"
+        let count = min(500,Int(o.str("seasonCount")) ?? 0)
+        let genres = (o["genreNames"] as? [String] ?? []).prefix(3).joined(separator:" · ")
+        let minutes = Int(o.str("runtime")) ?? 0
+        return Title(id:"\(tv ? "tv" : "movie"):\(n)", name:o.str("title"),kind:tv ? "series" : "movie",
+                     year:o.str("year"),genre:genres,duration:minutes > 0 ? "\(minutes) min" : "",
+                     overview:o.str("overview"),artwork:artURL(o.str("backdropPath"),size:"w780"),
+                     poster:artURL(o.str("posterPath")).isEmpty ? artURL(o.str("poster")) : artURL(o.str("posterPath")),
+                     seasons:count > 0 ? Array(1...count) : [],tmdbID:n,rating:Double(o.str("rating")))
+    }
     static func parse(_ o: Object) -> Title? {
         let id = o.str("id")
         guard id.range(of:"^tt[0-9]+$",options:.regularExpression) != nil, !o.str("name").isEmpty else { return nil }
         let seasonList = Set(o.rows("videos").compactMap { Int($0.str("season")) }.filter { $0 > 0 })
         let genres = (o["genres"] ?? o["genre"]) as? [String]
-        return Title(id:id,name:o.str("name"),kind:o.str("type"),year:String((o.str("releaseInfo").isEmpty ? o.str("year") : o.str("releaseInfo")).prefix(4)),genre:genres?.first ?? "",duration:o.str("runtime"),overview:o.str("description"),artwork:o.str("background"),logo:o.str("logo"),poster:o.str("poster"),seasons:seasonList.sorted())
+        return Title(id:id,name:o.str("name"),kind:o.str("type"),year:String((o.str("releaseInfo").isEmpty ? o.str("year") : o.str("releaseInfo")).prefix(4)),genre:genres?.first ?? "",duration:o.str("runtime"),overview:o.str("description"),artwork:o.str("background"),logo:o.str("logo"),poster:o.str("poster"),seasons:seasonList.sorted(),tmdbID:Int(o.str("moviedb_id")),rating:Double(o.str("imdbRating")))
     }
 }
+func artURL(_ path:String,size:String = "w500") -> String {
+    if path.hasPrefix("https://image.tmdb.org/") { return path }
+    return path.hasPrefix("/") ? "https://image.tmdb.org/t/p/\(size)\(path)" : ""
+}
 enum Catalog {
+    static func matches(_ query:String) async -> [Title] {
+        if let result = try? await Engine.call("/api/suggestions",["q":query,"envelope":"1"]) {
+            let rows = unique(result.rows("results").compactMap(Title.tmdb))
+            if !rows.isEmpty { return rows }
+        }
+        guard !Task.isCancelled else { return [] }
+        return await fallback(query)
+    }
+    static func unique(_ titles:[Title]) -> [Title] {
+        var seen = Set<String>()
+        return titles.filter { seen.insert($0.key).inserted }
+    }
+    static func fallback(_ query:String) async -> [Title] {
+        async let m = list("movie",query:query)
+        async let s = list("series",query:query)
+        let movies = (try? await m) ?? []
+        let shows = (try? await s) ?? []
+        var titles = [Title]()
+        for i in 0..<max(movies.count,shows.count) {
+            if i < movies.count { titles.append(movies[i]) }
+            if i < shows.count { titles.append(shows[i]) }
+        }
+        return unique(titles)
+    }
     static func read(_ route: String) async throws -> Object {
         guard let url = URL(string:"https://v3-cinemeta.strem.io/" + route + ".json") else { throw Failure("Invalid title.") }
         let (d,r) = try await URLSession.shared.data(for:URLRequest(url:url,timeoutInterval:14))
@@ -94,8 +137,10 @@ enum Catalog {
 }
 
 @Observable @MainActor final class Library {
-    var movies = [Title]()
-    var shows = [Title]()
+    var feed = [Title]()
+    var nextPage: Int?
+    let checks = ReleaseChecks()
+    var likeChange = 0
     var likes = (try? JSONDecoder().decode([Title].self,from:UserDefaults.standard.data(forKey:"likes") ?? Data())) ?? []
     var sources = [String]()
     var disabled = Set(UserDefaults.standard.stringArray(forKey:"disabled") ?? []) {
@@ -114,17 +159,28 @@ enum Catalog {
             await reload()
         } catch { self.error = error.localizedDescription }
     }
-    func reload() async {
+    func reload(page:Int = 1) async {
+        guard !loading else { return }
         loading = true
         defer { loading = false }
-        async let m = Catalog.list("movie")
-        async let s = Catalog.list("series")
-        if let result = try? await m { movies = result }
-        if let result = try? await s { shows = result }
+        let params = ["media":"all","sort":"recommended","page":String(page),"refresh":page == 1 && !feed.isEmpty ? "1" : "0"]
+        if let data = try? await Engine.call("/api/discovery/feed",params) {
+            let rows = data.rows("items").compactMap(Title.tmdb)
+            if !rows.isEmpty || page > 1 {
+                feed = Catalog.unique((page == 1 ? [] : feed) + rows)
+                nextPage = rows.isEmpty ? nil : Int(data.str("nextPage"))
+                return
+            }
+        }
+        if page == 1 {
+            let titles = await Catalog.fallback("")
+            if !titles.isEmpty { feed = titles; nextPage = nil }
+        }
     }
-    func liked(_ t: Title) -> Bool { likes.contains {$0.id == t.id} }
+    func liked(_ t: Title) -> Bool { likes.contains {$0.key == t.key || $0.id == t.id} }
     func toggle(_ t: Title) {
-        if liked(t) { likes.removeAll { $0.id == t.id } } else { likes.insert(t,at:0) }
+        likeChange += 1
+        if liked(t) { likes.removeAll { $0.key == t.key || $0.id == t.id } } else { likes.insert(t,at:0) }
         UserDefaults.standard.set(try? JSONEncoder().encode(likes),forKey:"likes")
     }
 }

@@ -36,11 +36,11 @@ struct SettingsScreen: View {
                     }
                     if !message.isEmpty { Text(message) }
                 } header: { Text("Accounts") } footer: {
-                    Text("Account settings are stored in this app on your iPhone. A TMDB read token enables title translation. Cloud sign-in is on the Cloud tab.")
+                    Text("Account settings are stored in this app on your iPhone. A TMDB read token enables discovery, release checks and title translations. Sign in to storage in Cloud.")
                 }
                 Section {
-                    LabeledContent("TBot",value:"1.0")
-                    Text("Catalog data from Cinemeta. Source searches run on this device.").font(.footnote).foregroundStyle(.secondary)
+                    LabeledContent("TBot",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "–")
+                    Text("Catalog data from TMDB and Cinemeta. Source searches run on this device.").font(.footnote).foregroundStyle(.secondary)
                 }
             }.navigationTitle("Settings").toolbar { Close() }
             .sheet(isPresented:$login) { MiniLogin() }

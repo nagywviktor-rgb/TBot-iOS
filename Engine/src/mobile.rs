@@ -69,6 +69,16 @@ pub fn request(path: &str, body: &str) -> Result<Value, String> {
     }
     let route = path.split('?').next().unwrap_or("");
     let allowed = match route {
+        "/api/discovery/feed" | "/api/suggestions" | "/api/115/poster" => body.is_empty(),
+        "/api/release-check/batch" => !body.is_empty(),
+        rest if rest.starts_with("/api/discovery/title/") => {
+            body.is_empty()
+                && rest["/api/discovery/title/".len()..]
+                    .split_once('/')
+                    .is_some_and(|(kind, id)| {
+                        matches!(kind, "movie" | "tv") && id.parse::<u32>().is_ok_and(|n| n > 0)
+                    })
+        }
         "/api/live-search"
         | "/api/live-search/status"
         | "/api/live-search/cancel"

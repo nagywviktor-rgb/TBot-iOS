@@ -35,6 +35,7 @@ struct Results: View {
     let season: Int
     @State private var searchID = UUID().uuidString
     @State private var releases = [Release]()
+    @State private var filter = ""
     @State private var quality = "All"
     @State private var source = "All"
     @State private var status = [String:String]()
@@ -44,13 +45,15 @@ struct Results: View {
     @State private var error = ""
     @State private var browser = SeedReader()
     private var filtered: [Release] {
-        releases.filter { (quality == "All" || $0.quality == quality) && (source == "All" || $0.source.contains(source)) }
+        releases.filter { (filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) || $0.source.localizedCaseInsensitiveContains(filter)) && (quality == "All" || $0.quality == quality) && (source == "All" || $0.source.contains(source)) }
     }
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     Text(title.name).font(.headline)
+                    if title.id != "query" { ReleaseBadge(title:title) }
+                    if season > 0 { Text("Season \(season)").font(.subheadline).foregroundStyle(.secondary) }
                     Picker("Resolution", selection:$quality) {
                         ForEach(["All","4K","1080p"],id:\.self) { Text($0) }
                     }.pickerStyle(.segmented)
@@ -77,6 +80,11 @@ struct Results: View {
                             Spacer()
                             Button("Save") { selected = row }.buttonStyle(.bordered).buttonBorderShape(.capsule)
                         }.padding(.vertical,3)
+                        .contextMenu {
+                            Button("Save to Cloud",systemImage:"icloud.and.arrow.down") { selected = row }
+                            Button("Copy Release Name",systemImage:"doc.on.doc") { UIPasteboard.general.string = row.name }
+                            Button("Only \(row.source)",systemImage:"line.3.horizontal.decrease.circle") { source = row.source }
+                        }
                     }
                     if !running && filtered.isEmpty {
                         Text("No matching releases. Check the selected sources or try a shorter title.").foregroundStyle(.secondary)
@@ -92,6 +100,9 @@ struct Results: View {
                     } label: { Image(systemName:"line.3.horizontal.decrease") }
                 }
             }
+            .searchable(text:$filter,prompt:"Filter releases")
+            .sensoryFeedback(.selection,trigger:quality)
+            .sensoryFeedback(.selection,trigger:source)
             .sheet(item:$selected) { SaveRelease(release:$0) }
             .task(id:searchID) { await run(searchID) }
             .task { await browser.serve() }
@@ -101,7 +112,7 @@ struct Results: View {
                     Task { _ = try? await Engine.call("/api/live-search/cancel",post:["searchId":id]) }
                 }
             }
-        }.presentationDragIndicator(.visible)
+        }.presentationDetents([.fraction(0.70),.large]).presentationDragIndicator(.visible)
     }
     func update(_ id:String) async {
         guard let value = try? await Engine.call("/api/live-search/status",["searchId":id]),id == searchID else { return }
@@ -111,6 +122,7 @@ struct Results: View {
     func run(_ id: String) async {
         running = true
         releases = []
+        status = [:]
         error = ""
         progress = 0
         defer { running = false }
@@ -121,23 +133,32 @@ struct Results: View {
         else if !title.series && !title.year.isEmpty { term += " (" + title.year + ")" }
         var params = ["query":term,"searchId":id,"category":"All","sources":enabled.joined(separator:",")]
         if title.id != "query" {
-            let pick: Object = ["title":title.name,"mediaType":title.series ? "tv" : "movie","year":title.year]
+            var pick: Object = ["title":title.name,"mediaType":title.series ? "tv" : "movie","year":title.year]
+            if let n = title.tmdbID { pick["id"] = n }
             params["pick"] = pick.json
         }
+        var lookup = params
+        lookup.merge(["source":enabled.joined(separator:","),"order":"DESC","sortBy":"size_bytes","limit":"1000","enrich":"0","allCached":"1"]) { _,n in n }
         let monitor = Task {
+            var ticks = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(1)) } catch { return }
                 await update(id)
+                ticks += 1
+                if ticks % 3 == 0, let data = try? await Engine.call("/api/torrents",lookup),
+                   !Task.isCancelled, running, id == searchID {
+                    releases = data.rows("items").map(Release.init)
+                }
             }
         }
         defer { monitor.cancel() }
         do { try await Engine.call("/api/live-search",params) }
         catch { self.error = error.localizedDescription }
-        guard !Task.isCancelled else { return }
+        monitor.cancel()
+        guard !Task.isCancelled, id == searchID else { return }
         await update(id)
-        params.merge(["source":enabled.joined(separator:","),"order":"DESC","sortBy":"size_bytes","limit":"1000","enrich":"0","allCached":"1"]) { _,n in n }
         do {
-            let data = try await Engine.call("/api/torrents",params)
+            let data = try await Engine.call("/api/torrents",lookup)
             releases = data.rows("items").map(Release.init)
         } catch { self.error = error.localizedDescription }
     }
@@ -182,6 +203,8 @@ struct SaveRelease: View {
                 } catch { message = error.localizedDescription }
             }
         }.presentationDetents([.medium,.large])
+        .sensoryFeedback(.success,trigger:saved)
+        .sensoryFeedback(.error,trigger:message) { _,text in !text.isEmpty && !saved && text != "Link copied." }
     }
     func save(_ p:Provider) async {
         busy = true
@@ -189,7 +212,7 @@ struct SaveRelease: View {
         do {
             let auth = try await Engine.call(p.base+"auth-status")
             let session = auth.str("session")
-            guard !session.isEmpty else { throw Failure("Sign in on the Cloud tab first.") }
+            guard !session.isEmpty else { throw Failure("Sign in to Cloud first.") }
             try await Engine.call(p.base+"offline-add",post:["cloudSession":session,"magnet":link,"title":release.name,"operationId":UUID().uuidString])
             saved = true
             message = "Sent to \(p.name)."
