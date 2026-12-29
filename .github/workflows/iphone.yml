@@ -49,14 +49,16 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            Engine/target/aarch64-apple-ios/release/.fingerprint
             Engine/target/aarch64-apple-ios/release/deps
             Engine/target/aarch64-apple-ios/release/build
+            Engine/target/release/.fingerprint
             Engine/target/release/deps
             Engine/target/release/build
-          key: iphone-cargo-v2-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock', 'Engine/crates/**/Cargo.toml', 'Engine/crates/**/src/**') }}
+          key: iphone-cargo-v3-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock', 'Engine/crates/**/Cargo.toml', 'Engine/crates/**/src/**') }}
           restore-keys: |
-            iphone-cargo-v2-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock') }}-
-            iphone-cargo-v2-${{ runner.arch }}-
+            iphone-cargo-v3-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock') }}-
+            iphone-cargo-v3-${{ runner.arch }}-
       - name: Compile on-device engine
         if: steps.engine.outputs.cache-hit != 'true'
         run: |
@@ -69,8 +71,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            Engine/target/aarch64-apple-ios/release/.fingerprint
             Engine/target/aarch64-apple-ios/release/deps
             Engine/target/aarch64-apple-ios/release/build
+            Engine/target/release/.fingerprint
             Engine/target/release/deps
             Engine/target/release/build
           key: ${{ steps.cargo.outputs.cache-primary-key }}
