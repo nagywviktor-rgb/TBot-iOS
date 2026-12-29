@@ -73,6 +73,16 @@ fn describe_last(state: &State) -> String {
     }
 }
 
+fn allowed_api_target(host: &str, target: &url::Url) -> bool {
+    if !crate::engine::credentials::valid_alist_server(host) {
+        return false;
+    }
+    let base = host.trim_end_matches('/');
+    ["/api/auth/login", "/api/fs/search", "/api/fs/get"]
+        .iter()
+        .any(|path| url::Url::parse(&format!("{base}{path}")).as_ref() == Ok(target))
+}
+
 pub(super) async fn alist_send(engine: &Shared, req: Req) -> CrawlResult<Resp> {
     throw_if_cancelled()?;
     let full = req.full_url();
@@ -81,9 +91,9 @@ pub(super) async fn alist_send(engine: &Shared, req: Req) -> CrawlResult<Resp> {
     guarded(None, async {
         let route = crate::engine::net::Route::Lan;
         let client = if req.method == reqwest::Method::POST {
-            if url.scheme() != "https" {
+            if !allowed_api_target(&super::host(engine), &url) {
                 return Err(
-                    CrawlError::new("AList needs an HTTPS server address.").code("ERR_INVALID_URL")
+                    CrawlError::new("Invalid AList address.").code("ERR_INVALID_URL")
                 );
             }
             engine
@@ -306,5 +316,43 @@ pub(super) async fn alist_request(
                 return Err(err);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_api_target;
+
+    #[test]
+    fn only_configured_alist_api_can_receive_credentials() {
+        let host = "http://example.invalid:5244/base";
+        let allowed = |s: &str| allowed_api_target(host, &url::Url::parse(s).unwrap());
+        for path in ["auth/login", "fs/search", "fs/get"] {
+            assert!(allowed(&format!("{host}/api/{path}")));
+        }
+        for target in [
+            "http://other.invalid:5244/base/api/fs/search",
+            "http://example.invalid/base/api/fs/search",
+            "http://example.invalid:5244/api/fs/search",
+            "http://example.invalid:5244/base/api/fs/delete",
+            "http://example.invalid:5244/base/api/fs/get?x=1",
+            "http://user@example.invalid:5244/base/api/auth/login",
+        ] {
+            assert!(!allowed(target));
+        }
+        let login = url::Url::parse("http://example.invalid/api/auth/login").unwrap();
+        for base in [
+            "https://example.invalid",
+            "ftp://example.invalid",
+            "http:example.invalid",
+            "http:///example.invalid",
+            "http://example.invalid#fragment",
+            "http://example.invalid?query",
+            "http://user:pass@example.invalid",
+        ] {
+            assert!(!allowed_api_target(base, &login));
+        }
+        let secure = url::Url::parse("https://example.invalid/api/auth/login").unwrap();
+        assert!(allowed_api_target("https://example.invalid/", &secure));
     }
 }

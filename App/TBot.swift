@@ -103,6 +103,7 @@ struct Home: View {
 
     // One persistent surface outside the push/pop animation. Its center and the
     // Cloud button stay fixed. Keep the field mounted so UIKit never has to reinsert it during a pop.
+    private let actionBarHeight: CGFloat = 54
     private var actionBar: some View {
         let action = detail.map { library.sourceAction(for:$0) }
         let showingDetail = action != nil
@@ -166,7 +167,7 @@ struct Home: View {
                 .buttonStyle(.plain).glassEffect(.regular.interactive(),in:.circle)
                 .accessibilityLabel("Cloud")
             }
-            .frame(height:54)
+            .frame(height:actionBarHeight)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
     }
@@ -296,7 +297,11 @@ struct Home: View {
                 let action = library.sourceAction(for:Title(id:"query",name:term))
                 Label("\(action) for “\(term)”",systemImage:"magnifyingglass")
             }
-        }.listStyle(.plain).scrollDismissesKeyboard(.immediately)
+        }
+        .listStyle(.plain)
+        // Keep the final direct-search action clear of the floating controls.
+        .contentMargins(.bottom, actionBarHeight + 20, for:.scrollContent)
+        .scrollDismissesKeyboard(.immediately)
     }
     private func highlight(_ name:String) -> AttributedString {
         var label = AttributedString(name)

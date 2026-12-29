@@ -61,6 +61,11 @@ struct EditAccount: View {
     @State private var values = [String:String]()
     @State private var message = ""
     @State private var saving = false
+    @State private var confirmHTTP = false
+    private var usesHTTP: Bool {
+        account.str("id") == "alist" &&
+        values["host"]?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased().hasPrefix("http://") == true
+    }
     @Environment(\.dismiss) var dismiss
     var body: some View {
         Form {
@@ -77,13 +82,25 @@ struct EditAccount: View {
                 }
             } footer: {
                 if account.str("id") == "alist" {
-                    Text("Use the HTTPS address supplied by your AList server. Enter the password again when changing the server or username.")
+                    Text("Use https:// when available. Enter the password again if you change the address or username.")
+                    if usesHTTP {
+                        Text("HTTP sends your AList password, session token and searches without encryption.").foregroundStyle(.orange)
+                    }
                 } else {
                     Text(account.str("description"))
                 }
             }
             if !message.isEmpty { Text(message) }
-            Button("Save") { Task { await save() } }.disabled(saving)
+            Button("Save") {
+                if usesHTTP { confirmHTTP = true }
+                else { Task { await save() } }
+            }.disabled(saving)
+            .alert("Use HTTP for AList?", isPresented:$confirmHTTP) {
+                Button("Cancel",role:.cancel) {}
+                Button("Use HTTP",role:.destructive) { Task { await save() } }
+            } message: {
+                Text("Anyone who can observe this connection could read your AList password, session token and searches. This setting applies only to AList.")
+            }
             if account["configured"] as? Bool == true || account.rows("fields").contains(where:{ $0["stored"] as? Bool == true }) {
                 Button("Clear Account",role:.destructive) { Task { await save(clear:true) } }.disabled(saving)
             }
@@ -93,10 +110,6 @@ struct EditAccount: View {
     }
     func save(clear:Bool = false) async {
         guard !saving else { return }
-        if !clear && account.str("id") == "alist" && values["host"]?.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("https://") != true {
-            message = "Enter a secure HTTPS server address."
-            return
-        }
         saving = true
         defer { saving = false }
         do {

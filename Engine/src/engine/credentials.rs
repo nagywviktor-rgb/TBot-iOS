@@ -110,6 +110,26 @@ fn spec(id: &str) -> Option<&'static SourceSpec> {
     SOURCES.iter().find(|s| s.id == id)
 }
 
+pub(crate) fn valid_alist_server(host: &str) -> bool {
+    let Some((scheme, rest)) = host.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || rest.starts_with('/')
+        || host.contains('\\')
+        || host.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    url::Url::parse(host).is_ok_and(|url| {
+        url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 static EMPTY: Value = Value::String(String::new());
 
 pub fn normalize(id: &str, raw: &Value) -> Result<Map<String, Value>, (StatusCode, String)> {
@@ -154,16 +174,8 @@ pub fn normalize(id: &str, raw: &Value) -> Result<Map<String, Value>, (StatusCod
     }
     if id == "alist" {
         let host = values["host"].as_str().unwrap_or("").to_string();
-        let url = url::Url::parse(&host).map_err(|_| {
-            invalid("Enter a complete AList address, including http:// or https://.")
-        })?;
-        if !matches!(url.scheme(), "http" | "https")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.query().is_some()
-            || url.fragment().is_some()
-        {
-            return Err(invalid("Use an HTTP or HTTPS server address without login details, a query, or a fragment."));
+        if !valid_alist_server(&host) {
+            return Err(invalid("Enter an AList address starting with https:// or http:// without login details, a query, or a fragment."));
         }
         values.insert(
             "host".into(),

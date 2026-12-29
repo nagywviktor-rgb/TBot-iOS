@@ -23,14 +23,13 @@ enum SourceSite: String, CaseIterable, Identifiable {
         }
     }
     func allows(_ url:URL?) -> Bool {
-        guard let url, url.scheme == "https", (url.port ?? 443) == 443,
-              url.user == nil, url.password == nil else { return false }
-        return url.host == host
+        guard let url else { return false }
+        return SourceNavigation.allows(url,host:host,mainFrame:true)
     }
     // Verification widgets can live in HTTPS subframes. Keep top-level navigation on this source.
     func allows(_ action:WKNavigationAction) -> Bool {
         guard let frame = action.targetFrame, let url = action.request.url else { return false }
-        return frame.isMainFrame ? allows(url) : (url.scheme == "https" || url.absoluteString == "about:blank")
+        return SourceNavigation.allows(url,host:host,mainFrame:frame.isMainFrame)
     }
     // Keep cookies inside WebKit. Each source has a separate persistent profile.
     @MainActor private static var stores = [SourceSite:WKWebsiteDataStore]()
@@ -86,12 +85,29 @@ private struct VerificationPage: UIViewRepresentable {
     let term: String
     let home: Bool
     @Binding var failed: Bool
+    @Binding var challenged: Bool
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
         let parent: VerificationPage
         init(_ parent:VerificationPage) { self.parent = parent }
         func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction,
                      decisionHandler:@escaping (WKNavigationActionPolicy) -> Void) {
             decisionHandler(parent.site.allows(action) ? .allow : .cancel)
+        }
+        func webView(_ webView:WKWebView, decidePolicyFor response:WKNavigationResponse,
+                     decisionHandler:@escaping (WKNavigationResponsePolicy) -> Void) {
+            if response.isForMainFrame {
+                guard parent.site.allows(response.response.url) else {
+                    parent.failed = true
+                    decisionHandler(.cancel)
+                    return
+                }
+                let http = response.response as? HTTPURLResponse
+                parent.challenged = http?.value(forHTTPHeaderField:"cf-mitigated")?.lowercased() == "challenge"
+            }
+            decisionHandler(.allow)
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            parent.failed = true
         }
         func webView(_ webView:WKWebView, didFailProvisionalNavigation navigation:WKNavigation!, withError error:Error) {
             if (error as NSError).code != NSURLErrorCancelled { parent.failed = true }
@@ -104,7 +120,8 @@ private struct VerificationPage: UIViewRepresentable {
     func makeUIView(context:Context) -> WKWebView {
         let view = WKWebView(frame:.zero,configuration:site.configuration())
         view.navigationDelegate = context.coordinator
-        view.load(URLRequest(url:home ? URL(string:"https://\(site.host)/")! : site.searchURL(term)))
+        let target = home ? URL(string:"https://\(site.host)/")! : site.searchURL(term)
+        view.load(URLRequest(url:target,cachePolicy:.reloadIgnoringLocalCacheData))
         return view
     }
     func updateUIView(_ view:WKWebView,context:Context) {}
@@ -118,6 +135,7 @@ struct VerificationSheet: View {
     @State private var loadID = UUID()
     @State private var home = false
     @State private var showRecovery = false
+    @State private var challenged = false
     @State private var confirmReset = false
     var body: some View {
         NavigationStack {
@@ -132,7 +150,11 @@ struct VerificationSheet: View {
                     }
                 } else {
                     VStack(spacing:6) {
-                        Text("Complete any verification on this site, then tap Retry.")
+                        if challenged && showRecovery {
+                            Text("Cloudflare is still verifying. Keep the same network and VPN connection. Try the homepage if the check keeps repeating.")
+                        } else {
+                            Text("Complete any verification on this site, then tap Retry.")
+                        }
                         if showRecovery {
                             HStack {
                                 Button("Reload") { loadID = UUID() }
@@ -143,7 +165,7 @@ struct VerificationSheet: View {
                             }
                         }
                     }.font(.subheadline).padding()
-                    VerificationPage(site:site,term:term,home:home,failed:$failed).id(loadID)
+                    VerificationPage(site:site,term:term,home:home,failed:$failed,challenged:$challenged).id(loadID)
                         .task(id:loadID) {
                             showRecovery = false
                             do { try await Task.sleep(for:.seconds(12)) } catch { return }

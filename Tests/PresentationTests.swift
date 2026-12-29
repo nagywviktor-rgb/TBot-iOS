@@ -3,6 +3,17 @@ import Foundation
 @main
 struct PresentationTests {
     static func main() {
+        for frame in ["about:blank", "about:srcdoc", "https://challenges.cloudflare.com/"] {
+            let url = URL(string:frame)!
+            precondition(SourceNavigation.allows(url,host:"sidhub.cc",mainFrame:false))
+            precondition(!SourceNavigation.allows(url,host:"sidhub.cc",mainFrame:true))
+        }
+        precondition(SourceNavigation.allows(URL(string:"https://sidhub.cc/s/test/")!,host:"sidhub.cc",mainFrame:true))
+        for blocked in ["http://sidhub.cc/", "file:///tmp/test", "javascript:void(0)"] {
+            for main in [true,false] {
+                precondition(!SourceNavigation.allows(URL(string:blocked)!,host:"sidhub.cc",mainFrame:main))
+            }
+        }
         precondition(TitleSearchPhase(active:false,term:"",displayedTerm:"") == .home)
         precondition(TitleSearchPhase(active:true,term:"",displayedTerm:"") == .blank)
         precondition(TitleSearchPhase(active:true,term:"S",displayedTerm:"") == .loading)
@@ -60,7 +71,8 @@ struct PresentationTests {
         precondition(SourceReport(["status":"failed","error":"Page timed out"]).state == .timedOut)
         precondition(SourceReport(["status":"failed","found":2,"error":"HTTP 403"]).state == .partial)
         precondition(SourceReport(["status":"failed","error":"Connection failed"]).detail.contains("connect"))
-        precondition(SourceReport(["status":"failed","error":"AList authentication failed on the direct route"]).detail.contains("HTTPS"))
+        precondition(SourceReport(["status":"failed","error":"AList authentication failed on the direct route"]).detail.contains("port"))
+        precondition(SourceReport(["status":"failed","error":"Invalid AList address"]).detail.contains("http://"))
         let outage = SourceReport(["status":"failed","error":"BitSearch unavailable: neither its API nor its website answered in time."])
         precondition(outage.state == .timedOut && outage.detail.contains("BitSearch"))
         precondition(SourceReport(["status":"completed","found":5,"coverage":["partial":true,"reason":"timeout"]]).state == .partial)

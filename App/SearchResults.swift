@@ -1,5 +1,14 @@
 import Foundation
 
+enum SourceNavigation {
+    static func allows(_ url: URL, host: String, mainFrame: Bool) -> Bool {
+        // Turnstile may create inline frames. Never allow them as top-level destinations.
+        if !mainFrame && ["about:blank", "about:srcdoc"].contains(url.absoluteString) { return true }
+        guard url.scheme == "https", url.user == nil, url.password == nil else { return false }
+        return !mainFrame || (url.host == host && (url.port ?? 443) == 443)
+    }
+}
+
 typealias Object = [String: Any]
 extension Dictionary where Key == String, Value == Any {
     func str(_ key: String) -> String {
@@ -181,8 +190,8 @@ struct SourceReport {
         } else if initial == .timedOut || ["timeout","timed out","deadline exceeded","etimedout"].contains(where:{ message.contains($0) }) {
             reason = "The source didn’t respond in time."
             if !found { result = .timedOut }
-        } else if message.contains("alist needs an https") {
-            reason = "Enter the HTTPS address of your AList server."
+        } else if message.contains("invalid alist address") {
+            reason = "Enter the AList server address starting with https:// or http://."
         } else if message.contains("alist search index") {
             reason = "Search isn’t enabled or indexed on this AList server."
         } else if message.contains("alist search failed (code 403)") {
@@ -196,7 +205,7 @@ struct SourceReport {
         } else if message.contains("tls connection failed") || message.contains("secure connection failed") {
             reason = "HTTPS failed. Check whether the port supports HTTPS and has a trusted certificate."
         } else if message.contains("alist authentication failed") && message.contains("direct route") {
-            reason = "Couldn’t connect to AList. Check the server’s HTTPS address and certificate."
+            reason = "Couldn’t connect to AList. Check the server address, port and protocol."
         } else if message.contains("not configured") || source.str("lastErrorKind") == "not_configured" {
             reason = "Set up this source in Settings."
         } else if ["challenge","verification","cloudflare","anti-bot","waf block"].contains(where:{ message.contains($0) }) {

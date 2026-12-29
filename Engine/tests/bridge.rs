@@ -40,12 +40,22 @@ fn private_fields_are_not_returned_to_swift() {
     let unchanged = invoke(route, &entry.to_string());
     assert_eq!(unchanged["value"]["source"]["configured"], true);
     assert!(!unchanged.to_string().contains(&sentinel));
-    for (field, replacement) in [("username", "other"), ("host", "https://other.invalid")] {
+    for (field, replacement) in [
+        ("username", "other"),
+        ("host", "https://other.invalid"),
+        ("host", "http://example.invalid"),
+    ] {
         let mut changed = entry.clone();
         changed["values"][field] = replacement.into();
         assert!(invoke(route, &changed.to_string())["error"].is_string());
     }
     assert!(!invoke(route, "").to_string().contains(&sentinel));
+    entry["values"]["host"] = "http://example.invalid:5244".into();
+    entry["values"]["password"] = sentinel.clone().into();
+    let http = invoke(route, &entry.to_string());
+    assert_eq!(http["value"]["source"]["configured"], true);
+    assert!(!http.to_string().contains(&sentinel));
+    assert!(invoke(route, "").to_string().contains("http://example.invalid:5244"));
     let clear = invoke(route, r#"{"source":"guangya","values":{}}"#);
     assert_eq!(clear["value"]["source"]["configured"], false);
     assert!(invoke("/api/guangya/qr/token", "")["error"].is_string());
