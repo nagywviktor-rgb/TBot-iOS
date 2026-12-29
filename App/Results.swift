@@ -158,7 +158,7 @@ struct Results: View {
                                         Text(report.detail).font(.footnote).foregroundStyle(.secondary)
                                     }
                                     if !running { SessionHint(source:key) }
-                                    if !running && (key == MiniSession.source || [.failed,.partial,.timedOut,.skipped,.stopped].contains(report.state)) {
+                                    if !running && [.failed,.partial,.timedOut,.skipped,.stopped].contains(report.state) {
                                         recoveryButtons(key)
                                     }
                                 }

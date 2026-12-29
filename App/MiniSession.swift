@@ -170,7 +170,8 @@ struct MiniSetup: View {
                 Section {
                     TextField("Username or email",text:$user).textContentType(.username)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("Password",text:$password).textContentType(.password)
+                    TextField("Password",text:$password).textContentType(.password)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
                 } footer: {
                     Text("Use your current Mini4K account. TBot saves these details in Keychain on this iPhone and uses them when a search needs a new session. You may still need to verify in the browser.")
                 }

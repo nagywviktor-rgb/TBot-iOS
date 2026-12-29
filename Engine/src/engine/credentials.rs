@@ -323,12 +323,10 @@ fn describe(engine: &Shared, source: &SourceSpec) -> Value {
         .iter()
         .all(|f| f["required"] == json!(false) || f["value"] != json!(""))
         && fields.iter().any(|f| f["value"] != json!(""));
-    {
-        for field in &mut fields {
-            if field["type"] == "password" {
-                field["stored"] = json!(field["value"] != "");
-                field["value"] = json!("");
-            }
+    // Keep saved values populated so Settings always displays credentials in plain text on-device.
+    for field in &mut fields {
+        if field["type"] == "password" {
+            field["stored"] = json!(field["value"] != "");
         }
     }
     json!({ "id": source.id, "name": source.name, "description": source.description, "fields": fields, "configured": configured })

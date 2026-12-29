@@ -5,7 +5,6 @@ struct SettingsScreen: View {
     @AppStorage("appearance") var appearance = "System"
     @State private var accounts = [Object]()
     @State private var refreshID = UUID()
-    @State private var login = false
     @State private var message = ""
     var body: some View {
         NavigationStack {
@@ -21,9 +20,13 @@ struct SettingsScreen: View {
                     }
                 }
                 Section {
-                    Button { login = true } label: {
-                        LabeledContent("Mini4K",value:MiniSession.needsAttention ? "Check Sign-In" :
-                            (MiniSession.hasLogin ? "Automatic" : "Sign In"))
+                    NavigationLink {
+                        MiniAccountEditor { refreshID = UUID() }
+                    } label: {
+                        HStack {
+                            Text("Mini4K")
+                            if MiniSession.hasLogin { Image(systemName:"checkmark.circle.fill").foregroundStyle(.green) }
+                        }
                     }
                     ForEach(accounts.indices,id:\.self) { index in
                         let account = accounts[index]
@@ -47,7 +50,6 @@ struct SettingsScreen: View {
                     Text("Catalog data from TMDB and Cinemeta. Source searches run on this device.").font(.footnote).foregroundStyle(.secondary)
                 }
             }.navigationTitle("Settings").toolbar { Close() }
-            .tbotSheet(isPresented:$login,onDismiss:{ refreshID = UUID() }) { MiniLogin() }
             .task(id:refreshID) {
                 do { accounts = try await Engine.call("/api/source-credentials").rows("sources") }
                 catch { message = error.localizedDescription }
@@ -55,6 +57,68 @@ struct SettingsScreen: View {
         }
     }
 }
+
+struct MiniAccountEditor: View {
+    var didSave: () -> Void
+    @State private var user = ""
+    @State private var password = ""
+    @State private var message = ""
+    @State private var saving = false
+    @State private var showBrowser = false
+    @State private var task: Task<Void,Never>?
+    @Environment(\.dismiss) var dismiss
+    var body: some View {
+        Form {
+            Section {
+                TextField("Username",text:$user)
+                TextField("Password",text:$password)
+            } footer: {
+                Text("Account used to access Mini4K releases. Saved privately on this iPhone for automatic sign-in.")
+            }
+            if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+            Button("Save") {
+                saving = true
+                message = ""
+                task = Task {
+                    defer { saving = false }
+                    do {
+                        try await MiniSession.enable(user:user.trimmingCharacters(in:.whitespacesAndNewlines),password:password)
+                        guard !Task.isCancelled else { return }
+                        didSave()
+                        dismiss()
+                    } catch { message = error.localizedDescription }
+                }
+            }.disabled(saving || user.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || password.isEmpty)
+            if MiniSession.hasLogin {
+                Button("Clear Account",role:.destructive) {
+                    if MiniSession.forget() {
+                        user = ""
+                        password = ""
+                        didSave()
+                        dismiss()
+                    } else {
+                        message = "Couldn’t clear the saved Mini4K account."
+                    }
+                }.disabled(saving)
+            }
+            Section {
+                Button("Open Mini4K Website") { showBrowser = true }
+            }
+        }.textInputAutocapitalization(.never).autocorrectionDisabled()
+        .navigationTitle("Mini4K").navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if user.isEmpty && password.isEmpty, let saved = MiniAccount.read() {
+                user = saved.user
+                password = saved.password
+            }
+        }
+        .onDisappear { task?.cancel() }
+        .tbotSheet(isPresented:$showBrowser) {
+            MiniLogin(onSaved:{ didSave() })
+        }
+    }
+}
+
 struct EditAccount: View {
     let account: Object
     var didSave: ((Bool) -> Void)? = nil
@@ -74,11 +138,7 @@ struct EditAccount: View {
                     let field = account.rows("fields")[i]
                     let key = field.str("key")
                     let input = Binding<String>(get: { values[key] ?? "" }, set: { values[key] = $0 })
-                    if field.str("type") == "password" {
-                        SecureField(field.str("label") + (field["stored"] as? Bool == true ? " (saved)" : ""),text:input)
-                    } else {
-                        TextField(field.str("label"),text:input)
-                    }
+                    TextField(field.str("label"),text:input)
                 }
             } footer: {
                 if account.str("id") == "alist" {
@@ -113,13 +173,7 @@ struct EditAccount: View {
         saving = true
         defer { saving = false }
         do {
-            var submitted:Object = clear ? [:] : values
-            if !clear {
-                for field in account.rows("fields") where field["stored"] as? Bool == true {
-                    let key = field.str("key")
-                    if values[key] == "" { submitted[key] = NSNull() }
-                }
-            }
+            let submitted:Object = clear ? [:] : values
             try await Engine.call("/api/source-credentials",post:["source":account.str("id"),"values":submitted])
             didSave?(!clear)
             dismiss()
