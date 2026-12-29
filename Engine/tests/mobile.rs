@@ -31,15 +31,38 @@ fn offline_library_and_boundaries() {
         "Unknown operation"
     );
     assert!(request("/api/115/offline-tasks", "").unwrap()["tasks"].is_array());
+    let suggestions = request("/api/suggestions?q=Example&envelope=1", "").unwrap();
+    assert_eq!(suggestions["degraded"], true);
+    assert_eq!(suggestions["reason"], "not-configured");
+    assert!(suggestions["results"].as_array().unwrap().is_empty());
+    for route in [
+        "/api/discovery/feed?media=all&sort=recommended&page=1",
+        "/api/discovery/title/tv/42",
+        "/api/discovery/title/movie/42",
+        "/api/115/poster?name=",
+    ] {
+        let error = request(route, "").expect_err("a new library has no metadata account");
+        assert_ne!(error, "Unknown operation", "{route}");
+    }
+    for invalid in [
+        r#"{"titles":[]}"#,
+        r#"{"titles":[{"mediaType":"movie","id":0}]}"#,
+        r#"{"titles":[{"mediaType":"person","id":42}]}"#,
+    ] {
+        assert!(request("/api/release-check/batch", invalid).is_err());
+    }
     let check = request(
         "/api/release-check/batch",
-        r#"{"titles":[{"id":42,"mediaType":"movie"},{"id":42,"mediaType":"tv"}]}"#,
+        r#"{"titles":[{"id":42,"mediaType":"movie"},{"id":42,"mediaType":"tv"},{"id":42,"mediaType":"movie"}]}"#,
     )
     .unwrap();
     assert_eq!(check["items"].as_array().unwrap().len(), 2);
     for (i, key) in ["movie:42", "tv:42"].iter().enumerate() {
         assert_eq!(check["items"][i]["key"], *key);
-        assert!(check["items"][i]["status"].is_string());
+        assert!(matches!(
+            check["items"][i]["status"].as_str(),
+            Some("checking" | "incomplete")
+        ));
         assert!(check["items"][i].get("tokenDigest").is_none());
     }
     assert!(request("/api/115/delete", "{}").is_err());
