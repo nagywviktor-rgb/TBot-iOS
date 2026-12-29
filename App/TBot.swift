@@ -63,6 +63,8 @@ struct Home: View {
     @State private var likedOnly = false
     private enum Destination: Hashable { case detail(Title), cloud }
     @State private var path: [Destination] = []
+    @AppStorage("cloudProvider") private var provider = Provider.yun
+    @State private var cloud = CloudControls()
     @State private var loadedDetail: Title?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -76,7 +78,7 @@ struct Home: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var phase: TitleSearchPhase {
-        TitleSearchPhase(active:searchPresented || editing,term:term,displayedTerm:displayedTerm)
+        TitleSearchPhase(active:searchPresented || (editing && path.isEmpty),term:term,displayedTerm:displayedTerm)
     }
     private var titles: [Title] { likedOnly ? library.likes : library.feed }
 
@@ -84,14 +86,14 @@ struct Home: View {
         GeometryReader { proxy in
             navigation
                 .safeAreaInset(edge:.bottom,spacing:0) {
-                    if path.last != .cloud {
-                        actionBar
-                            .padding(.horizontal, min(28,proxy.size.width * 0.064))
-                            .padding(.top,8)
-                            .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
-                    }
+                    let margin = min(28,proxy.size.width * 0.064)
+                    actionBar(width:proxy.size.width - 2 * margin)
+                        .padding(.horizontal,margin)
+                        .padding(.top,8)
+                        .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
                 }
         }
+        .onChange(of:path) { _,_ in editing = false }
         .tbotSheet(item:$sources) { Results(title:$0, library:library) }
         .sensoryFeedback(.impact(weight:.light),trigger:sources != nil) { _,open in open }
         .task(id:scenePhase) {
@@ -101,10 +103,12 @@ struct Home: View {
         }
     }
 
-    // One persistent surface outside the push/pop animation. Its center and the
-    // Cloud button stay fixed. Keep the field mounted so UIKit never has to reinsert it during a pop.
+    // One inset and one text field keep the controls anchored during pushes and pops.
     private let actionBarHeight: CGFloat = 54
-    private var actionBar: some View {
+    private var showingCloud: Bool { path.last == .cloud }
+    private var barMotion: Animation? { reduceMotion ? nil : .easeInOut(duration:0.26) }
+
+    private func actionBar(width:CGFloat) -> some View {
         let action = detail.map { library.sourceAction(for:$0) }
         let showingDetail = action != nil
         return GlassEffectContainer(spacing:8) {
@@ -116,23 +120,24 @@ struct Home: View {
                             .font(.body.weight(.medium))
                             .accessibilityHidden(true)
                             .onTapGesture { editing = true }
-                        TextField("Search titles",text:$query)
+                        TextField(showingCloud ? "Search files" : "Search titles",text:showingCloud ? $cloud.filter : $query)
                             .focused($editing).submitLabel(.search)
                             .frame(minHeight:44).contentShape(Rectangle())
                             .onTapGesture { editing = true }
                             .autocorrectionDisabled().onSubmit { editing = false }
                             .onChange(of:editing) { _,active in
-                                if active { searchPresented = true }
+                                if active && path.isEmpty { searchPresented = true }
                             }
-                        if searchPresented || editing || !query.isEmpty {
+                        if showingCloud ? !cloud.filter.isEmpty : (searchPresented || editing || !query.isEmpty) {
                             Button {
+                                if showingCloud { cloud.filter = ""; return }
                                 editing = false
                                 searchPresented = false
                                 query = ""
                             } label: {
                                 Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
                                     .frame(width:44,height:44).contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityLabel("Close search").padding(.trailing,-12)
+                            }.buttonStyle(.plain).accessibilityLabel(showingCloud ? "Clear filter" : "Close search").padding(.trailing,-12)
                         }
                     }
                     .padding(.horizontal,16)
@@ -155,21 +160,63 @@ struct Home: View {
                     .accessibilityHidden(!showingDetail)
                 }
                 .frame(maxWidth:.infinity).frame(height:48)
-                .animation(reduceMotion ? nil : .easeInOut(duration:0.24),value:showingDetail)
+                .animation(barMotion,value:showingDetail)
                 .glassEffect(.regular.interactive(),in:.capsule)
-                Button {
-                    editing = false
-                    path.append(.cloud)
-                } label: {
-                    Image(systemName:"icloud").font(.title3).frame(width:48,height:48)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain).glassEffect(.regular.interactive(),in:.circle)
-                .accessibilityLabel("Cloud")
+                cloudButton(width:width)
             }
+            .animation(barMotion,value:showingCloud)
             .frame(height:actionBarHeight)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
+    }
+
+    private func cloudButton(width:CGFloat) -> some View {
+        let expandedWidth = max(48, min(184, width * 0.45))
+        return ZStack {
+            Button {
+                editing = false
+                cloud = CloudControls()
+                path.append(.cloud)
+            } label: {
+                Image(systemName:"icloud").font(.title3).frame(width:48,height:48)
+                    .contentShape(Circle())
+            }
+            .accessibilityLabel("Cloud")
+            .opacity(showingCloud ? 0 : 1)
+            .allowsHitTesting(!showingCloud)
+            .accessibilityHidden(showingCloud)
+
+            Menu {
+                if cloud.signedIn {
+                    Button(cloud.space ?? "Checking storage…") {}.disabled(true)
+                }
+                Picker("Storage",selection:$provider) {
+                    ForEach(Provider.allCases) { p in Text(p.name).tag(p) }
+                }
+                if !cloud.signedIn {
+                    Button("Sign In",systemImage:"person.crop.circle") { cloud.login = provider }
+                }
+            } label: {
+                HStack(spacing:5) {
+                    Image(systemName:cloud.signedIn ? "checkmark.icloud.fill" : "icloud")
+                        .foregroundStyle(cloud.signedIn ? Color.green : Color.secondary)
+                    Text(provider.name).font(.subheadline.weight(.semibold))
+                        .lineLimit(1).minimumScaleFactor(0.72)
+                    Image(systemName:"chevron.up.chevron.down").font(.caption2.bold())
+                }
+                .padding(.horizontal,10)
+                .frame(width:expandedWidth,height:48)
+                .contentShape(Capsule())
+            }
+            .accessibilityLabel("\(provider.name) Cloud storage")
+            .opacity(showingCloud ? 1 : 0)
+            .allowsHitTesting(showingCloud)
+            .accessibilityHidden(!showingCloud)
+        }
+        .buttonStyle(.plain)
+        .frame(width:showingCloud ? expandedWidth : 48,height:48)
+        .clipShape(Capsule())
+        .glassEffect(.regular.interactive(),in:.capsule)
     }
 
     private var navigation: some View {
@@ -216,7 +263,7 @@ struct Home: View {
                     Detail(title:title) { full in
                         if path.last == .detail(title) { loadedDetail = full }
                     }
-                case .cloud: Cloud()
+                case .cloud: Cloud(provider:$provider,controls:cloud)
                 }
             }
             .tbotSheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }

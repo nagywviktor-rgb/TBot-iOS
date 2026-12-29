@@ -9,6 +9,23 @@ enum Provider: String, CaseIterable, Identifiable {
     var base: String { "/api/\(rawValue)/" }
 }
 
+@Observable final class CloudControls {
+    var filter = ""
+    var login: Provider?
+    var signedIn = false
+    var space: String?
+
+    static func storageLabel(_ response: Object?) -> String {
+        guard let storage = response?["storage"] as? Object,
+              let remaining = Int64(storage.str("remainingBytes")), remaining >= 0,
+              let total = Int64(storage.str("totalBytes")), total > 0, remaining <= total
+        else { return "Storage unavailable" }
+        let free = ByteCountFormatter.string(fromByteCount:remaining,countStyle:.file)
+        let capacity = ByteCountFormatter.string(fromByteCount:total,countStyle:.file)
+        return "\(free) free of \(capacity)"
+    }
+}
+
 // Native counterpart of desktop Cloud's tvPartOf and filenameTvShow.
 struct CloudPart {
     let season: Int

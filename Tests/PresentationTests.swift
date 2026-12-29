@@ -3,6 +3,12 @@ import Foundation
 @main
 struct PresentationTests {
     static func main() {
+        precondition(CloudControls.storageLabel(nil) == "Storage unavailable")
+        precondition(CloudControls.storageLabel(["storage":["remainingBytes":20,"totalBytes":10]]) == "Storage unavailable")
+        for remaining in [0, 1024] {
+            let label = CloudControls.storageLabel(["storage":["remainingBytes":remaining,"totalBytes":2048]])
+            precondition(label.contains(" free of "))
+        }
         for frame in ["about:blank", "about:srcdoc", "https://challenges.cloudflare.com/"] {
             let url = URL(string:frame)!
             precondition(SourceNavigation.allows(url,host:"sidhub.cc",mainFrame:false))

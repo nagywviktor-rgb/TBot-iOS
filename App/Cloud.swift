@@ -75,19 +75,16 @@ extension CloudFile {
 }
 
 struct Cloud: View {
-    @AppStorage("cloudProvider") private var provider = Provider.yun
-    @State private var login: Provider?
-    @State private var history: Provider?
+    @Binding var provider: Provider
+    @Bindable var controls: CloudControls
     @State private var items = [CloudFile]()
     @State private var busy = true
     @State private var message = ""
-    @State private var signedIn = false
-    @State private var filter = ""
     @State private var info: CloudFile?
     @State private var requestID = UUID()
 
     private var groups: [CloudGroup] {
-        let term = filter.trimmingCharacters(in:.whitespacesAndNewlines)
+        let term = controls.filter.trimmingCharacters(in:.whitespacesAndNewlines)
         return CloudGroup.collect(items,filter:term)
     }
 
@@ -107,52 +104,38 @@ struct Cloud: View {
                     Label("Cloud Unavailable",systemImage:"icloud.slash")
                 } description: { Text(message) } actions: {
                     Button("Try Again") { Task { await load(provider) } }
-                    if !signedIn { Button("Sign In to \(provider.name)") { login = provider }.buttonStyle(.glassProminent) }
+                    if !controls.signedIn { Button("Sign In to \(provider.name)") { controls.login = provider }.buttonStyle(.glassProminent) }
                 }
             } else if items.isEmpty {
                 ContentUnavailableView("No Saved Files",systemImage:"icloud",description:Text("Items saved to \(provider.name) will appear here."))
-            } else if groups.isEmpty { ContentUnavailableView.search(text:filter) }
+            } else if groups.isEmpty { ContentUnavailableView.search(text:controls.filter) }
         }
         .navigationTitle("Cloud").navigationBarTitleDisplayMode(.inline)
-        .searchable(text:$filter,prompt:"Search saved files")
+        .scrollDismissesKeyboard(.immediately)
+        .contentMargins(.bottom, 74, for:.scrollContent)
         .toolbar {
             ToolbarItem(placement:.topBarTrailing) {
-                Button("Download History",systemImage:"clock.arrow.circlepath") { history = provider }.disabled(!signedIn)
+                Button { Task { await load(provider) } } label: {
+                    if busy { ProgressView() } else { Image(systemName:"arrow.clockwise") }
+                }.accessibilityLabel("Refresh Cloud").disabled(busy)
             }
-        }
-        .safeAreaInset(edge:.bottom) {
-            GlassEffectContainer {
-                HStack {
-                    Menu {
-                        Picker("Storage",selection:$provider) {
-                            ForEach(Provider.allCases) { p in Text(p.name).tag(p) }
-                        }
-                        if !signedIn { Button("Sign In",systemImage:"person.crop.circle") { login = provider } }
-                    } label: {
-                        HStack {
-                            Image(systemName:signedIn ? "checkmark.icloud.fill" : "icloud")
-                                .foregroundStyle(signedIn ? Color.green : Color.secondary)
-                            Text("\(provider.name) Cloud").font(.headline)
-                            Image(systemName:"chevron.up.chevron.down").font(.caption.bold())
-                        }.frame(minHeight:30)
-                    }.buttonStyle(.glass).buttonBorderShape(.capsule)
-                    Spacer()
-                    Button { Task { await load(provider) } } label: {
-                        if busy { ProgressView() } else { Image(systemName:"arrow.clockwise") }
-                    }.accessibilityLabel("Refresh Cloud").buttonStyle(.glass).buttonBorderShape(.circle).disabled(busy)
-                }.controlSize(.large)
-            }.padding(.horizontal,16).padding(.vertical,9)
         }
         .sensoryFeedback(.selection,trigger:provider)
         .task(id:provider) {
-            filter = ""
+            controls.filter = ""
             items = []
-            signedIn = false
+            controls.signedIn = false
             await load(provider)
         }
         .refreshable { await load(provider) }
-        .tbotSheet(item:$login,onDismiss:{ Task { await load(provider) } }) { CloudLogin(provider:$0) }
-        .tbotSheet(item:$history) { DownloadHistory(provider:$0) }
+        .task(id: controls.signedIn ? requestID : nil) {
+            guard controls.signedIn else { return }
+            let p = provider, current = requestID
+            let response = try? await Engine.call(p.base+"storage")
+            guard !Task.isCancelled, current == requestID, provider == p else { return }
+            controls.space = CloudControls.storageLabel(response)
+        }
+        .tbotSheet(item:$controls.login,onDismiss:{ Task { await load(provider) } }) { CloudLogin(provider:$0) }
         .tbotSheet(item:$info) { file in
             FileInfo(file:file) {
                 items.removeAll { $0.key == file.key }
@@ -164,6 +147,7 @@ struct Cloud: View {
     func load(_ p:Provider) async {
         let id = UUID()
         requestID = id
+        controls.space = nil
         message = ""
         busy = true
         defer { if id == requestID { busy = false } }
@@ -172,7 +156,7 @@ struct Cloud: View {
             try await Engine.call(p.base+"auth-status")
             guard id == requestID, provider == p else { return }
             authenticated = true
-            signedIn = true
+            controls.signedIn = true
             let result = try await Engine.call(p.base+"yun-list",["readOnly":"1"])
             let cached = await CloudArtCache.shared.snapshot()
             if id == requestID && provider == p {
@@ -180,7 +164,7 @@ struct Cloud: View {
             }
         } catch {
             if id == requestID && provider == p {
-                signedIn = authenticated
+                controls.signedIn = authenticated
                 items = []
                 message = error.localizedDescription
             }
@@ -435,44 +419,6 @@ private struct FileInfo: View {
             onDeleted()
             dismiss()
         } catch { self.error = error.localizedDescription }
-    }
-}
-
-private struct DownloadHistory: View {
-    let provider: Provider
-    @State private var rows = [Object]()
-    @State private var message = ""
-    @State private var loading = true
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(rows.indices,id:\.self) { i in
-                    let row = rows[i]
-                    VStack(alignment:.leading,spacing:6) {
-                        Text(row.str("name")).font(.headline).lineLimit(3)
-                        Text(row.str("state").capitalized).font(.caption).foregroundStyle(.secondary)
-                        if let percent = Double(row.str("percent")) {
-                            ProgressView(value:min(100,max(0,percent)),total:100)
-                        }
-                    }
-                }.listRowBackground(SheetSurface.row)
-            }
-            .overlay {
-                if loading { ProgressView() }
-                else if rows.isEmpty {
-                    ContentUnavailableView(message.isEmpty ? "No Downloads" : message,systemImage:"arrow.down.circle")
-                }
-            }
-            .navigationTitle("Downloads").navigationBarTitleDisplayMode(.inline).toolbar { Close() }
-            .task { await fetch() }.refreshable { await fetch() }
-        }.presentationDetents([.medium,.large])
-    }
-    func fetch() async {
-        defer { loading = false }
-        do {
-            rows = try await Engine.call(provider.base+"offline-downloads").rows("tasks")
-            message = ""
-        } catch { message = error.localizedDescription; rows = [] }
     }
 }
 
