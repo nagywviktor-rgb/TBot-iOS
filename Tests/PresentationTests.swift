@@ -26,6 +26,24 @@ struct PresentationTests {
         precondition(SourceState(["status":"failed"]) == .failed)
         precondition(SourceState(["status":"cooldown"]) == .limited)
         precondition(SourceState(["status":"completed","timedOut":true]) == .timedOut)
+        precondition(SourceState(["status":"completed","found":0]) == .empty)
+        precondition(SourceState(["status":"completed","found":0,"errors":[["retrying":true]]]) == .empty)
+        let blocked = SourceReport(["status":"failed","found":0,"error":"HTTP 403 https://example.invalid/?token=private"])
+        precondition(blocked.state == .failed && blocked.detail.contains("403") && !blocked.detail.contains("private"))
+        precondition(SourceReport(["status":"failed","error":"Site verification challenge"]).detail.contains("verification"))
+        precondition(SourceReport(["status":"failed","error":"Page timed out"]).state == .timedOut)
+        precondition(SourceReport(["status":"failed","found":2,"error":"HTTP 403"]).state == .partial)
+        precondition(SourceReport(["status":"failed","error":"Connection failed"]).detail.contains("connect"))
+        precondition(SourceReport(["status":"skipped","error":"Check the signing key"]).detail.contains("signing key"))
+
+        let key = SourceKey(id:"movie:1",name:"Example",sources:["A","B"])
+        var cache = [key:SourceSnapshot(groups:groups)]
+        cache[key]?.recommendedPage.extend()
+        let reopened = cache[SourceKey(id:"movie:1",name:"Example",sources:["B","A"])]
+        precondition(reopened?.recommendedPage.limit == 20 && reopened?.groups.recommended.count == 13)
+        precondition(cache[SourceKey(id:"tv:1",name:"Example",sources:["A","B"])] == nil)
+        precondition(cache[SourceKey(id:"movie:1",name:"Example",sources:["A"])] == nil)
+        precondition(SourceKey(id:"query",name:"One",sources:["A"]) != SourceKey(id:"query",name:"Two",sources:["A"]))
 
         let listing:Object = ["session":"example","cid":"42"]
         let row:Object = ["id":"123","isFolder":true,"size":0,"name":"Example.2026"]

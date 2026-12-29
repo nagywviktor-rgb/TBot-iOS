@@ -64,7 +64,7 @@ struct Home: View {
     @State private var selected: Title?
     @State private var sources: Title?
     @FocusState private var editing: Bool
-    @Namespace private var posters
+    @State private var displayedTerm = ""
     @Environment(\.dynamicTypeSize) private var typeSize
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var titles: [Title] { likedOnly ? library.likes : library.feed }
@@ -79,6 +79,7 @@ struct Home: View {
             .searchable(text:$query,prompt:"Search titles")
             .searchFocused($editing)
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible,for:.bottomBar)
             .toolbar {
                 ToolbarItem(placement:.topBarLeading) {
                     Button(likedOnly ? "Home" : "Likes",systemImage:likedOnly ? "house" : "heart") {
@@ -93,16 +94,14 @@ struct Home: View {
                 DefaultToolbarItem(kind:.search,placement:.bottomBar)
                 ToolbarSpacer(.fixed,placement:.bottomBar)
                 ToolbarItem(placement:.bottomBar) {
-                    NavigationLink { Cloud() } label: {
-                        Label("Cloud",systemImage:"icloud").labelStyle(.titleAndIcon)
-                    }
+                    CloudLink()
                 }
             }
             .navigationDestination(item:$selected) { title in
-                Detail(title:title).navigationTransition(.zoom(sourceID:title.key,in:posters))
+                Detail(title:title)
             }
-            .sheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
-            .sheet(item:$sources) { Results(title:$0) }
+            .tbotSheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
+            .tbotSheet(item:$sources) { Results(title:$0, library:library) }
             .sensoryFeedback(.selection,trigger:likedOnly)
             .task(id:term) { [text = term] in await search(text) }
         }
@@ -172,7 +171,8 @@ struct Home: View {
                 .swipeActions { Button(library.liked(t) ? "Unlike" : "Like",systemImage:"heart") { library.toggle(t) }.tint(.pink) }
             }
             Button { direct() } label: {
-                Label("Search sources for “\(term)”",systemImage:"magnifyingglass")
+                let action = library.sourceAction(for:Title(id:"query",name:term))
+                Label("\(action) for “\(term)”",systemImage:"magnifyingglass")
             }
         }.listStyle(.plain).scrollDismissesKeyboard(.immediately)
     }
@@ -188,10 +188,9 @@ struct Home: View {
             content().contentShape(Rectangle()).accessibilityElement(children:.combine)
         }
         .buttonStyle(.plain)
-        .matchedTransitionSource(id:t.key,in:posters)
         .contextMenu {
             Button("Show Details",systemImage:"info.circle") { editing = false; selected = t }
-            Button("Find Sources",systemImage:"magnifyingglass") { editing = false; sources = t }
+            Button(library.sourceAction(for:t),systemImage:"magnifyingglass") { editing = false; sources = t }
             Button(library.liked(t) ? "Unlike" : "Like",systemImage:library.liked(t) ? "heart.slash" : "heart") { library.toggle(t) }
             Button("Copy Title",systemImage:"doc.on.doc") { UIPasteboard.general.string = t.name }
             ShareLink(item:"\(t.name) · \(t.caption)")
@@ -204,12 +203,15 @@ struct Home: View {
     }
     private func search(_ text:String) async {
         guard !Task.isCancelled, term == text else { return }
+        guard searching || text != displayedTerm else { return }
+        displayedTerm = ""
         matches = []
         searching = !text.isEmpty
         guard !text.isEmpty else { return }
         do { try await Task.sleep(for:.milliseconds(300)) } catch { return }
         let rows = await Catalog.matches(text)
         guard !Task.isCancelled, term == text else { return }
+        displayedTerm = text
         matches = rows
         searching = false
     }
@@ -218,7 +220,7 @@ struct Home: View {
 struct CloudLink: View {
     var body: some View {
         NavigationLink { Cloud() } label: {
-            Label("Cloud",systemImage:"icloud").font(.headline).frame(minHeight:30)
-        }.buttonStyle(.glass).controlSize(.large).buttonBorderShape(.capsule)
+            Label("Cloud",systemImage:"icloud").labelStyle(.titleAndIcon)
+        }
     }
 }

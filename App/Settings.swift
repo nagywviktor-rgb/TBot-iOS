@@ -43,7 +43,7 @@ struct SettingsScreen: View {
                     Text("Catalog data from TMDB and Cinemeta. Source searches run on this device.").font(.footnote).foregroundStyle(.secondary)
                 }
             }.navigationTitle("Settings").toolbar { Close() }
-            .sheet(isPresented:$login) { MiniLogin() }
+            .tbotSheet(isPresented:$login) { MiniLogin() }
             .task {
                 do { accounts = try await Engine.call("/api/source-credentials").rows("sources") }
                 catch { message = error.localizedDescription }

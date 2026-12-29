@@ -242,7 +242,7 @@ fn account_of(values: &Value) -> CrawlResult<(String, String)> {
     let password = str_or_empty(values.get("password"));
     if email.is_empty() || password.is_empty() {
         return Err(fail(
-            "Sign in to Filmparser in Settings → Connections.",
+            "Filmparser is not configured. Check the email, password and signing key in Settings.",
             401,
         ));
     }

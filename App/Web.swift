@@ -40,14 +40,15 @@ import WebKit
         view.load(URLRequest(url:url,timeoutInterval:10))
         Task { [weak self] in
             try? await Task.sleep(for:.seconds(12))
-            self?.finish("")
+            self?.finish("",failure:NSURLErrorTimedOut)
         }
     }
-    func finish(_ s:String) {
+    func finish(_ s:String,failure:Int? = nil) {
         guard !done else { return }
         done = true
         view.stopLoading()
-        tbot_web_finish(id,s)
+        if let failure { tbot_web_fail(id,Int32(clamping:failure)) }
+        else { tbot_web_finish(id,s) }
         remove()
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -59,6 +60,14 @@ import WebKit
         }
         let allow = url?.scheme == "https" && ["www.seedhub.cc","seedhub.cc"].contains(url?.host ?? "") && (url?.port ?? 443) == 443
         decisionHandler(allow ? .allow : .cancel)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
+            decisionHandler(.cancel)
+            finish("",failure:http.statusCode)
+        } else {
+            decisionHandler(.allow)
+        }
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { [weak self] in
@@ -75,7 +84,14 @@ import WebKit
         }
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code != NSURLErrorCancelled { finish("") }
+        navigationFailed(error)
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(error)
+    }
+    private func navigationFailed(_ error:Error) {
+        let code = (error as NSError).code
+        if code != NSURLErrorCancelled { finish("",failure:code) }
     }
 }
 

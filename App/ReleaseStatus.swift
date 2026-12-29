@@ -127,7 +127,7 @@ struct ReleaseInfo: View {
                     Text(title.tmdbID == nil || record.status == "incomplete"
                          ? "A full release check needs a matched TMDB title, an internet connection and a TMDB read token in Settings."
                          : "Availability varies by country. A listed date alone doesn’t confirm a digital release.")
-                }
+                }.listRowBackground(SheetSurface.row)
                 ForEach(["offers","releases","upcoming"],id:\.self) { key in
                     let rows = data.rows(key)
                     if !rows.isEmpty {
@@ -140,7 +140,7 @@ struct ReleaseInfo: View {
                                     if !providers.isEmpty { Text(providers.joined(separator:", ")).font(.caption).foregroundStyle(.secondary) }
                                 }
                             }
-                        }
+                        }.listRowBackground(SheetSurface.row)
                     }
                 }
             }

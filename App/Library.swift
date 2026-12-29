@@ -135,6 +135,14 @@ enum Catalog {
         didSet { UserDefaults.standard.set(Array(disabled),forKey:"disabled") }
     }
     var selected: [String] { sources.filter { !disabled.contains($0) } }
+    // Kept only for the lifetime of this library. Never write result links to preferences.
+    var searches = [SourceKey:SourceSnapshot]()
+    func sourceKey(for title:Title) -> SourceKey {
+        SourceKey(id:title.key,name:title.name,sources:selected)
+    }
+    func sourceAction(for title:Title) -> String {
+        searches[sourceKey(for:title)] == nil ? "Find Sources" : "Show Results"
+    }
     var ready = false
     var error = ""
     var loading = false

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct Detail: View {
+    @Environment(Library.self) private var library
     @State var title: Title
     @State private var showSources = false
     @State private var showStatus = false
@@ -43,21 +44,24 @@ struct Detail: View {
         }
         .ignoresSafeArea(edges:.top)
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement:.topBarTrailing) { Like(title:title) } }
-        .safeAreaInset(edge:.bottom) {
-            GlassEffectContainer {
-                HStack(spacing:10) {
-                    Button { showSources = true } label: {
-                        Label("Find Sources",systemImage:"magnifyingglass")
-                            .font(.headline).frame(maxWidth:.infinity,minHeight:30)
-                    }.buttonStyle(.glassProminent).controlSize(.large).buttonBorderShape(.capsule)
-                    if !typeSize.isAccessibilitySize { CloudLink() }
-                }
-            }.padding(.horizontal,16).padding(.vertical,9)
+        .toolbar(.visible,for:.bottomBar)
+        .toolbar {
+            ToolbarItem(placement:.topBarTrailing) { Like(title:title) }
+            ToolbarItem(placement:.bottomBar) {
+                Button { showSources = true } label: {
+                    Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
+                        .labelStyle(.titleAndIcon).font(.headline)
+                        .frame(maxWidth:.infinity,minHeight:30)
+                }.buttonStyle(.glassProminent).controlSize(.large).buttonBorderShape(.capsule)
+            }.sharedBackgroundVisibility(.hidden)
+            if !typeSize.isAccessibilitySize {
+                ToolbarSpacer(.fixed,placement:.bottomBar)
+                ToolbarItem(placement:.bottomBar) { CloudLink() }
+            }
         }
         .sensoryFeedback(.impact(weight:.light),trigger:showSources) { _,open in open }
-        .sheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
-        .sheet(isPresented:$showSources) { Results(title:title) }
+        .tbotSheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
+        .tbotSheet(isPresented:$showSources) { Results(title:title, library:library) }
         .task(id:attempt) { await load() }
     }
 

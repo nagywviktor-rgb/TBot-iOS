@@ -178,6 +178,10 @@ pub unsafe extern "C" fn tbot_web_finish(id: u64, s: *const c_char) {
     crate::web::finish(id, read(s))
 }
 #[no_mangle]
+pub extern "C" fn tbot_web_fail(id: u64, code: i32) {
+    crate::web::fail(id, code)
+}
+#[no_mangle]
 pub unsafe extern "C" fn tbot_free(p: *mut c_char) {
     if !p.is_null() {
         drop(CString::from_raw(p));

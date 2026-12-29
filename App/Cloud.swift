@@ -98,9 +98,9 @@ struct Cloud: View {
             await load(provider)
         }
         .refreshable { await load(provider) }
-        .sheet(item:$login,onDismiss:{ Task { await load(provider) } }) { CloudLogin(provider:$0) }
-        .sheet(item:$history) { DownloadHistory(provider:$0) }
-        .sheet(item:$info) { file in
+        .tbotSheet(item:$login,onDismiss:{ Task { await load(provider) } }) { CloudLogin(provider:$0) }
+        .tbotSheet(item:$history) { DownloadHistory(provider:$0) }
+        .tbotSheet(item:$info) { file in
             FileInfo(file:file) {
                 items.removeAll { $0.key == file.key }
                 Task { await CloudArtCache.shared.store(nil,for:file.key) }
@@ -230,10 +230,10 @@ private struct FileInfo: View {
     var body: some View {
         NavigationStack {
             List {
-                Text(file.name).textSelection(.enabled)
-                LabeledContent("Size",value:file.bytes)
-                if !error.isEmpty { Text(error).foregroundStyle(.red) }
-                if file.deleteBody == nil { Text("Refresh Cloud before deleting this item.").foregroundStyle(.secondary) }
+                Text(file.name).textSelection(.enabled).listRowBackground(SheetSurface.row)
+                LabeledContent("Size",value:file.bytes).listRowBackground(SheetSurface.row)
+                if !error.isEmpty { Text(error).foregroundStyle(.red).listRowBackground(SheetSurface.row) }
+                if file.deleteBody == nil { Text("Refresh Cloud before deleting this item.").foregroundStyle(.secondary).listRowBackground(SheetSurface.row) }
             }
             .navigationTitle(file.folder ? "Folder Info" : "File Info").navigationBarTitleDisplayMode(.inline)
             .toolbar { Close().disabled(deleting) }
@@ -293,7 +293,7 @@ private struct DownloadHistory: View {
                             ProgressView(value:min(100,max(0,percent)),total:100)
                         }
                     }
-                }
+                }.listRowBackground(SheetSurface.row)
             }
             .overlay {
                 if loading { ProgressView() }

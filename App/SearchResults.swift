@@ -65,7 +65,7 @@ struct ReleasePage {
 }
 
 enum SourceState: String {
-    case complete = "Completed", failed = "Failed", partial = "Partial"
+    case complete = "Completed", empty = "No results", failed = "Failed", partial = "Partial"
     case timedOut = "Timed out", limited = "Rate limited", skipped = "Skipped"
     case stopped = "Stopped", searching = "Searching", queued = "Waiting", retrying = "Retrying"
 
@@ -76,6 +76,11 @@ enum SourceState: String {
         let kind = source.str("lastErrorKind")
         let found = (Int(source.str("found")) ?? 0) > 0
         if coverage["skipped"] as? Bool == true { self = .skipped; return }
+        if status == "failed" || status == "error" {
+            if found { self = .partial; return }
+            if kind == "rate_limited" { self = .limited; return }
+            if kind == "not_configured" { self = .skipped; return }
+        }
         switch status {
         case "waiting","queued","pending": self = .queued
         case "searching","running": self = .searching
@@ -96,10 +101,88 @@ enum SourceState: String {
             } else if !errors.isEmpty || kind == "failed" {
                 self = found ? .partial : .failed
             } else if ["completed","finished","done","success"].contains(status) {
-                self = .complete
+                self = source.str("found") == "0" ? .empty : .complete
             } else {
                 self = .queued
             }
         }
     }
+}
+
+struct SourceReport {
+    let state: SourceState
+    let detail: String
+
+    init(_ source:Object) {
+        let coverage = source["coverage"] as? Object ?? [:]
+        let terminal = source.rows("errors").last { $0["retrying"] as? Bool != true }
+        let message = [terminal?.str("message") ?? "",source.str("error"),source.str("skippedReason"),
+                       coverage.str("reason"),coverage.rows("failedPages").first?.str("message") ?? ""]
+            .joined(separator:" ").lowercased()
+        let initial = SourceState(source)
+        guard [.failed,.skipped,.partial,.limited,.timedOut].contains(initial) else {
+            state = initial
+            detail = ""
+            return
+        }
+        // Use fixed descriptions only. A provider response may contain account data or URLs.
+        let found = (Int(source.str("found")) ?? 0) > 0
+        var result = found ? SourceState.partial : initial
+        let reason:String
+        if initial == .limited || message.contains("429") || message.contains("rate limit") {
+            reason = "Too many requests. Try again later."
+            if !found { result = .limited }
+        } else if initial == .timedOut || ["timeout","timed out","deadline exceeded"].contains(where:{ message.contains($0) }) {
+            reason = "The source didn’t respond in time."
+            if !found { result = .timedOut }
+        } else if message.contains("sign in to filmparser") || message.contains("signing key") || message.contains("filmparser rejected access") {
+            reason = "Check the email, password and signing key in Settings."
+            if !found { result = .skipped }
+        } else if message.contains("not configured") || source.str("lastErrorKind") == "not_configured" {
+            reason = "Set up this source in Settings."
+        } else if ["challenge","cloudflare","anti-bot","waf block"].contains(where:{ message.contains($0) }) {
+            reason = "The site requires verification."
+        } else if message.contains("403") {
+            reason = "The server refused access (HTTP 403)."
+        } else if message.contains("http 5") || message.contains("status code 5") {
+            reason = "The source server is temporarily unavailable."
+        } else if ["network","connection","dns","offline","proxy","could not connect","unreachable"].contains(where:{ message.contains($0) }) {
+            reason = "Couldn’t connect to the source."
+        } else if ["401","login","sign in","authentication","unauthorized"].contains(where:{ message.contains($0) }) {
+            reason = "Check this account in Settings."
+        } else if ["layout","invalid response","non-json","non-html","unrecognized"].contains(where:{ message.contains($0) }) {
+            reason = "The response format wasn’t recognized."
+        } else if message.contains("did not return a page") {
+            reason = "The source page didn’t load."
+        } else if initial == .skipped {
+            reason = source.str("lastErrorKind") == "no_keyword" ? "No suitable search term." : "This search didn’t run."
+        } else if initial == .partial {
+            reason = "Some pages couldn’t be searched."
+        } else {
+            reason = "The request failed. Try Search Again."
+        }
+        state = result
+        detail = reason
+    }
+}
+
+struct SourceKey: Hashable {
+    let title: String
+    let sources: [String]
+
+    init(id:String, name:String, sources:[String]) {
+        title = id == "query" ? "query:" + name.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() : id
+        self.sources = sources.sorted()
+    }
+}
+
+struct SourceSnapshot {
+    var groups = ReleaseGroups()
+    var status = [String:SourceReport]()
+    var isEmpty:Bool { groups.recommended.isEmpty && groups.uncertain.isEmpty }
+    var hasResponse:Bool { status.values.contains { $0.state == .complete || $0.state == .empty } }
+    var recommendedPage = ReleasePage()
+    var uncertainPage = ReleasePage()
+    var expanded = false
+    var error = ""
 }

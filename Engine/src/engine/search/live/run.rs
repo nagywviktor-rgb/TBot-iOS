@@ -108,7 +108,9 @@ impl Failure {
 
             rate_limited: is_rate_limit_error(err)
                 || crate::re!(r"(?i)cooling down").is_match(&message),
-            timed_out: crate::re!(r"(?i)hard-timeout").is_match(&message),
+            timed_out: err.code_is("ETIMEDOUT")
+                || crate::re!(r"(?i)hard-timeout|timed out|deadline exceeded|timeout of")
+                    .is_match(&message),
             message,
         }
     }
@@ -123,7 +125,7 @@ fn finished_status(src: &mut Row) -> &'static str {
     let has_errors = src
         .get("errors")
         .and_then(Value::as_array)
-        .is_some_and(|e| !e.is_empty());
+        .is_some_and(|errors| errors.iter().any(|e| e["retrying"] != true));
     let timed_out = src.get("timedOut").map(truthy).unwrap_or(false);
     if src
         .get("coverage")
@@ -439,4 +441,27 @@ fn observer(
             record_pull(obj, &name, torrent, meta);
         }
     })
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_success_after_a_retry_is_not_a_failure() {
+        let mut src = json!({
+            "status":"searching", "found":0, "lastErrorKind":"retryable",
+            "errors":[{"message":"Temporary connection failure","retrying":true}]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(finished_status(&mut src), "completed");
+        src.insert(
+            "errors".into(),
+            json!([{"retrying":true},{"message":"HTTP 403"}]),
+        );
+        assert_eq!(finished_status(&mut src), "failed");
+        assert!(Failure::of(&CrawlError::new("Request timed out")).timed_out);
+    }
 }
