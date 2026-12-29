@@ -2,7 +2,6 @@ import SwiftUI
 
 struct Detail: View {
     @State var title: Title
-    @State private var season = 0
     @State private var showSources = false
     @State private var showStatus = false
     @State private var cast = [Object]()
@@ -32,12 +31,6 @@ struct Detail: View {
                         }.buttonStyle(.glass).accessibilityHint("Show release details")
                     }
                 }.padding(.horizontal).padding(.top,-45)
-                if title.series {
-                    Picker("Season",selection:$season) {
-                        Text("All Seasons").tag(0)
-                        ForEach(title.seasons,id:\.self) { n in Text("Season \(n)").tag(n) }
-                    }.pickerStyle(.menu).buttonStyle(.glass).sensoryFeedback(.selection,trigger:season)
-                }
                 if !title.overview.isEmpty {
                     Text(title.overview).lineSpacing(4).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20)
                 }
@@ -64,7 +57,7 @@ struct Detail: View {
         }
         .sensoryFeedback(.impact(weight:.light),trigger:showSources) { _,open in open }
         .sheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
-        .sheet(isPresented:$showSources) { Results(title:title,season:season) }
+        .sheet(isPresented:$showSources) { Results(title:title) }
         .task(id:attempt) { await load() }
     }
 

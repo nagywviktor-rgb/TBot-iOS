@@ -44,8 +44,8 @@ struct Like: View {
     var body: some View {
         Button { withAnimation { library.toggle(title) } } label: {
             Image(systemName:library.liked(title) ? "heart.fill" : "heart")
-                .contentTransition(.symbolEffect(.replace)).frame(width:26,height:29)
-        }.buttonStyle(.glass).buttonBorderShape(.circle).accessibilityLabel(library.liked(title) ? "Unlike" : "Like")
+                .contentTransition(.symbolEffect(.replace))
+        }.accessibilityLabel(library.liked(title) ? "Unlike" : "Like")
     }
 }
 
@@ -71,9 +71,13 @@ struct Home: View {
 
     var body: some View {
         NavigationStack {
-            Group {
+            // Keep the toolbar and its search field mounted when the content changes.
+            ZStack(alignment:.top) {
                 if term.isEmpty { grid } else { results }
             }
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+            .searchable(text:$query,prompt:"Search titles")
+            .searchFocused($editing)
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.topBarLeading) {
@@ -86,21 +90,27 @@ struct Home: View {
                 ToolbarItem(placement:.topBarTrailing) {
                     Button("Settings",systemImage:"gearshape") { editing = false; settings = true }
                 }
+                DefaultToolbarItem(kind:.search,placement:.bottomBar)
+                ToolbarSpacer(.fixed,placement:.bottomBar)
+                ToolbarItem(placement:.bottomBar) {
+                    NavigationLink { Cloud() } label: {
+                        Label("Cloud",systemImage:"icloud").labelStyle(.titleAndIcon)
+                    }
+                }
             }
-            .safeAreaInset(edge:.bottom) { dock }
             .navigationDestination(item:$selected) { title in
                 Detail(title:title).navigationTransition(.zoom(sourceID:title.key,in:posters))
             }
             .sheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
-            .sheet(item:$sources) { Results(title:$0,season:0) }
+            .sheet(item:$sources) { Results(title:$0) }
             .sensoryFeedback(.selection,trigger:likedOnly)
-            .task(id:term) { await search(term) }
+            .task(id:term) { [text = term] in await search(text) }
         }
     }
     private var screenTitle: String { term.isEmpty ? (likedOnly ? "Likes" : "TBot") : "Search" }
     private var grid: some View {
         ScrollView {
-            LazyVGrid(columns:[GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15)],alignment:.leading,spacing:22) {
+            LazyVGrid(columns:[GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15,alignment:.topLeading)],alignment:.leading,spacing:22) {
                 ForEach(titles) { t in
                     titleButton(t) {
                         VStack(alignment:.leading,spacing:5) {
@@ -113,7 +123,7 @@ struct Home: View {
                                     }
                                 }
                                 .padding(.bottom,3)
-                            Text(t.name).font(.subheadline.bold()).lineLimit(2)
+                            Text(t.name).font(.subheadline.bold()).lineLimit(2,reservesSpace:true)
                             Text(t.caption).font(.caption).foregroundStyle(.secondary)
                             ReleaseBadge(title:t)
                         }.frame(maxWidth:.infinity,alignment:.leading)
@@ -164,7 +174,7 @@ struct Home: View {
             Button { direct() } label: {
                 Label("Search sources for “\(term)”",systemImage:"magnifyingglass")
             }
-        }.listStyle(.plain).scrollDismissesKeyboard(.interactively)
+        }.listStyle(.plain).scrollDismissesKeyboard(.immediately)
     }
     private func highlight(_ name:String) -> AttributedString {
         var label = AttributedString(name)
@@ -187,31 +197,13 @@ struct Home: View {
             ShareLink(item:"\(t.name) · \(t.caption)")
         }
     }
-    private var dock: some View {
-        GlassEffectContainer(spacing:12) {
-            HStack(spacing:12) {
-                HStack(spacing:8) {
-                    Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search titles",text:$query).focused($editing)
-                        .submitLabel(.search).autocorrectionDisabled().onSubmit { editing = false }
-                    if !query.isEmpty {
-                        Button("Clear",systemImage:"xmark.circle.fill") { query = "" }
-                            .labelStyle(.iconOnly).foregroundStyle(.secondary)
-                    }
-                }.padding(.horizontal,16).frame(minHeight:52).glassEffect(.regular,in:.capsule)
-                if editing {
-                    Button("Done",systemImage:"checkmark") { editing = false }.labelStyle(.iconOnly)
-                        .buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.large)
-                } else { CloudLink() }
-            }
-        }.padding(.horizontal,16).padding(.vertical,9)
-    }
     private func direct() {
         guard !term.isEmpty else { return }
         editing = false
         sources = Title(id:"query",name:term)
     }
     private func search(_ text:String) async {
+        guard !Task.isCancelled, term == text else { return }
         matches = []
         searching = !text.isEmpty
         guard !text.isEmpty else { return }

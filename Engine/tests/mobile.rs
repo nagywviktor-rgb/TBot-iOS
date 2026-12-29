@@ -65,7 +65,24 @@ fn offline_library_and_boundaries() {
         ));
         assert!(check["items"][i].get("tokenDigest").is_none());
     }
-    assert!(request("/api/115/delete", "{}").is_err());
+    for provider in ["115", "guangya"] {
+        let route = format!("/api/{provider}/delete");
+        for body in [
+            "",
+            "{}",
+            r#"{"id":"12","parentCid":"34","confirmed":true}"#,
+            r#"{"id":"12","parentCid":"34","cloudSession":"stale"}"#,
+            r#"{"id":"0","parentCid":"34","cloudSession":"stale","confirmed":true}"#,
+            r#"{"id":"12","parentCid":"12","cloudSession":"stale","confirmed":true}"#,
+        ] {
+            assert_eq!(request(&route, body).unwrap_err(), "Unknown operation");
+        }
+        // This test library has no signed-in accounts or network credentials.
+        let stale = r#"{"id":"12","parentCid":"34","cloudSession":"stale","confirmed":true}"#;
+        assert_ne!(request(&route, stale).unwrap_err(), "Unknown operation");
+        let size = format!("/api/{provider}/folder-size?cid=12");
+        assert_eq!(request(&size, "{}").unwrap_err(), "Unknown operation");
+    }
     assert!(request("/mobile/mini4k", r#"{"cookie":""}"#).is_err());
     assert!(request("/api/115/auth-status", "").is_err());
 }

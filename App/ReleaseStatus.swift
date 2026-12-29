@@ -96,9 +96,11 @@ struct ReleaseBadge: View {
     let title: Title
     var body: some View {
         let check = library.checks.record(title)
-        Label {
+        HStack(spacing:4) {
+            Image(systemName:check.symbol).foregroundStyle(check.tint)
             Text(check.label).lineLimit(2).minimumScaleFactor(0.85)
-        } icon: { Image(systemName:check.symbol).foregroundStyle(check.tint) }
+        }
+        .accessibilityElement(children:.ignore)
         .font(.caption.weight(.semibold))
         .accessibilityLabel("Release status, \(check.label)")
         .task(id:title.key) { await library.checks.watch(title) }

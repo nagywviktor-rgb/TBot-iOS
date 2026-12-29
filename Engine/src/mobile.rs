@@ -48,6 +48,21 @@ pub fn start(root: &str) -> Result<(), String> {
     .map_err(|_| "Already running".to_owned())
 }
 
+// The iPhone UI confirms one item in the current listing. Never accept a
+// missing session (the underlying routes also support older desktop clients).
+fn confirmed_item(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value["confirmed"] == true
+        && ["cloudSession", "id", "parentCid"].iter().all(|key| {
+            value[*key]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty() && s != "0")
+        })
+        && value["id"] != value["parentCid"]
+}
+
 pub fn request(path: &str, body: &str) -> Result<Value, String> {
     let m = APP.get().ok_or("Library unavailable")?;
     if path == "/mobile/sources" {
@@ -70,6 +85,8 @@ pub fn request(path: &str, body: &str) -> Result<Value, String> {
     let route = path.split('?').next().unwrap_or("");
     let allowed = match route {
         "/api/discovery/feed" | "/api/suggestions" | "/api/115/poster" => body.is_empty(),
+        "/api/115/folder-size" | "/api/guangya/folder-size" => body.is_empty(),
+        "/api/115/delete" | "/api/guangya/delete" => path == route && confirmed_item(body),
         "/api/release-check/batch" => !body.is_empty(),
         rest if rest.starts_with("/api/discovery/title/") => {
             body.is_empty()

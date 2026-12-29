@@ -1,57 +1,23 @@
 import SwiftUI
 import CoreImage.CIFilterBuiltins
 
-enum Provider: String, CaseIterable, Identifiable {
-    case yun = "115", guangya
-    var id: String { rawValue }
-    var name: String { self == .yun ? "115" : "Guangyapan" }
-    var base: String { "/api/\(rawValue)/" }
-}
+extension CloudFile {
+    @MainActor private static var fetching = 0
 
-struct CloudFile: Identifiable {
-    let id: String
-    let name: String
-    let folder: Bool
-    let size: Int64
-    let series: String?
-    let episode: String?
-    let hash: String
-
-    init(_ o:Object) {
-        id = o.str("id")
-        name = o.str("name")
-        hash = o.str("hash")
-        folder = o["isFolder"] as? Bool == true
-        size = Int64(o.str("totalSize")) ?? Int64(o.str("size")) ?? 0
-        let raw = o.str("name")
-        if let range = raw.range(of:#"(?i)(?<![a-z0-9])S\d{1,3}E\d{1,4}(?!\d)"#,options:.regularExpression) {
-            let base = String(raw[..<range.lowerBound]).replacingOccurrences(of:#"[._\s]+"#,with:" ",options:.regularExpression)
-                .trimmingCharacters(in:.whitespaces.union(CharacterSet(charactersIn:"-")))
-            series = base.isEmpty ? nil : base
-            episode = String(raw[range]).uppercased()
-        } else { series = nil; episode = nil }
-    }
-    var bytes: String {
-        size > 0 ? ByteCountFormatter.string(fromByteCount:size,countStyle:.file) : (folder ? "Folder" : "File")
-    }
-}
-
-struct CloudGroup: Identifiable {
-    let id: String
-    let first: CloudFile
-    var files: [CloudFile]
-    static func collect(_ rows:[CloudFile]) -> [CloudGroup] {
-        var groups = [CloudGroup]()
-        var index = [String:Int]()
-        for row in rows {
-            let key = row.series.map { "tv:" + $0.lowercased() } ?? "file:" + row.id
-            if let i = index[key] { groups[i].files.append(row) }
-            else {
-                index[key] = groups.count
-                groups.append(CloudGroup(id:key,first:row,files:[row]))
-            }
+    @MainActor func fetchSize() async {
+        guard size == nil, !sizeFailed, !loadingSize else { return }
+        guard folder, !id.isEmpty, !session.isEmpty else { sizeFailed = true; return }
+        while Self.fetching >= 2 {
+            do { try await Task.sleep(for:.milliseconds(200)) } catch { return }
         }
-        return groups
+        guard !loadingSize, size == nil, !Task.isCancelled else { return }
+        loadingSize = true
+        Self.fetching += 1
+        defer { loadingSize = false; Self.fetching -= 1 }
+        if let data = try? await Engine.call(provider.base+"folder-size",["cid":id]),
+           data.str("session") == session, let total = Int64(data.str("size")), total >= 0 {
+            size = total
+        } else { sizeFailed = true }
     }
 }
 
@@ -69,14 +35,14 @@ struct Cloud: View {
 
     private var groups: [CloudGroup] {
         let term = filter.trimmingCharacters(in:.whitespacesAndNewlines)
-        return CloudGroup.collect(items.filter { term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) || $0.series?.localizedCaseInsensitiveContains(term) == true })
+        return CloudGroup.collect(items.filter { term.isEmpty || $0.displayName.localizedCaseInsensitiveContains(term) || $0.name.localizedCaseInsensitiveContains(term) || $0.series?.localizedCaseInsensitiveContains(term) == true })
     }
 
     var body: some View {
         ScrollView {
             LazyVStack(spacing:12) {
                 ForEach(groups) { group in
-                    CloudCard(group:group,provider:provider,info:$info)
+                    CloudCard(group:group,info:$info).id(group.first.key)
                 }
             }.padding(.horizontal,16).padding(.vertical,8)
         }
@@ -134,7 +100,12 @@ struct Cloud: View {
         .refreshable { await load(provider) }
         .sheet(item:$login,onDismiss:{ Task { await load(provider) } }) { CloudLogin(provider:$0) }
         .sheet(item:$history) { DownloadHistory(provider:$0) }
-        .sheet(item:$info) { file in FileInfo(file:file,provider:provider) }
+        .sheet(item:$info) { file in
+            FileInfo(file:file) {
+                items.removeAll { $0.key == file.key }
+                Task { await CloudArtCache.shared.store(nil,for:file.key) }
+            }
+        }
     }
 
     func load(_ p:Provider) async {
@@ -150,7 +121,10 @@ struct Cloud: View {
             authenticated = true
             signedIn = true
             let result = try await Engine.call(p.base+"yun-list",["readOnly":"1"])
-            if id == requestID && provider == p { items = result.rows("items").map(CloudFile.init) }
+            let cached = await CloudArtCache.shared.snapshot()
+            if id == requestID && provider == p {
+                items = result.rows("items").map { CloudFile($0,provider:p,listing:result,art:cached) }
+            }
         } catch {
             if id == requestID && provider == p {
                 signedIn = authenticated
@@ -163,17 +137,10 @@ struct Cloud: View {
 
 private struct CloudCard: View {
     let group: CloudGroup
-    let provider: Provider
     @Binding var info: CloudFile?
     @State private var expanded = false
-    @State private var poster = ""
-    @State private var matched = ""
     private var file: CloudFile { group.first }
     private var multiple: Bool { group.files.count > 1 }
-    private var heading: String {
-        if !matched.isEmpty { return matched }
-        return file.series ?? file.name
-    }
     private var sorted: [CloudFile] {
         group.files.sorted { ($0.episode ?? "").localizedStandardCompare($1.episode ?? "") == .orderedAscending }
     }
@@ -183,20 +150,19 @@ private struct CloudCard: View {
                 if multiple { withAnimation { expanded.toggle() } } else { info = file }
             } label: {
                 HStack(spacing:14) {
-                    AsyncImage(url:poster.isEmpty ? nil : URL(string:poster)) { phase in
+                    AsyncImage(url:file.posterPath.isEmpty ? nil : URL(string:artURL(file.posterPath,size:"w185"))) { phase in
                         if let image = phase.image { image.resizable().scaledToFill() }
                         else { Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary) }
                     }.frame(width:76,height:112).background(.quaternary).clipShape(.rect(cornerRadius:12))
                     VStack(alignment:.leading,spacing:7) {
-                        Text(heading).font(.headline).lineLimit(3)
+                        Text(file.displayName).font(.headline).lineLimit(3)
+                        Text(group.bytes).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         if let ep = file.episode {
                             Text(multiple ? "\(sorted.first?.episode ?? ep) – \(sorted.last?.episode ?? ep)" : ep)
                                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                         if multiple {
                             Label("\(group.files.count) items",systemImage:"rectangle.stack").font(.subheadline).foregroundStyle(.tint)
-                        } else {
-                            Label(file.bytes,systemImage:file.folder ? "folder" : "externaldrive").font(.subheadline).foregroundStyle(.secondary)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     Image(systemName:multiple && expanded ? "chevron.down" : "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
@@ -205,7 +171,6 @@ private struct CloudCard: View {
             .contextMenu {
                 if multiple {
                     Button(expanded ? "Collapse" : "Show Episodes",systemImage:"rectangle.stack") { withAnimation { expanded.toggle() } }
-                    Button("Copy File Names",systemImage:"doc.on.doc") { UIPasteboard.general.string = sorted.map(\.name).joined(separator:"\n") }
                 } else { fileMenu(file) }
             }
             if expanded && multiple {
@@ -224,44 +189,90 @@ private struct CloudCard: View {
         }
         .padding(12).background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:22))
         .sensoryFeedback(.selection,trigger:expanded)
-        .task(id:provider.rawValue + file.id + file.name) {
-            poster = ""
-            matched = ""
-            var params = ["name":file.name,"item":file.id,"cloud":provider.rawValue]
-            if file.folder { params["folder"] = file.id }
-            if !file.hash.isEmpty { params["hash"] = file.hash }
+        .task(id:group.files.map { ObjectIdentifier($0) }) {
+            do { try await Task.sleep(for:.milliseconds(120)) } catch { return }
+            for row in group.files {
+                guard !Task.isCancelled else { return }
+                await row.fetchSize()
+            }
+        }
+        .task(id:ObjectIdentifier(file)) {
+            let item = file
+            guard item.posterPath.isEmpty else { return }
+            var params = ["name":item.name,"item":item.id,"cloud":item.provider.rawValue]
+            if item.folder { params["folder"] = item.id }
+            if !item.hash.isEmpty { params["hash"] = item.hash }
             do { try await Task.sleep(for:.milliseconds(220)) } catch { return }
-            if let result = try? await Engine.call("/api/115/poster",params), !Task.isCancelled {
-                poster = artURL(result.str("posterPath"),size:"w185")
-                matched = result.str("title")
+            if let result = try? await Engine.call("/api/115/poster",params) {
+                let art = CloudArt(title:result.str("title"),poster:result.str("posterPath"))
+                if !art.title.isEmpty || !art.poster.isEmpty {
+                    item.posterPath = art.poster
+                    await CloudArtCache.shared.store(art,for:item.key)
+                }
             }
         }
     }
     @ViewBuilder private func fileMenu(_ row:CloudFile) -> some View {
-        Button("File Info",systemImage:"info.circle") { info = row }
-        Button("Copy File Name",systemImage:"doc.on.doc") { UIPasteboard.general.string = row.name }
-        ShareLink(item:row.name) { Label("Share File Name",systemImage:"square.and.arrow.up") }
+        Button(row.folder ? "Folder Info" : "File Info",systemImage:"info.circle") { info = row }
+        ShareLink(item:row.name) { Label("Share Name",systemImage:"square.and.arrow.up") }
     }
 }
 
 private struct FileInfo: View {
     let file: CloudFile
-    let provider: Provider
-    @State private var copied = false
+    let onDeleted: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirm = false
+    @State private var deleting = false
+    @State private var error = ""
+
+    private var action: String { file.folder ? "Delete Folder" : "Delete File" }
     var body: some View {
         NavigationStack {
             List {
                 Text(file.name).textSelection(.enabled)
-                LabeledContent("Storage",value:provider.name)
-                LabeledContent("Type",value:file.folder ? "Folder" : "File")
-                if file.size > 0 { LabeledContent("Size",value:file.bytes) }
-                if let ep = file.episode { LabeledContent("Episode",value:ep) }
-                Button(copied ? "Copied" : "Copy File Name",systemImage:copied ? "checkmark" : "doc.on.doc") {
-                    UIPasteboard.general.string = file.name
-                    copied = true
-                }.sensoryFeedback(.success,trigger:copied)
-            }.navigationTitle("File Info").navigationBarTitleDisplayMode(.inline).toolbar { Close() }
-        }.presentationDetents([.medium,.large])
+                LabeledContent("Size",value:file.bytes)
+                if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                if file.deleteBody == nil { Text("Refresh Cloud before deleting this item.").foregroundStyle(.secondary) }
+            }
+            .navigationTitle(file.folder ? "Folder Info" : "File Info").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Close().disabled(deleting) }
+            .safeAreaInset(edge:.bottom) {
+                Button(role:.destructive) { confirm = true } label: {
+                    if deleting { ProgressView().frame(maxWidth:.infinity) }
+                    else { Label(action,systemImage:"trash").frame(maxWidth:.infinity) }
+                }
+                .buttonStyle(.glassProminent).tint(.red).controlSize(.large).padding(.horizontal)
+                .disabled(deleting || file.deleteBody == nil)
+                .confirmationDialog("\(action)?",isPresented:$confirm,titleVisibility:.visible) {
+                    Button(action,role:.destructive) { Task { await remove() } }
+                    Button("Cancel",role:.cancel) {}
+                } message: {
+                    Text(file.folder
+                        ? "Move “\(file.name)” and everything inside it to the \(file.provider.name) Recycle Bin?"
+                        : "Move “\(file.name)” to the \(file.provider.name) Recycle Bin?")
+                }
+            }
+            .task { await file.fetchSize() }
+        }
+        .interactiveDismissDisabled(deleting)
+        .presentationDetents([.medium,.large])
+        .sensoryFeedback(.error,trigger:error) { _,message in !message.isEmpty }
+    }
+
+    private func remove() async {
+        guard !deleting, let body = file.deleteBody else { return }
+        deleting = true
+        defer { deleting = false }
+        error = ""
+        do {
+            let result = try await Engine.call(file.provider.base+"delete",post:body)
+            guard result["success"] as? Bool == true else {
+                throw Failure("Deletion wasn’t confirmed. Refresh Cloud to check.")
+            }
+            onDeleted()
+            dismiss()
+        } catch { self.error = error.localizedDescription }
     }
 }
 

@@ -1,18 +1,6 @@
 import SwiftUI
 import Foundation
 
-typealias Object = [String: Any]
-extension Dictionary where Key == String, Value == Any {
-    func str(_ key: String) -> String {
-        if let n = self[key] as? NSNumber { return n.stringValue }
-        return self[key] as? String ?? ""
-    }
-    func rows(_ key: String) -> [Object] { self[key] as? [Object] ?? [] }
-    var json: String {
-        guard let d = try? JSONSerialization.data(withJSONObject: self) else { return "{}" }
-        return String(decoding: d, as: UTF8.self)
-    }
-}
 struct Failure: LocalizedError {
     let message: String
     init(_ s: String) { message = s }

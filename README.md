@@ -7,11 +7,11 @@ TBot runs a SwiftUI interface and a Rust search engine in one iPhone process. Th
 Use an iPhone running iOS 26 or later. The build produces an IPA for local signing. Download and extract the TBot-iOS artifact, transfer TBot.ipa to Files, and select it in SideStore. SideStore signs the app with your Apple account. No Apple credentials are needed to build this repository.
 
 1. On Home, tap a poster to open a title. Press and hold to like, copy, share, or go straight to Find Sources. Use the heart at the top of Home to see Likes.
-2. Type in the bottom search field to find movie and TV matches. To search enabled sources using your exact text, choose the last row. For a series, open its details to pick a season first.
+2. Type in the bottom search field to find movie and TV matches. To search enabled sources using your exact text, choose the last row.
 3. Tap a release label in Details to view dates and provider information. Released means the metadata service found evidence of availability. It does not guarantee a result from a particular search source. Unmatched titles and incomplete checks are labeled separately.
 4. In Settings, choose sources, add your TMDB read token for discovery and release checks, or sign in to Mini4K in its web page and tap Use Session. Guangyapan requires a client ID. Filmparser uses its account fields and a signing key.
-5. Open Cloud and select 115 or Guangyapan in the bottom menu. Scan the sign-in code with the provider app on another device if needed. Tap a group to expand its episodes. Press and hold a file for information or name sharing. The clock opens download history. Pull down to refresh.
-6. Use Find Sources to open the results sheet. Expand Source status to inspect progress, then filter by source, resolution, or text. Choose Save on a result to resolve the link, copy or share it, or send a supported magnet link to a connected provider. Use only content you are authorized to access.
+5. Open Cloud and select 115 or Guangyapan in the bottom menu. Scan the sign-in code with the provider app on another device if needed. Tap a group to expand its episodes. File and folder sizes appear under the title. Tap an item to see its original name and size or to confirm deletion. Deleting a folder includes its contents. The clock opens download history. Pull down to refresh.
+6. Use Find Sources to open the results sheet. Expand Source Status to inspect progress. Recommended and Less Certain each start with up to ten rows. Show More reveals another ten in that section. Choose Save on a result to resolve the link, copy or share it, or send a supported magnet link to a connected provider. Use only content you are authorized to access.
 
 When updating in SideStore, install over the existing app with the same account and app identifier. Removing the existing app can erase local accounts, preferences, and likes.
 
@@ -19,7 +19,7 @@ When updating in SideStore, install over the existing app with the same account 
 
 This is an initial iPhone port. It includes the live-source engine, local likes, result filtering and cloud file listings. It excludes the QQSheet and 115 sheet importers. It does not mirror a desktop library. Keep the app open while searching. Individual sources can require sign-in, reject traffic or change their websites. SeedHub uses WebKit on iOS when its initial request cannot load the result page.
 
-Home and Search use TMDB, with Cinemeta as a fallback, and external providers for artwork. Title queries can reach the catalog services. Release checks use TMDB title IDs. Artwork lookups can use saved release names to search for metadata. Find Sources sends the search to enabled sources. Likes stay in local app preferences. The engine stores accounts, sessions and search data under Application Support with iOS file protection and backup exclusion. Mini4K uses the system WebKit cookie store. Never put account files, session cookies, tokens, signing material or QR codes in this repository or issue reports.
+Home and Search use TMDB, with Cinemeta as a fallback, and external providers for artwork. Title queries can reach the catalog services. Release checks use TMDB title IDs. Artwork lookups can use saved release names to search for metadata. Cloud keeps a local cache of matching titles and artwork paths for later visits. Find Sources sends the search to enabled sources. Likes stay in local app preferences. The engine stores accounts, sessions and search data under Application Support with iOS file protection and backup exclusion. Mini4K uses the system WebKit cookie store. Never put account files, session cookies, tokens, signing material or QR codes in this repository or issue reports.
 
 ## Build and test
 

@@ -1,108 +1,116 @@
 import SwiftUI
 
-struct Release: Identifiable {
-    let id: String
-    let name: String
-    let source: String
-    let link: String
-    let size: Int64
-    var quality: String {
-        let s = name.uppercased()
-        if s.contains("2160") || s.contains("4K") || s.contains("UHD") { return "4K" }
-        if s.contains("1080") { return "1080p" }
-        return ""
+private extension SourceState {
+    var appearance: (symbol:String, color:Color) {
+        switch self {
+        case .complete: return ("checkmark.circle.fill",.green)
+        case .failed,.timedOut: return ("xmark.circle.fill",.red)
+        case .partial,.limited,.skipped: return ("exclamationmark.triangle.fill",.orange)
+        case .searching,.retrying: return ("arrow.triangle.2.circlepath",.blue)
+        case .queued: return ("clock",.secondary)
+        case .stopped: return ("stop.circle",.secondary)
+        }
     }
-    init(_ o: Object) {
-        id = o.str("id")
-        name = o.str("title")
-        source = o.str("source")
-        link = o.str("magnet_link")
-        size = (o["size_bytes"] as? NSNumber)?.int64Value ?? 0
-    }
-    var summary: String {
-        let s = name.uppercased()
-        let format = ["BluRay","Blu-Ray","WEB-DL","WEBRip","REMUX","Dolby Vision","HDR10","HEVC"].filter { s.contains($0.uppercased()) }
-        var parts = quality.isEmpty ? [] : [quality]
-        parts += format
-        if size > 0 { parts.append(ByteCountFormatter.string(fromByteCount:size,countStyle:.file)) }
-        return parts.joined(separator:" · ")
+}
+
+private struct ReleaseSection: View {
+    let heading: String
+    let rows: [Release]
+    @Binding var page: ReleasePage
+    @Binding var selected: Release?
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        Section {
+            ForEach(rows.prefix(page.limit)) { row in
+                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading)) : AnyLayout(HStackLayout(alignment:.center,spacing:12))
+                layout {
+                    VStack(alignment:.leading,spacing:6) {
+                        Text(verbatim:row.name).fixedSize(horizontal:false,vertical:true)
+                        Text(row.formattedSize).monospacedDigit()
+                    }
+                    .font(.subheadline).foregroundStyle(.primary)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    Button("Save") { selected = row }
+                        .buttonStyle(.bordered).buttonBorderShape(.capsule)
+                        .fixedSize().accessibilityLabel("Save \(row.name)")
+                }
+                .padding(.vertical,4)
+                .contextMenu {
+                    Button("Save to Cloud",systemImage:"icloud.and.arrow.down") { selected = row }
+                    Button("Copy Release Name",systemImage:"doc.on.doc") { UIPasteboard.general.string = row.name }
+                }
+            }
+            if rows.count > page.limit || page.limit > ReleasePage.step {
+                HStack {
+                    if rows.count > page.limit {
+                        Button("Show More",systemImage:"chevron.down") { page.extend() }
+                    }
+                    if page.limit > ReleasePage.step {
+                        Spacer()
+                        Button("Show Less",systemImage:"chevron.up") { page.collapse() }
+                    }
+                }.buttonStyle(.borderless).font(.subheadline)
+            }
+        } header: {
+            Text(heading).font(.headline).foregroundStyle(.primary).textCase(nil)
+        }
     }
 }
 
 struct Results: View {
     @Environment(Library.self) var library
     let title: Title
-    let season: Int
     @State private var searchID = UUID().uuidString
-    @State private var releases = [Release]()
-    @State private var filter = ""
-    @State private var quality = "All"
-    @State private var source = "All"
-    @State private var status = [String:String]()
+    @State private var groups = ReleaseGroups()
+    @State private var recommendedPage = ReleasePage()
+    @State private var uncertainPage = ReleasePage()
+    @State private var status = [String:SourceState]()
     @State private var progress = 0.0
     @State private var running = true
     @State private var selected: Release?
     @State private var error = ""
     @State private var browser = SeedReader()
-    private var filtered: [Release] {
-        releases.filter { (filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter) || $0.source.localizedCaseInsensitiveContains(filter)) && (quality == "All" || $0.quality == quality) && (source == "All" || $0.source.contains(source)) }
-    }
+
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    Text(title.name).font(.headline)
-                    if title.id != "query" { ReleaseBadge(title:title) }
-                    if season > 0 { Text("Season \(season)").font(.subheadline).foregroundStyle(.secondary) }
-                    Picker("Resolution", selection:$quality) {
-                        ForEach(["All","4K","1080p"],id:\.self) { Text($0) }
-                    }.pickerStyle(.segmented)
-                    if running {
-                        ProgressView(value:progress,total:100) { Text("Searching…").font(.caption) }
-                    }
-                    if !status.isEmpty {
-                        DisclosureGroup("Source status") {
-                            ForEach(status.keys.sorted(),id:\.self) { key in
-                                LabeledContent(key,value:status[key] ?? "").font(.caption)
+                if running {
+                    ProgressView(value:progress,total:100) { Text("Searching…").font(.caption) }
+                }
+                if !status.isEmpty {
+                    DisclosureGroup("Source Status") {
+                        ForEach(status.keys.sorted(),id:\.self) { key in
+                            if let state = status[key] {
+                                LabeledContent(key) {
+                                    HStack(spacing:5) {
+                                        Image(systemName:state.appearance.symbol)
+                                        Text(state.rawValue)
+                                    }.foregroundStyle(state.appearance.color)
+                                }.font(.subheadline)
                             }
                         }
                     }
-                    if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
                 }
-                Section("\(filtered.count) results") {
-                    ForEach(filtered) { row in
-                        HStack {
-                            VStack(alignment:.leading,spacing:5) {
-                                Text(row.source).font(.headline)
-                                Text(row.summary).foregroundStyle(.secondary).font(.subheadline)
-                                Text(row.name).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                            Spacer()
-                            Button("Save") { selected = row }.buttonStyle(.bordered).buttonBorderShape(.capsule)
-                        }.padding(.vertical,3)
-                        .contextMenu {
-                            Button("Save to Cloud",systemImage:"icloud.and.arrow.down") { selected = row }
-                            Button("Copy Release Name",systemImage:"doc.on.doc") { UIPasteboard.general.string = row.name }
-                            Button("Only \(row.source)",systemImage:"line.3.horizontal.decrease.circle") { source = row.source }
-                        }
-                    }
-                    if !running && filtered.isEmpty {
-                        Text("No matching releases. Check the selected sources or try a shorter title.").foregroundStyle(.secondary)
-                    }
+                if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
+                if !groups.recommended.isEmpty {
+                    ReleaseSection(heading:"Recommended",rows:groups.recommended,page:$recommendedPage,selected:$selected)
                 }
-            }.navigationTitle("Sources").navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement:.cancellationAction) { Close() }
-                ToolbarItem(placement:.primaryAction) {
-                    Menu {
-                        Picker("Source",selection:$source) { ForEach(["All"]+library.selected,id:\.self) { Text($0) } }
-                        Button("Search Again",systemImage:"arrow.clockwise") { searchID = UUID().uuidString }.disabled(running)
-                    } label: { Image(systemName:"line.3.horizontal.decrease") }
+                if !groups.uncertain.isEmpty {
+                    ReleaseSection(heading:"Less Certain",rows:groups.uncertain,page:$uncertainPage,selected:$selected)
+                }
+                if !running && groups.recommended.isEmpty && groups.uncertain.isEmpty && error.isEmpty {
+                    Text("No matching releases. Try a shorter title.").foregroundStyle(.secondary)
                 }
             }
-            .searchable(text:$filter,prompt:"Filter releases")
-            .sensoryFeedback(.selection,trigger:quality)
-            .sensoryFeedback(.selection,trigger:source)
+            .navigationTitle("Sources").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Close() }
+                ToolbarItem(placement:.topBarTrailing) {
+                    Button("Search Again") { searchID = UUID().uuidString }
+                        .disabled(running)
+                }
+            }
             .sheet(item:$selected) { SaveRelease(release:$0) }
             .task(id:searchID) { await run(searchID) }
             .task { await browser.serve() }
@@ -112,16 +120,18 @@ struct Results: View {
                     Task { _ = try? await Engine.call("/api/live-search/cancel",post:["searchId":id]) }
                 }
             }
-        }.presentationDetents([.fraction(0.70),.large]).presentationDragIndicator(.visible)
+        }.presentationDetents([.large]).presentationDragIndicator(.visible)
     }
     func update(_ id:String) async {
-        guard let value = try? await Engine.call("/api/live-search/status",["searchId":id]),id == searchID else { return }
+        guard let value = try? await Engine.call("/api/live-search/status",["searchId":id]),!Task.isCancelled, id == searchID else { return }
         progress = (value["progress"] as? NSNumber)?.doubleValue ?? 0
-        if let src = value["sources"] as? [String:Object] { status = src.mapValues { $0.str("status") == "failed" ? "Failed · check access or sign-in" : $0.str("status") } }
+        if let src = value["sources"] as? [String:Object] { status = src.mapValues { SourceState($0) } }
     }
     func run(_ id: String) async {
         running = true
-        releases = []
+        groups = ReleaseGroups()
+        recommendedPage.collapse()
+        uncertainPage.collapse()
         status = [:]
         error = ""
         progress = 0
@@ -129,8 +139,7 @@ struct Results: View {
         let enabled = library.selected
         guard !enabled.isEmpty else { error = "Enable a source in Settings."; return }
         var term = title.name
-        if season > 0 { term += String(format:" S%02d",season) }
-        else if !title.series && !title.year.isEmpty { term += " (" + title.year + ")" }
+        if !title.series && !title.year.isEmpty { term += " (" + title.year + ")" }
         var params = ["query":term,"searchId":id,"category":"All","sources":enabled.joined(separator:",")]
         if title.id != "query" {
             var pick: Object = ["title":title.name,"mediaType":title.series ? "tv" : "movie","year":title.year]
@@ -147,7 +156,7 @@ struct Results: View {
                 ticks += 1
                 if ticks % 3 == 0, let data = try? await Engine.call("/api/torrents",lookup),
                    !Task.isCancelled, running, id == searchID {
-                    releases = data.rows("items").map(Release.init)
+                    groups = ReleaseGroups(data.rows("items"),seasonLimit:title.series ? title.seasons.max() : nil)
                 }
             }
         }
@@ -159,7 +168,7 @@ struct Results: View {
         await update(id)
         do {
             let data = try await Engine.call("/api/torrents",lookup)
-            releases = data.rows("items").map(Release.init)
+            groups = ReleaseGroups(data.rows("items"),seasonLimit:title.series ? title.seasons.max() : nil)
         } catch { self.error = error.localizedDescription }
     }
 }
@@ -173,7 +182,7 @@ struct SaveRelease: View {
     var body: some View {
         NavigationStack {
             List {
-                Section(release.source) { Text(release.name) }
+                Section { Text(release.name).textSelection(.enabled) }
                 if busy { ProgressView() }
                 if !message.isEmpty { Text(message) }
                 if !link.isEmpty {
