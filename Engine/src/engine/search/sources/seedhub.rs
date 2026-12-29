@@ -277,7 +277,7 @@ pub fn has_complete_magnet_list(html: &str) -> bool {
 
 fn collect_movie_cards(html: &str) -> Vec<Value> {
     let doc = Html::parse_document(html);
-    let base = url::Url::parse("https://www.seedhub.cc").expect("static url");
+    let base = url::Url::parse("https://sidhub.cc").expect("static url");
     let mut seen = HashSet::new();
     let mut cards = Vec::new();
     for el in doc.select(&sel(r#"a[href*="/movies/"]"#)) {
@@ -486,10 +486,7 @@ async fn run(
     report: Option<ReportFn>,
 ) -> CrawlResult<usize> {
     let log_fn = |m: &str| log(m);
-    let list_url = format!(
-        "https://www.seedhub.cc/s/{}/",
-        encode_uri_component(keyword)
-    );
+    let list_url = format!("https://sidhub.cc/s/{}/", encode_uri_component(keyword));
     let deadline_at = now_ms() + OVERALL_DEADLINE_MS;
     let search_timeout = clamp_to_deadline(22_000, deadline_at, now_ms());
     if search_timeout <= 0 {
@@ -786,10 +783,11 @@ fn unescape_magnet(raw: &str) -> String {
 }
 
 fn on_seedhub(url: &url::Url) -> bool {
-    matches!(
-        url.host_str().map(str::to_ascii_lowercase).as_deref(),
-        Some("www.seedhub.cc") | Some("seedhub.cc")
-    )
+    url.scheme() == "https"
+        && url.host_str() == Some("sidhub.cc")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
 }
 
 fn link_from_link_start(body: &str) -> Option<String> {
@@ -936,9 +934,9 @@ async fn resolve_with(
         }
     };
     let mut url = if link_url.starts_with('/') {
-        format!("https://www.seedhub.cc{link_url}")
+        format!("https://sidhub.cc{link_url}")
     } else if !link_url.starts_with("http") {
-        format!("https://www.seedhub.cc/link_start/{link_url}")
+        format!("https://sidhub.cc/link_start/{link_url}")
     } else {
         link_url.to_string()
     };
@@ -1055,4 +1053,76 @@ async fn resolve_with(
         say("SeedHub magnet resolved through the browser.");
     }
     result
+}
+
+#[test]
+fn seedhub_listing_and_detail_markup() {
+    let cards = collect_movie_cards(
+        r#"
+        <a href="/movies/42/" title="Test"></a>
+        <a href="https://sidhub.cc/movies/42/">Test</a>
+        <a href="https://sidhub.cc.fake/movies/3/">Other</a>
+        <a href="http://sidhub.cc/movies/4/">Insecure</a>"#,
+    );
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["url"], "https://sidhub.cc/movies/42/");
+    let rows = parse_detail(
+        r#"<li><a href="/link_start/?seed_id=42&amp;movie_title=测试的磁力"
+        title="Test File">Test...</a> / <code class="size">1.5GB</code></li>"#,
+        "Test",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["title"], "Test File");
+    assert_eq!(rows[0]["size_bytes"], 1610612736);
+    assert!(rows[0]["magnet_link"]
+        .as_str()
+        .unwrap()
+        .starts_with("pending:seedhub:42:"));
+}
+
+#[tokio::test]
+#[ignore = "Replay a captured search card and detail rows through the mobile browser bridge"]
+async fn seedhub_bridge_replay() {
+    let fixture = std::fs::read_to_string(std::env::var("SEEDHUB_REPLAY").unwrap()).unwrap();
+    let (listing, detail) = fixture.split_once('\n').unwrap();
+    let card = collect_movie_cards(listing);
+    assert_eq!(card.len(), 1);
+    let expected = detail.matches("class=\"size\"").count();
+    assert!(expected > 0);
+    let paths =
+        crate::paths::Paths::new(std::env::temp_dir().join(format!("tbot-seed-{}", now_ms())));
+    paths.ensure();
+    std::fs::create_dir_all(&paths.engine).unwrap();
+    let engine = crate::engine::Engine::new(paths);
+    engine.db.open_in_background();
+    engine.db.ready().await.unwrap();
+    crate::web::use_session("SeedHub");
+    let log: Log = Arc::new(|line| eprintln!("{line}"));
+    let driver = async {
+        for (kind, html) in [("page", listing), ("tabs", detail)] {
+            let job: Value = loop {
+                if let Some(data) = crate::web::next() {
+                    break serde_json::from_str(&data).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(job["kind"], kind);
+            if kind == "page" {
+                assert_eq!(job["url"], "https://sidhub.cc/s/Test/");
+            } else {
+                assert_eq!(job["url"], card[0]["url"]);
+            }
+            crate::web::finish(job["id"].as_u64().unwrap(), html.to_string());
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, _) = tokio::join!(
+            search(&engine, "Test", &log, Arc::default(), None, None),
+            driver
+        );
+        result
+    })
+    .await
+    .expect("expected mobile browser jobs");
+    assert_eq!(result.unwrap(), expected);
 }

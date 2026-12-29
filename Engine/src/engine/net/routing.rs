@@ -82,7 +82,7 @@ pub const SOURCE_HOSTS: &[(&str, &str)] = &[
     ("Mini4k", "mini4k.io"),
     ("Mini4k", "mini4k.com"),
     ("LimeTorrents", "limetorrents.fun"),
-    ("SeedHub", "seedhub.cc"),
+    ("SeedHub", "sidhub.cc"),
     ("Torrent Claw (VIP)", "torrentclaw.com"),
     ("WatchSoMuch", "watchsomuch.to"),
     ("Torrentela", "torrentela.com"),

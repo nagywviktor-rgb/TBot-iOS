@@ -17,7 +17,7 @@ enum SourceSite: String, CaseIterable, Identifiable {
     }
     var host: String {
         switch self {
-        case .seed: return "www.seedhub.cc"
+        case .seed: return "sidhub.cc"
         case .lime: return "www.limetorrents.fun"
         case .torrentela: return "torrentela.com"
         }
@@ -25,7 +25,7 @@ enum SourceSite: String, CaseIterable, Identifiable {
     func allows(_ url:URL?) -> Bool {
         guard let url, url.scheme == "https", (url.port ?? 443) == 443,
               url.user == nil, url.password == nil else { return false }
-        return url.host == host || (self == .seed && url.host == "seedhub.cc")
+        return url.host == host
     }
     // Keep cookies inside WebKit. Each source has a separate persistent profile.
     @MainActor private static var stores = [SourceSite:WKWebsiteDataStore]()
@@ -171,6 +171,8 @@ struct VerificationSheet: View {
     let mode: String
     let remove: () -> Void
     private var done = false
+    private var responseStatus = 0
+    private var documentID = 0
     private let view: WKWebView
     let site: SourceSite
     init(id:UInt64, mode:String,site:SourceSite,remove:@escaping () -> Void) {
@@ -209,7 +211,16 @@ struct VerificationSheet: View {
         decisionHandler(allow ? .allow : .cancel)
     }
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-        if response.isForMainFrame, let http = response.response as? HTTPURLResponse, http.statusCode >= 400 {
+        guard response.isForMainFrame, let http = response.response as? HTTPURLResponse else {
+            decisionHandler(.allow)
+            return
+        }
+        documentID += 1
+        responseStatus = http.statusCode
+        // SeedHub may load an intermediate HTML page before the search document.
+        if site == .seed, http.statusCode == 403, http.mimeType == "text/html", site.allows(http.url) {
+            decisionHandler(.allow)
+        } else if http.statusCode >= 400 {
             decisionHandler(.cancel)
             finish("",failure:http.statusCode)
         } else {
@@ -217,16 +228,24 @@ struct VerificationSheet: View {
         }
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let current = documentID
         Task { [weak self] in
-            guard let self, !done else { return }
+            guard let self, !done, current == documentID else { return }
+            if responseStatus == 403 {
+                try? await Task.sleep(for:.seconds(7))
+                if current == documentID && !view.isLoading { finish("",failure:403) }
+                return
+            }
             if mode == "tabs" {
                 _ = try? await view.evaluateJavaScript("""
                 document.querySelectorAll('.nav-tabs a,[role=tab],.resource-tab,.tab-item,.el-tabs__item').forEach(t=>t.click()); void 0
                 """)
             }
             try? await Task.sleep(for:.milliseconds(1000))
+            guard !done, current == documentID, !view.isLoading else { return }
             let script = mode == "link" ? "document.querySelector('a[href^=\"magnet:\"]')?.href || ''" : "document.documentElement.outerHTML"
             let result = (try? await view.evaluateJavaScript(script)) as? String ?? ""
+            guard current == documentID, !view.isLoading else { return }
             if mode != "link" || !result.isEmpty { finish(result) }
         }
     }

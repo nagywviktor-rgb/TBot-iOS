@@ -33,7 +33,7 @@ pub fn uses_session(source: &str) -> bool {
 fn check_target(url: &str, kind: &str) -> Result<(), String> {
     let target = url::Url::parse(url).map_err(|_| "Invalid web address")?;
     let allowed = match target.host_str() {
-        Some("www.seedhub.cc" | "seedhub.cc") => matches!(kind, "page" | "tabs" | "link"),
+        Some("sidhub.cc") => matches!(kind, "page" | "tabs" | "link"),
         Some("www.limetorrents.fun") => kind == "lime",
         Some("torrentela.com") => kind == "torrentela",
         _ => false,
@@ -97,7 +97,12 @@ mod tests {
         assert!(check_target("https://www.limetorrents.fun/search/", "lime").is_ok());
         assert!(check_target("https://torrentela.com/", "torrentela").is_ok());
         assert!(check_target("https://torrentela.com/", "link").is_err());
-        assert!(check_target("https://www.seedhub.cc/", "lime").is_err());
+        for kind in ["page", "tabs", "link"] {
+            assert!(check_target("https://sidhub.cc/", kind).is_ok());
+            assert!(check_target("https://www.seedhub.cc/", kind).is_err());
+            assert!(check_target("https://sidhub.cc.example.org/", kind).is_err());
+        }
+        assert!(check_target("https://sidhub.cc/", "lime").is_err());
         for url in [
             "https://torrentela.com.example.org/",
             "http://torrentela.com/",
@@ -111,14 +116,14 @@ mod tests {
     #[tokio::test]
     async fn browser_errors_reach_the_right_request() {
         let (first, second, _) = tokio::join!(
-            render("https://www.seedhub.cc/a", 1000, "page"),
-            render("https://www.seedhub.cc/b", 1000, "page"),
+            render("https://sidhub.cc/a", 1000, "page"),
+            render("https://sidhub.cc/b", 1000, "page"),
             async {
                 tokio::task::yield_now().await;
                 while let Some(job) = next() {
                     let job: serde_json::Value = serde_json::from_str(&job).unwrap();
                     let id = job["id"].as_u64().unwrap();
-                    if job["url"] == "https://www.seedhub.cc/a" {
+                    if job["url"] == "https://sidhub.cc/a" {
                         fail(id, 403);
                     } else {
                         finish(id, "ok".into());

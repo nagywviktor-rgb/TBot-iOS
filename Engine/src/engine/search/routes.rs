@@ -649,16 +649,23 @@ fn seedhub_target(link: &str) -> Result<String, RouteError> {
                 message: "Invalid SeedHub redirect URL".into(),
             });
         }
-        format!("https://www.seedhub.cc{decoded}")
+        format!("https://sidhub.cc{decoded}")
     } else {
         decoded
     };
-    let parsed = url::Url::parse(&candidate).map_err(|_| RouteError {
+    let mut parsed = url::Url::parse(&candidate).map_err(|_| RouteError {
         status: 500,
         message: "Invalid SeedHub redirect URL".into(),
     })?;
+    // Saved rows can contain absolute links from before the domain move.
+    if matches!(parsed.host_str(), Some("www.seedhub.cc" | "seedhub.cc")) {
+        parsed.set_host(Some("sidhub.cc")).map_err(|_| RouteError {
+            status: 500,
+            message: "Invalid SeedHub redirect URL".into(),
+        })?;
+    }
     if parsed.scheme() != "https"
-        || parsed.host_str() != Some("www.seedhub.cc")
+        || parsed.host_str() != Some("sidhub.cc")
         || parsed.port().is_some()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -1142,4 +1149,28 @@ fn alist_error_text(err: &CrawlError) -> String {
         return "The AList server closed the connection without answering. Try again later.".into();
     }
     err.message.clone()
+}
+
+#[test]
+fn seedhub_pending_targets() {
+    for base in [
+        "",
+        "https://www.seedhub.cc",
+        "https://seedhub.cc",
+        "https://sidhub.cc",
+    ] {
+        let link = format!("pending:seedhub:3:{base}/link_start/?seed_id=3");
+        assert_eq!(
+            seedhub_target(&link).unwrap(),
+            "https://sidhub.cc/link_start/?seed_id=3"
+        );
+    }
+    for base in [
+        "http://seedhub.cc",
+        "https://sidhub.cc.fake",
+        "https://user@sidhub.cc",
+        "https://sidhub.cc:8443",
+    ] {
+        assert!(seedhub_target(&format!("pending:seedhub:3:{base}/x")).is_err());
+    }
 }
