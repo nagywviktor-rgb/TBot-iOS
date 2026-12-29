@@ -9,9 +9,11 @@ xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -whole-module-
   -framework Security -framework SystemConfiguration -framework Network -framework CoreFoundation \
   -framework Foundation -lc++ -lz -lresolv -liconv -o "$app/TBot"
 cp App/Info.plist "$app/"
-plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:-1}" "$app/Info.plist"
+if [[ -n "${GITHUB_RUN_NUMBER:-}" ]]; then
+  plutil -replace CFBundleVersion -string "$GITHUB_RUN_NUMBER" "$app/Info.plist"
+fi
 plutil -lint "$app/Info.plist"
-xcrun swift Icon.swift "$app"
+cp App/AppIcon60x60@2x.png App/AppIcon60x60@3x.png "$app/"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 xcrun vtool -show-build "$app/TBot"
