@@ -491,7 +491,7 @@ pub async fn search_with_report(
         log("BitSearch API search unavailable; trying the public website.");
         result = website::search(engine, keyword, log, report, &outage).await.map_err(|mut err| {
             if let Some(failing) = both_failed(api_errors, &err) {
-                err.message = format!("BitSearch's server is failing: {failing}. This is a problem on BitSearch's side.");
+                err.message = format!("BitSearch unavailable: {failing}.");
             }
             err
         });
@@ -501,6 +501,16 @@ pub async fn search_with_report(
     }
 
     result
+}
+
+fn api_items(mut data: Value) -> CrawlResult<Vec<Value>> {
+    if data["success"] == false || truthy(&data["error"]) {
+        return Err(CrawlError::new("BitSearch API reported an error"));
+    }
+    match data.get_mut("results").map(Value::take) {
+        Some(Value::Array(items)) => Ok(items),
+        _ => Err(CrawlError::new("Invalid BitSearch API response")),
+    }
 }
 
 fn both_failed(api_errors: bool, website: &CrawlError) -> Option<String> {
@@ -591,12 +601,7 @@ async fn run(
                     if response.status == 429 { return Err(error.status(429)); }
                 }
                 if !(200..300).contains(&response.status) { return Err(http::status_error(&response)); }
-                let mut data = response.data();
-                let items = match data.get_mut("results").map(Value::take) {
-                    Some(Value::Array(items)) => items,
-                    _ => return Err(CrawlError::new("Invalid BitSearch API response")),
-                };
-                Ok(items)
+                api_items(response.data())
             })
             .await;
             match attempt {
@@ -734,6 +739,8 @@ async fn save_unique(
     log: &Log,
     how: &str,
 ) -> CrawlResult<usize> {
+    let mut usable = false;
+    let had_items = !items.is_empty();
     let fresh: Vec<(Value, String, String, f64)> = {
         let mut seen = seen.lock();
         items
@@ -749,13 +756,20 @@ async fn save_unique(
                 }
                 let title = js_string(item.get("title").filter(|v| !v.is_null()));
                 let size = number_or_zero(item.get("size"));
-                if title.is_empty() || size == 0.0 || !seen.insert(hash.clone()) {
+                if title.trim().is_empty() || !size.is_finite() || size <= 0.0 {
+                    return None;
+                }
+                usable = true;
+                if !seen.insert(hash.clone()) {
                     return None;
                 }
                 Some((item, hash, title, size))
             })
             .collect()
     };
+    if had_items && !usable {
+        return Err(CrawlError::new("Invalid BitSearch API result format"));
+    }
     let mut rows = Vec::new();
     for (item, hash, title, size) in fresh {
         let seeders = item.get("seeders").cloned().unwrap_or(Value::Null);
@@ -782,4 +796,23 @@ async fn save_unique(
         rows.len()
     ));
     save_torrents(engine, rows).await.map_err(CrawlError::new)
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_successful_empty_list_means_no_matches() {
+        assert!(api_items(json!({"results":[]})).unwrap().is_empty());
+        assert!(api_items(json!({"results":[{"title":"example"}]})).is_ok());
+        for data in [
+            json!({"success":false,"results":[]}),
+            json!({"error":"unavailable","results":[]}),
+            json!({"results":null}),
+            json!({"message":"try later"}),
+        ] {
+            assert!(api_items(data).is_err());
+        }
+    }
 }

@@ -342,7 +342,13 @@ fn first_page<'a>(
             Err(e) => Err(e),
         };
         match attempt {
-            Ok(page) if page.large_page_confirmed => return Ok((preferred, page)),
+            // Real pagination is sufficient to continue from the populated page.
+            Ok(page)
+                if page.large_page_confirmed
+                    || (!page.items.is_empty() && !page.next.is_empty()) =>
+            {
+                return Ok((preferred, page));
+            }
             Ok(_) => {}
             Err(err) => {
                 cancellation(opts.signal.as_ref())?;
@@ -425,4 +431,26 @@ pub async fn resolve_magnet(
         row["info_hash"].as_str().unwrap_or("").to_string(),
         row["magnet_link"].as_str().unwrap_or("").to_string(),
     ))
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_listing_empty_and_blocked() {
+        let url = "https://torrentela.com/all/torrents/test.html?i=250";
+        let html = r#"<table><tr><td><a href="/torrent/1/test.html">Test</a></td>
+            <td></td><td>1 GB</td><td>2</td><td>1</td></tr></table>
+            <a href="/all/torrents/test/2.html?i=250">2</a>"#;
+        let (page, _) = parse_sync(html, url).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next.len(), 1);
+        assert!(parse_sync("No results found", url)
+            .unwrap()
+            .0
+            .items
+            .is_empty());
+        assert!(parse_sync("Checking your browser", url).is_err());
+    }
 }

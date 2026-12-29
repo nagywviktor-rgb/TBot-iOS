@@ -173,7 +173,12 @@ struct SourceReport {
         if initial == .limited || message.contains("429") || message.contains("rate limit") {
             reason = "Too many requests. Try again later."
             if !found { result = .limited }
-        } else if initial == .timedOut || ["timeout","timed out","deadline exceeded"].contains(where:{ message.contains($0) }) {
+        } else if message.contains("neither its api nor its website answered in time") {
+            reason = "BitSearch’s API and website both timed out. Try again later."
+            if !found { result = .timedOut }
+        } else if message.contains("bitsearch unavailable") {
+            reason = "BitSearch’s API and website are unavailable. Try again later."
+        } else if initial == .timedOut || ["timeout","timed out","deadline exceeded","etimedout"].contains(where:{ message.contains($0) }) {
             reason = "The source didn’t respond in time."
             if !found { result = .timedOut }
         } else if message.contains("alist needs an https") {
@@ -182,12 +187,20 @@ struct SourceReport {
             reason = "Search isn’t enabled or indexed on this AList server."
         } else if message.contains("alist search failed (code 403)") {
             reason = "This AList account doesn’t have search access."
+        } else if message.contains("enotfound") || message.contains("getaddrinfo") {
+            reason = "The server name couldn’t be resolved. Check DNS or VPN settings."
+        } else if message.contains("econnrefused") {
+            reason = "The server refused the connection. Check the address and port."
+        } else if message.contains("socket hang up") || message.contains("econnreset") {
+            reason = "The connection closed before the response arrived."
+        } else if message.contains("tls connection failed") || message.contains("secure connection failed") {
+            reason = "HTTPS failed. Check whether the port supports HTTPS and has a trusted certificate."
         } else if message.contains("alist authentication failed") && message.contains("direct route") {
             reason = "Couldn’t connect to AList. Check the server’s HTTPS address and certificate."
         } else if message.contains("not configured") || source.str("lastErrorKind") == "not_configured" {
             reason = "Set up this source in Settings."
         } else if ["challenge","verification","cloudflare","anti-bot","waf block"].contains(where:{ message.contains($0) }) {
-            reason = "The site requires verification."
+            reason = "The site requires verification. Open the website, then retry."
         } else if message.contains("403") {
             reason = "The server refused access (HTTP 403)."
         } else if message.contains("http 5") || message.contains("status code 5") {
@@ -196,7 +209,7 @@ struct SourceReport {
             reason = "Couldn’t connect to the source."
         } else if ["401","login","sign in","authentication","unauthorized"].contains(where:{ message.contains($0) }) {
             reason = message.contains("mini4k") ? "Sign in to Mini4K below." : "Check this account in Settings."
-        } else if ["layout","invalid response","non-json","non-html","unrecognized"].contains(where:{ message.contains($0) }) {
+        } else if ["layout","invalid bitsearch api","invalid response","non-json","non-html","unrecognized"].contains(where:{ message.contains($0) }) {
             reason = "The response format wasn’t recognized."
         } else if message.contains("did not return a page") {
             reason = "The source page didn’t load."

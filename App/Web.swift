@@ -27,6 +27,11 @@ enum SourceSite: String, CaseIterable, Identifiable {
               url.user == nil, url.password == nil else { return false }
         return url.host == host
     }
+    // Verification widgets can live in HTTPS subframes. Keep top-level navigation on this source.
+    func allows(_ action:WKNavigationAction) -> Bool {
+        guard let frame = action.targetFrame, let url = action.request.url else { return false }
+        return frame.isMainFrame ? allows(url) : (url.scheme == "https" || url.absoluteString == "about:blank")
+    }
     // Keep cookies inside WebKit. Each source has a separate persistent profile.
     @MainActor private static var stores = [SourceSite:WKWebsiteDataStore]()
     @MainActor func configuration() -> WKWebViewConfiguration {
@@ -79,19 +84,14 @@ struct SessionHint: View {
 private struct VerificationPage: UIViewRepresentable {
     let site: SourceSite
     let term: String
+    let home: Bool
     @Binding var failed: Bool
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
         let parent: VerificationPage
         init(_ parent:VerificationPage) { self.parent = parent }
         func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction,
                      decisionHandler:@escaping (WKNavigationActionPolicy) -> Void) {
-            let url = action.request.url
-            if action.targetFrame?.isMainFrame == false {
-                decisionHandler(url?.scheme == "https" || url?.absoluteString == "about:blank" ? .allow : .cancel)
-                return
-            }
-            let allowed = action.targetFrame != nil && parent.site.allows(url)
-            decisionHandler(allowed ? .allow : .cancel)
+            decisionHandler(parent.site.allows(action) ? .allow : .cancel)
         }
         func webView(_ webView:WKWebView, didFailProvisionalNavigation navigation:WKNavigation!, withError error:Error) {
             if (error as NSError).code != NSURLErrorCancelled { parent.failed = true }
@@ -104,7 +104,7 @@ private struct VerificationPage: UIViewRepresentable {
     func makeUIView(context:Context) -> WKWebView {
         let view = WKWebView(frame:.zero,configuration:site.configuration())
         view.navigationDelegate = context.coordinator
-        view.load(URLRequest(url:site.searchURL(term)))
+        view.load(URLRequest(url:home ? URL(string:"https://\(site.host)/")! : site.searchURL(term)))
         return view
     }
     func updateUIView(_ view:WKWebView,context:Context) {}
@@ -116,6 +116,9 @@ struct VerificationSheet: View {
     let retry: () -> Void
     @State private var failed = false
     @State private var loadID = UUID()
+    @State private var home = false
+    @State private var showRecovery = false
+    @State private var confirmReset = false
     var body: some View {
         NavigationStack {
             VStack(spacing:0) {
@@ -128,8 +131,35 @@ struct VerificationSheet: View {
                         Button("Reload") { loadID = UUID(); failed = false }
                     }
                 } else {
-                    Text("Complete any verification on this site, then tap Retry.").font(.subheadline).padding()
-                    VerificationPage(site:site,term:term,failed:$failed).id(loadID)
+                    VStack(spacing:6) {
+                        Text("Complete any verification on this site, then tap Retry.")
+                        if showRecovery {
+                            HStack {
+                                Button("Reload") { loadID = UUID() }
+                                Spacer()
+                                Button("Open Homepage") { home = true; loadID = UUID() }
+                                Spacer()
+                                Button("Reset Site",role:.destructive) { confirmReset = true }
+                            }
+                        }
+                    }.font(.subheadline).padding()
+                    VerificationPage(site:site,term:term,home:home,failed:$failed).id(loadID)
+                        .task(id:loadID) {
+                            showRecovery = false
+                            do { try await Task.sleep(for:.seconds(12)) } catch { return }
+                            showRecovery = true
+                        }
+                }
+            }
+            .confirmationDialog("Clear cookies and website data for \(site.host)?",isPresented:$confirmReset,titleVisibility:.visible) {
+                Button("Clear Site Data",role:.destructive) {
+                    Task { @MainActor in
+                        let store = site.configuration().websiteDataStore
+                        await store.removeData(ofTypes:WKWebsiteDataStore.allWebsiteDataTypes(),modifiedSince:.distantPast)
+                        home = true
+                        failed = false
+                        loadID = UUID()
+                    }
                 }
             }
             .navigationTitle(site.host).navigationBarTitleDisplayMode(.inline)
@@ -172,6 +202,7 @@ struct VerificationSheet: View {
     let remove: () -> Void
     private var done = false
     private var responseStatus = 0
+    private var challenge = false
     private var documentID = 0
     private let view: WKWebView
     let site: SourceSite
@@ -186,10 +217,12 @@ struct VerificationSheet: View {
         view.navigationDelegate = self
     }
     func load(_ url:URL) {
-        view.load(URLRequest(url:url,timeoutInterval:10))
+        let slowListing = mode == "torrentela" || mode == "page"
+        view.load(URLRequest(url:url,timeoutInterval:slowListing ? 18 : 10))
         Task { [weak self] in
-            try? await Task.sleep(for:.seconds(12))
-            self?.finish("",failure:NSURLErrorTimedOut)
+            try? await Task.sleep(for:.seconds(slowListing ? 21 : 11))
+            guard let self else { return }
+            finish("",failure:challenge ? -20001 : NSURLErrorTimedOut)
         }
     }
     func finish(_ s:String,failure:Int? = nil) {
@@ -207,7 +240,7 @@ struct VerificationSheet: View {
             finish(url.absoluteString)
             return
         }
-        let allow = site.allows(url)
+        let allow = site.allows(action)
         decisionHandler(allow ? .allow : .cancel)
     }
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -217,8 +250,13 @@ struct VerificationSheet: View {
         }
         documentID += 1
         responseStatus = http.statusCode
-        // SeedHub may load an intermediate HTML page before the search document.
-        if site == .seed, http.statusCode == 403, http.mimeType == "text/html", site.allows(http.url) {
+        guard site.allows(http.url) else {
+            decisionHandler(.cancel)
+            finish("",failure:403)
+            return
+        }
+        challenge = http.value(forHTTPHeaderField:"cf-mitigated")?.lowercased() == "challenge"
+        if http.mimeType == "text/html" && (challenge || (site == .seed && http.statusCode == 403)) {
             decisionHandler(.allow)
         } else if http.statusCode >= 400 {
             decisionHandler(.cancel)
@@ -227,13 +265,34 @@ struct VerificationSheet: View {
             decisionHandler(.allow)
         }
     }
+    // A slow image or ad should not hold up an already parsed results table.
+    func webView(_ webView:WKWebView, didCommit navigation:WKNavigation!) {
+        guard mode == "torrentela", !challenge, responseStatus == 200 else { return }
+        let current = documentID
+        Task { [weak self] in
+            guard let self else { return }
+            while !done, documentID == current, view.isLoading {
+                try? await Task.sleep(for:.milliseconds(350))
+                guard !done, current == documentID, view.isLoading else { return }
+                let script = """
+                document.readyState !== 'loading' && document.querySelector('tr td a[href^="/torrent/"]')
+                    ? document.documentElement.outerHTML : ''
+                """
+                if let html = try? await view.evaluateJavaScript(script) as? String,
+                   !html.isEmpty, current == documentID, !done {
+                    finish(html)
+                    return
+                }
+            }
+        }
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let current = documentID
         Task { [weak self] in
             guard let self, !done, current == documentID else { return }
-            if responseStatus == 403 {
+            if responseStatus == 403 || challenge {
                 try? await Task.sleep(for:.seconds(7))
-                if current == documentID && !view.isLoading { finish("",failure:403) }
+                if current == documentID && !view.isLoading { finish("",failure:challenge ? -20001 : 403) }
                 return
             }
             if mode == "tabs" {

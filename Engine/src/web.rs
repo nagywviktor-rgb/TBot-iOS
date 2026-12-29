@@ -80,6 +80,7 @@ pub fn fail(id: u64, code: i32) {
     if let Some((_, tx)) = JOBS.lock().remove(&id) {
         let reason = match code {
             400..=599 => format!("Website returned HTTP {code}"),
+            -20001 => "Site verification required. Open the website.".into(),
             -1001 => "Website page timed out.".into(),
             -1206..=-1200 => "Website secure connection failed.".into(),
             _ => "Website connection failed.".into(),
@@ -115,9 +116,10 @@ mod tests {
 
     #[tokio::test]
     async fn browser_errors_reach_the_right_request() {
-        let (first, second, _) = tokio::join!(
+        let (first, second, verification, _) = tokio::join!(
             render("https://sidhub.cc/a", 1000, "page"),
             render("https://sidhub.cc/b", 1000, "page"),
+            render("https://sidhub.cc/c", 1000, "page"),
             async {
                 tokio::task::yield_now().await;
                 while let Some(job) = next() {
@@ -125,6 +127,8 @@ mod tests {
                     let id = job["id"].as_u64().unwrap();
                     if job["url"] == "https://sidhub.cc/a" {
                         fail(id, 403);
+                    } else if job["url"] == "https://sidhub.cc/c" {
+                        fail(id, -20001);
                     } else {
                         finish(id, "ok".into());
                     }
@@ -133,5 +137,6 @@ mod tests {
         );
         assert!(first.unwrap_err().contains("403"));
         assert_eq!(second.unwrap(), "ok");
+        assert!(verification.unwrap_err().contains("verification"));
     }
 }

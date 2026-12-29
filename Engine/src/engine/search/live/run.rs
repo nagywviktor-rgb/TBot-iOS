@@ -29,6 +29,8 @@ pub(super) fn source_timeout_ms(source: &str) -> u64 {
         "SeedHub" => 35_000,
         "Torrent Claw (VIP)" => 25_000,
         "WatchSoMuch" => 35_000,
+        // The listing may need a second page before it reports any progress.
+        "Torrentela" if crate::web::uses_session(source) => 45_000,
         "Torrentela" => 15_000,
         _ => 300_000,
     }

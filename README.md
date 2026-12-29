@@ -37,3 +37,16 @@ export IPHONEOS_DEPLOYMENT_TARGET=26.0
 cargo build --manifest-path Engine/Cargo.toml --locked --release --lib --target aarch64-apple-ios
 bash build.sh
 ```
+
+## Local source checks
+
+Use Python 3.11 or newer in an isolated environment. Run from the repository root.
+
+    python -m pip install playwright
+    python -m playwright install webkit
+    cargo build --locked --manifest-path Engine/Cargo.toml --example source_lab
+    python Tests/source_lab.py /path/outside/repo/report.jsonl --config /path/to/local/.env
+
+Keep the optional account configuration and reports outside this checkout. Real searches can count against API quotas. Use --limit 1 for a quick check or --sources "BitSearch API,Knaben" for a subset.
+
+The runner uses the mobile engine in a temporary library with fresh Playwright WebKit profiles. It cannot use phone sessions or handle interactive verification. Each line records one title with source status, counts, and browser timing. Filtered rows can occur under multiple sources after merging. An incomplete run, empty source, error, or invalid row produces a nonzero exit. Check the status before treating an empty search as an error. Device networking and UI behavior need separate verification.

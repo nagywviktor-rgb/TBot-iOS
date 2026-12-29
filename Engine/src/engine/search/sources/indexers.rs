@@ -295,7 +295,7 @@ impl HtmlGet {
     pub async fn get(&self, url: &str) -> CrawlResult<String> {
         let html = if self.torrentela && crate::web::uses_session("Torrentela") {
             cancellation(self.signal.as_ref())?;
-            let html = crate::web::render(url, 12000, "torrentela")
+            let html = crate::web::render(url, 23_000, "torrentela")
                 .await
                 .map_err(CrawlError::new)?;
             cancellation(self.signal.as_ref())?;

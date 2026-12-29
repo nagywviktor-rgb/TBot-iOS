@@ -102,23 +102,19 @@ struct Home: View {
     }
 
     // One persistent surface outside the push/pop animation. Its center and the
-    // Cloud button stay fixed as the search capsule grows equally in both directions.
+    // Cloud button stay fixed. Keep the field mounted so UIKit never has to reinsert it during a pop.
     private var actionBar: some View {
         let action = detail.map { library.sourceAction(for:$0) }
         let showingDetail = action != nil
         return GlassEffectContainer(spacing:8) {
             HStack(spacing:12) {
-                HStack(spacing:8) {
-                    Image(systemName:"magnifyingglass")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(showingDetail ? Color.white : Color.primary)
-                        .accessibilityHidden(true)
-                        .onTapGesture { if !showingDetail { editing = true } }
-                    if let action {
-                        Text(action).font(.headline).foregroundStyle(.white)
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                            .transition(.opacity)
-                    } else {
+                ZStack {
+                    Capsule().fill(Color.blue).opacity(showingDetail ? 1 : 0)
+                    HStack(spacing:8) {
+                        Image(systemName:"magnifyingglass")
+                            .font(.body.weight(.medium))
+                            .accessibilityHidden(true)
+                            .onTapGesture { editing = true }
                         TextField("Search titles",text:$query)
                             .focused($editing).submitLabel(.search)
                             .frame(minHeight:44).contentShape(Rectangle())
@@ -127,7 +123,6 @@ struct Home: View {
                             .onChange(of:editing) { _,active in
                                 if active { searchPresented = true }
                             }
-                            .transition(.opacity)
                         if searchPresented || editing || !query.isEmpty {
                             Button {
                                 editing = false
@@ -139,20 +134,28 @@ struct Home: View {
                             }.buttonStyle(.plain).accessibilityLabel("Close search").padding(.trailing,-12)
                         }
                     }
-                }
-                .padding(.horizontal,16)
-                .frame(maxWidth:.infinity)
-                .frame(height:showingDetail ? 54 : 48)
-                .glassEffect(.regular.tint(showingDetail ? Color.blue : Color.clear).interactive(),in:.capsule)
-                .accessibilityHidden(showingDetail)
-                .overlay {
-                    if let target = detail, let action {
-                        Button { sources = target } label: {
-                            Color.clear.contentShape(Capsule())
-                        }.buttonStyle(.plain).accessibilityLabel(action)
+                    .padding(.horizontal,16)
+                    .opacity(showingDetail ? 0 : 1)
+                    .allowsHitTesting(!showingDetail)
+                    .accessibilityHidden(showingDetail)
+
+                    Button {
+                        if let target = detail { sources = target }
+                    } label: {
+                        Label(action ?? "Find Sources",systemImage:"magnifyingglass")
+                            .font(.headline).foregroundStyle(.white)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .frame(maxWidth:.infinity,maxHeight:.infinity)
+                            .contentShape(Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .opacity(showingDetail ? 1 : 0)
+                    .allowsHitTesting(showingDetail)
+                    .accessibilityHidden(!showingDetail)
                 }
-                .animation(reduceMotion ? nil : .smooth(duration:0.32),value:showingDetail)
+                .frame(maxWidth:.infinity).frame(height:48)
+                .animation(reduceMotion ? nil : .easeInOut(duration:0.24),value:showingDetail)
+                .glassEffect(.regular.interactive(),in:.capsule)
                 Button {
                     editing = false
                     path.append(.cloud)
