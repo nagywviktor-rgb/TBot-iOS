@@ -151,7 +151,10 @@ struct Results: View {
                                             Text(report.state.rawValue)
                                         }.foregroundStyle(report.state.appearance.color)
                                     }.font(.subheadline)
-                                    if !report.detail.isEmpty {
+                                    if key == SourceSite.seed.rawValue, !running,
+                                       [.failed,.partial,.timedOut].contains(report.state), let reason = browser.seedIssue {
+                                        Text(reason).font(.footnote).foregroundStyle(.secondary)
+                                    } else if !report.detail.isEmpty {
                                         Text(report.detail).font(.footnote).foregroundStyle(.secondary)
                                     }
                                     if !running { SessionHint(source:key) }
@@ -173,6 +176,19 @@ struct Results: View {
                 if !running && snapshot.isEmpty && snapshot.error.isEmpty {
                     Text(snapshot.hasResponse ? "No matching releases. Try a shorter title." : "No results available. Check Source Status.")
                         .foregroundStyle(.secondary)
+                }
+            }
+            // A List row can be recycled or never appear while scrolled down.
+            .safeAreaInset(edge:.top,spacing:0) {
+                if running, let page = browser.activeCheck {
+                    VStack(spacing:6) {
+                        Text("Verifying SeedHub…").font(.subheadline.weight(.semibold))
+                        Text("Search continues automatically when the site is ready.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        SeedVerificationView(page:page).id(ObjectIdentifier(page))
+                            .frame(maxWidth:.infinity).frame(height:260)
+                    }
+                    .padding(.top,6).background(.background)
                 }
             }
             .navigationTitle("Sources").navigationBarTitleDisplayMode(.inline)
@@ -251,6 +267,7 @@ struct Results: View {
     func run(_ id: String) async {
         defer {
             if !Task.isCancelled && id == searchID {
+                browser.endSeedSearch()
                 if let retrySource, let report = snapshot.status[retrySource],
                    [.queued,.searching,.retrying].contains(report.state) {
                     snapshot.status[retrySource] = SourceReport(["status":"failed"])
@@ -266,6 +283,7 @@ struct Results: View {
         }
         let enabled = retrySource.map { [$0] } ?? key.sources
         guard !enabled.isEmpty else { snapshot.error = "Enable a source in Settings."; return }
+        if enabled.contains(SourceSite.seed.rawValue) { browser.beginSeedSearch() }
         // Render these searches in the same WebKit profiles as Open Website.
         for site in SourceSite.allCases where enabled.contains(site.rawValue) {
             tbot_web_use_session(site.rawValue)
