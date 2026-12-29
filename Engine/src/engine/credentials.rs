@@ -4,7 +4,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use http::StatusCode;
-use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -25,8 +24,6 @@ pub struct SourceSpec {
     pub fields: &'static [Field],
 }
 
-pub use super::net::routing::FILMPARSER_SOURCE;
-
 pub static SOURCES: &[SourceSpec] = &[
     SourceSpec { id: "opensubtitles", name: "OpenSubtitles", description: "English subtitles for new 115 saves. An API key is required; an optional account increases the download allowance.", fields: &[
         Field { key: "apiKey", label: "API key", kind: "password", required: true },
@@ -35,11 +32,6 @@ pub static SOURCES: &[SourceSpec] = &[
     ] },
     SourceSpec { id: "guangya", name: "Guangyapan", description: "Use your own client ID for cloud sign-in.", fields: &[
         Field { key:"clientID",label:"Client ID",kind:"password",required:true },
-    ] },
-    SourceSpec { id: "filmparser", name: FILMPARSER_SOURCE, description: "Account used to search Filmparser releases.", fields: &[
-        Field { key: "signingKey",label:"Signing key",kind:"password",required:true },
-        Field { key: "email", label: "Email", kind: "email", required: true },
-        Field { key: "password", label: "Password", kind: "password", required: true },
     ] },
     SourceSpec { id: "mini4k", name: "Mini4K", description: "Account used to access Mini4K releases.", fields: &[
         Field { key: "username", label: "Username", kind: "text", required: true },
@@ -66,8 +58,6 @@ fn env_key(id: &str, key: &str) -> &'static [&'static str] {
         ("opensubtitles", "apiKey") => &["OPENSUBTITLES_API_KEY"],
         ("opensubtitles", "username") => &["OPENSUBTITLES_USERNAME"],
         ("opensubtitles", "password") => &["OPENSUBTITLES_PASSWORD"],
-        ("filmparser", "email") => &["FILMPARSER_EMAIL"],
-        ("filmparser", "password") => &["FILMPARSER_PASSWORD"],
         ("mini4k", "username") => &["MINI4K_USERNAME"],
         ("mini4k", "password") => &["MINI4K_PASSWORD"],
         ("alist", "host") => &["ALIST_HOST"],
@@ -123,14 +113,6 @@ fn spec(id: &str) -> Option<&'static SourceSpec> {
 static EMPTY: Value = Value::String(String::new());
 
 pub fn normalize(id: &str, raw: &Value) -> Result<Map<String, Value>, (StatusCode, String)> {
-    normalize_fields(id, raw, false)
-}
-
-fn normalize_fields(
-    id: &str,
-    raw: &Value,
-    loading: bool,
-) -> Result<Map<String, Value>, (StatusCode, String)> {
     let source = spec(id).ok_or_else(|| invalid("Unknown source or invalid credentials."))?;
     let raw = raw
         .as_object()
@@ -143,11 +125,9 @@ fn normalize_fields(
     }
     let mut values = Map::new();
     for field in source.fields {
-        let required =
-            field.required && !(loading && id == "filmparser" && field.key == "signingKey");
         let given = raw
             .get(field.key)
-            .or(if required { None } else { Some(&EMPTY) });
+            .or(if field.required { None } else { Some(&EMPTY) });
         let value = given
             .and_then(Value::as_str)
             .filter(|v| v.len() <= 8192 && !v.contains(['\0', '\r', '\n']));
@@ -159,7 +139,7 @@ fn normalize_fields(
         } else {
             value.trim().to_string()
         };
-        if required && value.is_empty() {
+        if field.required && value.is_empty() {
             return Err(invalid(format!("{} is required.", field.label)));
         }
         values.insert(field.key.into(), Value::String(value));
@@ -229,9 +209,7 @@ fn load(path: &std::path::Path) -> Loaded {
     };
     let mut loaded = Loaded::default();
     for (id, values) in sources {
-        // Desktop exports can omit the separate client key. Keep valid account
-        // fields editable, but don't mark the account ready or use it yet.
-        match normalize_fields(id, values, true) {
+        match normalize(id, values) {
             Ok(values) => {
                 loaded.saved.insert(id.clone(), values);
             }
@@ -344,17 +322,6 @@ fn describe(engine: &Shared, source: &SourceSpec) -> Value {
     json!({ "id": source.id, "name": source.name, "description": source.description, "fields": fields, "configured": configured })
 }
 
-type Validator = fn(
-    Shared,
-    Map<String, Value>,
-) -> futures::future::BoxFuture<'static, Result<(), (StatusCode, String)>>;
-static VALIDATORS: Lazy<Mutex<HashMap<&'static str, Validator>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
-
-pub fn register_validator(id: &'static str, validator: Validator) {
-    VALIDATORS.lock().insert(id, validator);
-}
-
 async fn validate(
     engine: &Shared,
     id: &str,
@@ -390,11 +357,7 @@ async fn validate(
             Err(failure())
         };
     }
-    let validator = VALIDATORS.lock().get(id).copied();
-    match validator {
-        Some(check) => check(engine.clone(), values.clone()).await,
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 pub async fn save(engine: &Shared, id: &str, raw: &Value) -> Result<Value, (StatusCode, String)> {
@@ -512,18 +475,4 @@ async fn post(State(engine): State<Shared>, Json(body): Json<Value>) -> Response
 
 pub fn routes() -> Router<Shared> {
     Router::new().route("/api/source-credentials", get(list).post(post))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn incomplete_import_can_be_edited_but_not_submitted() {
-        let entry = json!({"email":"example@example.invalid","password":"example"});
-        let loaded = normalize_fields("filmparser", &entry, true).unwrap();
-        assert_eq!(loaded["signingKey"], "");
-        assert_eq!(loaded["email"], entry["email"]);
-        assert!(normalize("filmparser", &entry).is_err());
-        assert!(normalize_fields("filmparser", &json!({"email":"a"}), true).is_err());
-    }
 }

@@ -5,7 +5,21 @@ fn offline_library_and_boundaries() {
     start(root.to_str().unwrap()).unwrap();
     let v = request("/mobile/sources", "").unwrap();
     let names = v["sources"].as_array().unwrap();
-    assert_eq!(names.len(), 11);
+    assert_eq!(
+        v["sources"],
+        serde_json::json!([
+            "AList",
+            "Knaben",
+            "Mini4k",
+            "BitSearch API",
+            "BT4G",
+            "LimeTorrents",
+            "SeedHub",
+            "Torrent Claw (VIP)",
+            "WatchSoMuch",
+            "Torrentela"
+        ])
+    );
     assert!(names.iter().any(|n| n == "SeedHub"));
     assert!(names.iter().any(|n| n == "Mini4k"));
     assert!(!names.iter().any(|n| n.as_str().unwrap().contains("Sheet")));
@@ -17,6 +31,12 @@ fn offline_library_and_boundaries() {
         .unwrap()
         .iter()
         .all(|v| v["configured"] == false));
+    assert!(!fields.to_string().to_lowercase().contains("filmparser"));
+    assert!(request(
+        "/api/source-credentials",
+        r#"{"source":"filmparser","values":{}}"#
+    )
+    .is_err());
     request("/api/live-search?searchId=missing-key&query=Example&category=All&sources=Torrent%20Claw%20%28VIP%29", "").unwrap();
     let status = request("/api/live-search/status?searchId=missing-key", "").unwrap();
     assert_eq!(status["sources"]["Torrent Claw (VIP)"]["status"], "skipped");

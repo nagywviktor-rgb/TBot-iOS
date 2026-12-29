@@ -176,21 +176,6 @@ struct SourceReport {
         } else if initial == .timedOut || ["timeout","timed out","deadline exceeded"].contains(where:{ message.contains($0) }) {
             reason = "The source didn’t respond in time."
             if !found { result = .timedOut }
-        } else if message.contains("filmparser rejected") && message.contains("account quota") {
-            reason = "Filmparser reports that the account quota has been reached."
-            if !found { result = .limited }
-        } else if message.contains("filmparser rejected") && message.contains("account permission") {
-            reason = "Filmparser requires additional account access."
-        } else if message.contains("filmparser rejected") && message.contains("site verification") {
-            reason = "Filmparser requires verification on its website."
-        } else if message.contains("filmparser rejected") && message.contains("request authorization") {
-            reason = "Filmparser refused request authorization. Check the signing key."
-        } else if message.contains("filmparser rejected details") {
-            reason = "Signed in, but Filmparser denied access to release details" + (message.contains("403") ? " (HTTP 403)." : ".")
-        } else if message.contains("filmparser rejected search") {
-            reason = "Filmparser refused the title search."
-        } else if message.contains("filmparser rejected login") {
-            reason = "Filmparser rejected sign-in. Check your account."
         } else if message.contains("alist needs an https") {
             reason = "Enter the HTTPS address of your AList server."
         } else if message.contains("alist search index") {
@@ -199,9 +184,6 @@ struct SourceReport {
             reason = "This AList account doesn’t have search access."
         } else if message.contains("alist authentication failed") && message.contains("direct route") {
             reason = "Couldn’t connect to AList. Check the server’s HTTPS address and certificate."
-        } else if message.contains("sign in to filmparser") || message.contains("signing key") || message.contains("filmparser rejected access") {
-            reason = "Check the email, password and signing key in Settings."
-            if !found { result = .skipped }
         } else if message.contains("not configured") || source.str("lastErrorKind") == "not_configured" {
             reason = "Set up this source in Settings."
         } else if ["challenge","verification","cloudflare","anti-bot","waf block"].contains(where:{ message.contains($0) }) {

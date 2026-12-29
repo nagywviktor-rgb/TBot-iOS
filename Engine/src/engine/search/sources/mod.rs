@@ -13,4 +13,3 @@ pub mod torrentela;
 pub mod watchsomuch;
 
 pub mod additional;
-pub mod filmparser;

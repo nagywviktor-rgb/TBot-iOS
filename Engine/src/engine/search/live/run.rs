@@ -30,7 +30,6 @@ pub(super) fn source_timeout_ms(source: &str) -> u64 {
         "Torrent Claw (VIP)" => 25_000,
         "WatchSoMuch" => 35_000,
         "Torrentela" => 15_000,
-        crate::engine::credentials::FILMPARSER_SOURCE => 25_000,
         _ => 300_000,
     }
 }

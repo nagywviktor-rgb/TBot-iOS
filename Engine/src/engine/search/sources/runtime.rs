@@ -1,4 +1,3 @@
-use crate::engine::credentials::FILMPARSER_SOURCE;
 use crate::engine::net::Route;
 use crate::engine::search::http::{self, Req, Resp};
 use crate::engine::search::task::{guarded, throw_if_cancelled, CrawlError, CrawlResult, Signal};
@@ -155,10 +154,6 @@ fn backup_after(
     match source {
         "Torrentela" if method == reqwest::Method::GET => {
             Some((std::time::Duration::from_secs(5), None))
-        }
-
-        FILMPARSER_SOURCE if route == Some(Route::Direct) => {
-            Some((std::time::Duration::from_secs(2), Some(Route::Proxy)))
         }
 
         "WatchSoMuch"

@@ -151,6 +151,7 @@ enum Catalog {
         do {
             try await Engine.boot()
             sources = try await Engine.call("/mobile/sources")["sources"] as? [String] ?? []
+            if !sources.isEmpty { disabled.formIntersection(sources) }
             ready = true
             await reload()
         } catch { self.error = error.localizedDescription }

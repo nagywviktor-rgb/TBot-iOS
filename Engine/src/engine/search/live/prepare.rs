@@ -1,6 +1,5 @@
 use super::plan::{is_cjk_query, translation_input, SourceFilter};
 use super::registry;
-use crate::engine::credentials::FILMPARSER_SOURCE;
 use crate::engine::search::library::translate;
 use crate::engine::search::sources;
 use crate::engine::search::tmdb::{sanitize_user_text, search_pick, warm_title_identity};
@@ -16,11 +15,6 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-const FILMPARSER_EVERY: Duration = Duration::from_secs(60);
-
-#[derive(Default)]
-struct FilmparserPrepared(Mutex<Option<Instant>>);
 
 const WARM_EVERY: Duration = Duration::from_secs(60);
 
@@ -109,16 +103,6 @@ async fn prepare_search(
             async move { warm_title_identity(&identity_engine, &query, &pick).await }.boxed(),
         );
     }
-    if filter.includes(FILMPARSER_SOURCE) && due(&engine.ext(FilmparserPrepared::default).0) {
-        let client = sources::filmparser::default_client(&engine);
-        if client.require_account().is_ok() {
-            work.push(async move {
-                if let Err(err) = client.login(None).await {
-                    crate::log::log(format!("[Search Prepare] [{FILMPARSER_SOURCE}] Sign-in before the search failed: {}", err.message));
-                }
-            }.boxed());
-        }
-    }
     if filter.includes("Mini4k") {
         let engine = engine.clone();
         let log: Log = Arc::new(|message: &str| {
@@ -150,13 +134,4 @@ async fn prepare_search(
         }
     }
     futures::future::join_all(work).await;
-}
-
-fn due(last: &Mutex<Option<Instant>>) -> bool {
-    let mut last = last.lock();
-    if last.is_some_and(|at| at.elapsed() < FILMPARSER_EVERY) {
-        return false;
-    }
-    *last = Some(Instant::now());
-    true
 }

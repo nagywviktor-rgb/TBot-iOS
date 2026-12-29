@@ -103,7 +103,6 @@ private enum Recovery: Identifiable {
     }
     static func accountID(_ source:String) -> String? {
         if source == "AList" { return "alist" }
-        if source.contains("filmparser.xyz") { return "filmparser" }
         if source.hasPrefix("Torrent Claw") { return "torrentclaw" }
         if source == "BitSearch API" { return "bitsearch" }
         return nil

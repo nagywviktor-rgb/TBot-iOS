@@ -755,7 +755,7 @@ pub fn source_routes_from(names: &Value, local: &Value) -> Value {
                 None => "unknown",
             }
         };
-        let mode = if matches!(name, "BitSearch API" | routing::FILMPARSER_SOURCE) {
+        let mode = if name == "BitSearch API" {
             "dual"
         } else {
             primary
@@ -770,7 +770,6 @@ pub fn source_routes_from(names: &Value, local: &Value) -> Value {
         };
         let description = match name {
             "BitSearch API" => "Seeders and size use the saved proxy first. Direct is tried only when the proxy cannot be reached (not after a timeout), within the same request deadline.",
-            routing::FILMPARSER_SOURCE => "Searches and release lists connect directly, with a copy through the saved proxy when direct fails or is slow. Sign-in uses the saved proxy.",
             _ => match mode {
                 "local" => "Searches the saved local index.",
                 "direct" => "Source requests connect directly, with no proxy fallback.",

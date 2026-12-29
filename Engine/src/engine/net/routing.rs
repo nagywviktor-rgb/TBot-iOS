@@ -2,8 +2,6 @@ use super::settings::ProxySettings;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
-pub const FILMPARSER_SOURCE: &str = "不太灵（filmparser.xyz)";
-
 pub const SOURCE_ROUTES: &[(&str, Route)] = &[
     ("AList", Route::Direct),
     ("Knaben", Route::Direct),
@@ -11,7 +9,6 @@ pub const SOURCE_ROUTES: &[(&str, Route)] = &[
     ("BitSearch API", Route::Direct),
     ("BT4G", Route::Direct),
     ("LimeTorrents", Route::Direct),
-    (FILMPARSER_SOURCE, Route::Direct),
     ("SeedHub", Route::Direct),
     ("Torrent Claw (VIP)", Route::Direct),
     ("WatchSoMuch", Route::Direct),
@@ -85,7 +82,6 @@ pub const SOURCE_HOSTS: &[(&str, &str)] = &[
     ("Mini4k", "mini4k.io"),
     ("Mini4k", "mini4k.com"),
     ("LimeTorrents", "limetorrents.fun"),
-    (FILMPARSER_SOURCE, "filmparser.xyz"),
     ("SeedHub", "seedhub.cc"),
     ("Torrent Claw (VIP)", "torrentclaw.com"),
     ("WatchSoMuch", "watchsomuch.to"),

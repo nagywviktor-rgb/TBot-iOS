@@ -19,7 +19,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(7);
 const DNS_IO_TIMEOUT: Duration = Duration::from_secs(7);
 pub(crate) static LAN_AUTH: Lazy<String> =
     Lazy::new(|| format!("TBot-Lan {}", hex::encode(rand::random::<[u8; 16]>())));
-const SLOW_ANSWER_HOSTS: [&str; 1] = ["www.filmparser.xyz"];
 const SLOW_ANSWER_IDLE: Duration = Duration::from_secs(50);
 static ADDED_SLOW_HOSTS: Lazy<Mutex<std::collections::HashSet<String>>> =
     Lazy::new(Default::default);
@@ -31,17 +30,14 @@ pub fn allow_slow_answers(host: &str) {
 
 fn add_slow_host(added: &mut std::collections::HashSet<String>, host: &str) {
     let host = host.to_ascii_lowercase();
-    if !host.is_empty()
-        && !SLOW_ANSWER_HOSTS.contains(&host.as_str())
-        && added.len() < MAX_ADDED_SLOW_HOSTS
-    {
+    if !host.is_empty() && added.len() < MAX_ADDED_SLOW_HOSTS {
         added.insert(host);
     }
 }
 
 fn idle_limit(host: &str) -> Duration {
     let host = host.to_ascii_lowercase();
-    if SLOW_ANSWER_HOSTS.contains(&host.as_str()) || ADDED_SLOW_HOSTS.lock().contains(&host) {
+    if ADDED_SLOW_HOSTS.lock().contains(&host) {
         SLOW_ANSWER_IDLE
     } else {
         IO_TIMEOUT

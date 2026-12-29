@@ -320,18 +320,9 @@ pub(super) fn plan_tasks(
             continue;
         }
 
-        let usable = if name == crate::engine::credentials::FILMPARSER_SOURCE {
-            !sources::filmparser::bilingual_keywords(
-                &keywords.english,
-                identity,
-                Some(keywords.chinese_source_query.as_str()),
-            )
-            .is_empty()
-        } else {
-            !sources::additional::search_keywords(&keywords.english, identity).is_empty()
-                || (name == "WatchSoMuch"
-                    && identity.and_then(|i| i.get("imdbId")).is_some_and(truthy))
-        };
+        let usable = !sources::additional::search_keywords(&keywords.english, identity).is_empty()
+            || (name == "WatchSoMuch"
+                && identity.and_then(|i| i.get("imdbId")).is_some_and(truthy));
         if !usable {
             continue;
         }

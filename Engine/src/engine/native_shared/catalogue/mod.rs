@@ -9,7 +9,6 @@ pub const LIVE: &[&str] = &[
     "Torrent Claw (VIP)",
     "WatchSoMuch",
     "Torrentela",
-    "不太灵（filmparser.xyz)",
 ];
 pub const LOCAL: &[&str] = &[];
 pub fn names() -> Vec<&'static str> {

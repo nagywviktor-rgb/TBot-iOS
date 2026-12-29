@@ -489,8 +489,10 @@ const RETIRED: &[&str] = &[
     "mukaku",
     "the pirate bay",
     "bitsearch web",
+    "不太灵（filmparser.xyz)",
+    "filmparser",
 ];
-const RETIRE_KEY: &str = "migration_retired_sources_20260920_bitsearch_web";
+const RETIRE_KEY: &str = "migration_retired_sources_ios_1_1_5";
 
 fn surviving(raw: &str) -> Vec<String> {
     raw.split(',')
@@ -498,6 +500,29 @@ fn surviving(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty() && !RETIRED.contains(&s.to_lowercase().as_str()))
         .map(str::to_string)
         .collect()
+}
+
+fn promote_alternate(c: &Connection, id: i64) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let alt: Option<i64> = c
+        .query_row(
+            "SELECT a.id FROM torrent_alt_magnets a WHERE a.torrent_id=?1
+         AND trim(a.source) <> '' AND NOT EXISTS (
+            SELECT 1 FROM torrents t WHERE t.info_hash=a.info_hash AND t.id<>?1
+         ) ORDER BY a.id LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(alt) = alt else { return Ok(false) };
+    c.execute(
+        "UPDATE torrents SET (magnet_link, info_hash, source) =
+        (SELECT magnet_link, info_hash, source FROM torrent_alt_magnets WHERE id=?1)
+        WHERE id=?2",
+        [alt, id],
+    )?;
+    c.execute("DELETE FROM torrent_alt_magnets WHERE id=?1", [alt])?;
+    Ok(true)
 }
 
 fn retire_sources(connection: &Connection) -> rusqlite::Result<()> {
@@ -538,6 +563,10 @@ fn retire_sources(connection: &Connection) -> rusqlite::Result<()> {
                 let source = row.get("source").and_then(Value::as_str).unwrap_or("");
                 let keep = surviving(source);
                 if keep.is_empty() {
+                    // Alternates have already been cleaned in the first pass.
+                    if table == "torrents" && promote_alternate(&transaction, id)? {
+                        continue;
+                    }
                     deletions.push(id);
                 } else if keep.join(",") != source {
                     let joined = keep.join(",");
@@ -682,4 +711,53 @@ pub fn background(connection: &mut Connection, db: &Db) -> rusqlite::Result<()> 
     transaction.commit()?;
     log("[Migration] FTS5 index verified successfully.");
     Ok(())
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    #[test]
+    fn remove_retired_only_results_and_keep_other_providers() -> rusqlite::Result<()> {
+        let c = Connection::open_in_memory()?;
+        c.execute_batch(TABLES)?;
+        c.execute_batch(
+            r#"
+        INSERT INTO settings(key,value) VALUES
+         ('migration_retired_sources_20260920_bitsearch_web','1'),
+         ('live_source_toggles','{"filmparser":true,"SeedHub":false}');
+        INSERT INTO crawler_status(source) VALUES ('不太灵（filmparser.xyz)'),('SeedHub');
+        INSERT INTO torrents(id,title,source,magnet_link) VALUES
+         (1,'obsolete','不太灵（filmparser.xyz)','one'),
+         (2,'shared','SeedHub,不太灵（filmparser.xyz)','two'),
+         (3,'alternate','filmparser','three');
+        INSERT INTO torrent_alt_magnets(torrent_id,source,magnet_link,info_hash) VALUES
+         (3,'filmparser','bad','old'),(3,'Torrentela','good','new');
+        "#,
+        )?;
+        retire_sources(&c)?;
+        retire_sources(&c)?;
+        assert_eq!(
+            setting(&c, "live_source_toggles")?.as_deref(),
+            Some(r#"{"SeedHub":false}"#)
+        );
+        let string = |sql| c.query_row(sql, [], |r| r.get::<_, String>(0));
+        assert_eq!(
+            string("SELECT group_concat(source) FROM crawler_status")?,
+            "SeedHub"
+        );
+        assert_eq!(
+            string("SELECT group_concat(source) FROM (SELECT source FROM torrents ORDER BY id)")?,
+            "SeedHub,Torrentela"
+        );
+        assert_eq!(
+            string("SELECT magnet_link || info_hash FROM torrents WHERE id=3")?,
+            "goodnew"
+        );
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM torrent_alt_magnets", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
 }

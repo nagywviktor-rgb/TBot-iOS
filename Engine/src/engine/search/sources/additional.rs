@@ -1,6 +1,5 @@
-use super::runtime::{cancellation, normalize_row, AdapterOpts, OnRows, RowFilter};
-use super::{filmparser, torrentela, watchsomuch};
-use crate::engine::credentials::FILMPARSER_SOURCE;
+use super::runtime::{cancellation, AdapterOpts, OnRows, RowFilter};
+use super::{torrentela, watchsomuch};
 use crate::engine::search::library::write::save_torrents;
 use crate::engine::search::task::{current_signal, CrawlError, CrawlResult, Signal};
 use crate::engine::search::util::{js_string, json_num, nfkc, number_or_zero, squash, truthy, Row};
@@ -18,7 +17,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub const ADDITIONAL_SOURCES: [&str; 3] = ["WatchSoMuch", "Torrentela", FILMPARSER_SOURCE];
+pub const ADDITIONAL_SOURCES: [&str; 2] = ["WatchSoMuch", "Torrentela"];
 
 pub struct SearchOptions {
     pub listing_filter: Option<Value>,
@@ -145,15 +144,11 @@ fn merge_reasons(values: &[Option<&Value>]) -> String {
 enum AdditionalSource {
     WatchSoMuch,
     Torrentela,
-    Filmparser,
 }
 
 impl AdditionalSource {
-    const ALL: [AdditionalSource; 3] = [
-        AdditionalSource::WatchSoMuch,
-        AdditionalSource::Torrentela,
-        AdditionalSource::Filmparser,
-    ];
+    const ALL: [AdditionalSource; 2] =
+        [AdditionalSource::WatchSoMuch, AdditionalSource::Torrentela];
 
     fn parse(name: &str) -> Option<AdditionalSource> {
         AdditionalSource::ALL
@@ -165,29 +160,11 @@ impl AdditionalSource {
         match self {
             AdditionalSource::WatchSoMuch => "WatchSoMuch",
             AdditionalSource::Torrentela => "Torrentela",
-            AdditionalSource::Filmparser => FILMPARSER_SOURCE,
-        }
-    }
-
-    fn streams_prepared_rows(self) -> bool {
-        match self {
-            AdditionalSource::WatchSoMuch | AdditionalSource::Torrentela => true,
-            AdditionalSource::Filmparser => false,
         }
     }
 
     fn overlaps_title_queries(self) -> bool {
-        match self {
-            AdditionalSource::Filmparser | AdditionalSource::Torrentela => true,
-            AdditionalSource::WatchSoMuch => false,
-        }
-    }
-
-    fn can_defer_details(self) -> bool {
-        match self {
-            AdditionalSource::WatchSoMuch | AdditionalSource::Torrentela => true,
-            AdditionalSource::Filmparser => false,
-        }
+        self == AdditionalSource::Torrentela
     }
 }
 
@@ -233,20 +210,7 @@ async fn plan_queries(
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default(),
     };
-    let mut queries = match source {
-        AdditionalSource::Filmparser => {
-            let chinese = options
-                .listing_filter
-                .as_ref()
-                .and_then(|f| f.get("chineseQuery"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            filmparser::bilingual_keywords(keywords, identity.as_ref(), chinese.as_deref())
-        }
-        AdditionalSource::WatchSoMuch | AdditionalSource::Torrentela => {
-            search_keywords(keywords, identity.as_ref())
-        }
-    };
+    let mut queries = search_keywords(keywords, identity.as_ref());
     let imdb = identity
         .as_ref()
         .and_then(|i| i.get("imdbId"))
@@ -378,13 +342,9 @@ fn combined_signal(signal: Option<Signal>) -> (Option<Signal>, Option<AbortRelay
     }
 }
 
-type Normalize = Arc<dyn Fn(Row) -> BoxFuture<'static, Option<Row>> + Send + Sync>;
 type Save = Arc<dyn Fn(Vec<Row>) -> BoxFuture<'static, Result<usize, String>> + Send + Sync>;
 
 struct ResultSink {
-    prepared: bool,
-    normalize: Normalize,
-    filter: RowFilter,
     save: Save,
     media_type: String,
     signal: Option<Signal>,
@@ -394,18 +354,13 @@ struct ResultSink {
 }
 
 impl ResultSink {
-    fn new(
-        prepared: bool,
-        normalize: Normalize,
-        filter: RowFilter,
-        save: Save,
-        media_type: String,
-        signal: Option<Signal>,
-    ) -> ResultSink {
+    fn for_source(engine: &Shared, media_type: String, signal: Option<Signal>) -> ResultSink {
+        let engine = engine.clone();
+        let save: Save = Arc::new(move |rows: Vec<Row>| {
+            let engine = engine.clone();
+            async move { save_torrents(&engine, rows).await }.boxed()
+        });
         ResultSink {
-            prepared,
-            normalize,
-            filter,
             save,
             media_type,
             signal,
@@ -413,31 +368,6 @@ impl ResultSink {
             committed: Mutex::default(),
             saved: AtomicUsize::new(0),
         }
-    }
-
-    fn for_source(
-        engine: &Shared,
-        source: AdditionalSource,
-        filter: RowFilter,
-        media_type: String,
-        signal: Option<Signal>,
-    ) -> ResultSink {
-        let name = source.name();
-        let normalize: Normalize =
-            Arc::new(move |row: Row| async move { normalize_row(&row, Some(name)).await }.boxed());
-        let engine = engine.clone();
-        let save: Save = Arc::new(move |rows: Vec<Row>| {
-            let engine = engine.clone();
-            async move { save_torrents(&engine, rows).await }.boxed()
-        });
-        ResultSink::new(
-            source.streams_prepared_rows(),
-            normalize,
-            filter,
-            save,
-            media_type,
-            signal,
-        )
     }
 
     fn on_rows(self: &Arc<Self>) -> OnRows {
@@ -455,30 +385,11 @@ impl ResultSink {
             if item.get("category").and_then(Value::as_str) == Some("Other") {
                 continue;
             }
-            let row = if self.prepared {
-                item
-            } else {
-                let Some(row) = (self.normalize)(item).await else {
-                    continue;
-                };
-                if !(self.filter)(row.clone()).await {
-                    continue;
-                }
-                row
-            };
-            if let Some(row) = self.remember(row) {
+            if let Some(row) = self.remember(item) {
                 fresh.push(row);
             }
         }
         self.store(fresh).await
-    }
-
-    async fn finish(&self, rows: Vec<Row>) -> CrawlResult<()> {
-        if self.prepared {
-            return self.deliver(rows).await;
-        }
-
-        cancellation(self.signal.as_ref())
     }
 
     fn remember(&self, mut row: Row) -> Option<Row> {
@@ -590,8 +501,6 @@ pub async fn search_source(
     let filter = create_listing_filter(listing_options).await;
     let sink = Arc::new(ResultSink::for_source(
         engine,
-        source,
-        filter.clone(),
         plan.media_type.clone(),
         signal.clone(),
     ));
@@ -599,32 +508,11 @@ pub async fn search_source(
         signal,
         filter: Some(filter),
         on_rows: Some(sink.on_rows()),
-        defer_details: source.can_defer_details() && options.defer_details,
+        defer_details: options.defer_details,
         identity: plan.identity.clone(),
         category: plan.category.clone(),
         ..Default::default()
     };
-    let fp_state = match source {
-        AdditionalSource::Filmparser => Some(filmparser::AdapterState {
-            client: filmparser::default_client(engine),
-            seen: Mutex::new(HashSet::new()),
-            claims: Mutex::default(),
-        }),
-        AdditionalSource::WatchSoMuch | AdditionalSource::Torrentela => None,
-    };
-    let fp_state = fp_state.as_ref();
-    if let Some(state) = fp_state {
-        let shortcut_opts = AdapterOpts {
-            report: options.report.clone(),
-            ..opts.clone()
-        };
-        if filmparser::try_douban_rows(state, &plan.queries, log, &shortcut_opts)
-            .await?
-            .is_some()
-        {
-            return Ok(sink.saved());
-        }
-    }
     let fetch = move |query: String, opts: AdapterOpts| async move {
         match source {
             AdditionalSource::WatchSoMuch => {
@@ -633,10 +521,6 @@ pub async fn search_source(
             AdditionalSource::Torrentela => {
                 torrentela::fetch_torrentela_rows(engine, &query, log, &opts).await
             }
-            AdditionalSource::Filmparser => match fp_state {
-                Some(state) => filmparser::fetch_filmparser_rows(state, &query, log, &opts).await,
-                None => Err(CrawlError::new("Filmparser client unavailable")),
-            },
         }
     };
     run_aliases(source, &plan.queries, &coverage, &sink, log, opts, fetch).await
@@ -703,7 +587,7 @@ where
                 coverage.report(&query, json!({ "pagesFetched": 0 }));
                 let rows = fetch(query.clone(), query_opts).await?;
                 cancellation(Some(local))?;
-                sink.finish(rows).await
+                sink.deliver(rows).await
             }
             .map(move |result| (query_key, result))
         })
@@ -725,13 +609,8 @@ where
                 if stop {
                     local.abort(failures.last().unwrap().clone());
                     if concurrent {
-                        let label = if source == AdditionalSource::Filmparser {
-                            "Filmparser"
-                        } else {
-                            name
-                        };
                         for pending in queries.iter().filter(|q| !settled.contains(*q)) {
-                            coverage.report(pending, json!({ "partial": true, "reason": format!("Skipped after another {label} title query failed.") }));
+                            coverage.report(pending, json!({ "partial": true, "reason": format!("Skipped after another {name} title query failed.") }));
                         }
                     }
                     break;

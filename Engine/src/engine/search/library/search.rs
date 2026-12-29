@@ -26,8 +26,6 @@ pub(crate) fn source_key(raw: &str) -> &str {
         "bitsearch"
     } else if name.eq_ignore_ascii_case("torrentclaw") {
         "Torrent Claw (VIP)"
-    } else if name.eq_ignore_ascii_case("filmparser") {
-        crate::engine::credentials::FILMPARSER_SOURCE
     } else {
         name
     }
@@ -104,7 +102,7 @@ pub(crate) fn parse_query_operators(raw_query: &str, explicit_source: &str) -> P
         }
 
         let source_re = re!(
-            r"(?i)(?:^|\s)(source:(mini4k|alist|115|115api|115sheet|qqsheet|knaben|solidtorrents|bitsearch|bt4g|limetorrents|seedhub|torrentclaw|watchsomuch|torrentela|filmparser)|(mini4k|alist|115api|knaben|solidtorrents))(?:\s|$)"
+            r"(?i)(?:^|\s)(source:(mini4k|alist|115|115api|115sheet|qqsheet|knaben|solidtorrents|bitsearch|bt4g|limetorrents|seedhub|torrentclaw|watchsomuch|torrentela)|(mini4k|alist|115api|knaben|solidtorrents))(?:\s|$)"
         );
         while let Some(c) = source_re.captures(&working) {
             let span = c.get(1).unwrap();

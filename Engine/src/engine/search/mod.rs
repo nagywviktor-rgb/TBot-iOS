@@ -25,6 +25,5 @@ pub fn noop_log() -> Log {
 }
 
 pub fn routes() -> Router<Shared> {
-    sources::filmparser::register();
     Router::new().merge(routes::routes()).merge(live::routes())
 }
