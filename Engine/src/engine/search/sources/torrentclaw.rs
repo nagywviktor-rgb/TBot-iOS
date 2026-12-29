@@ -19,7 +19,9 @@ pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<us
     let api_key = crate::engine::credentials::value(engine, "torrentclaw", "apiKey");
     if api_key.is_empty() {
         log("Torrent Claw (VIP): skipped — TORRENTCLAW_API_KEY is not configured.");
-        return Ok(0);
+        return Err(CrawlError::new(
+            "Torrent Claw is not configured. Add the API key in Settings.",
+        ));
     }
     log(&format!("Querying Torrent Claw (VIP) for \"{keyword}\"..."));
     let base = engine

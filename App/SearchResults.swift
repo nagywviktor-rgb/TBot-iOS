@@ -146,7 +146,7 @@ struct SourceReport {
             reason = "The server refused access (HTTP 403)."
         } else if message.contains("http 5") || message.contains("status code 5") {
             reason = "The source server is temporarily unavailable."
-        } else if ["network","connection","dns","offline","proxy","could not connect","unreachable"].contains(where:{ message.contains($0) }) {
+        } else if ["network","connection","dns","offline","proxy","could not connect","unreachable","could not be reached","site address"].contains(where:{ message.contains($0) }) {
             reason = "Couldn’t connect to the source."
         } else if ["401","login","sign in","authentication","unauthorized"].contains(where:{ message.contains($0) }) {
             reason = "Check this account in Settings."

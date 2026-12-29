@@ -17,6 +17,9 @@ fn offline_library_and_boundaries() {
         .unwrap()
         .iter()
         .all(|v| v["configured"] == false));
+    request("/api/live-search?searchId=missing-key&query=Example&category=All&sources=Torrent%20Claw%20%28VIP%29", "").unwrap();
+    let status = request("/api/live-search/status?searchId=missing-key", "").unwrap();
+    assert_eq!(status["sources"]["Torrent Claw (VIP)"]["status"], "skipped");
     for route in [
         "/api/discovery/title/movie/0",
         "/api/discovery/title/tv/1/extra",
