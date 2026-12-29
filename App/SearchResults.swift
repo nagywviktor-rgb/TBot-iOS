@@ -162,6 +162,7 @@ enum SourceState: String {
 struct SourceReport {
     let state: SourceState
     let detail: String
+    let finished: Bool
 
     init(_ source:Object) {
         let coverage = source["coverage"] as? Object ?? [:]
@@ -170,6 +171,9 @@ struct SourceReport {
                        coverage.str("reason"),coverage.rows("failedPages").first?.str("message") ?? ""]
             .joined(separator:" ").lowercased()
         let initial = SourceState(source)
+        // One task can report an error while another is still checking this source.
+        let active = (source["activeTasks"] as? NSNumber)?.intValue ?? 0
+        finished = active == 0 && ![.queued,.searching,.retrying].contains(initial)
         guard [.failed,.skipped,.partial,.limited,.timedOut].contains(initial) else {
             state = initial
             detail = ""
@@ -250,6 +254,18 @@ struct SourceSnapshot {
     var status = [String:SourceReport]()
     var isEmpty:Bool { groups.recommended.isEmpty && groups.uncertain.isEmpty }
     var hasResponse:Bool { status.values.contains { $0.state == .complete || $0.state == .empty } }
+
+    func finishedSources(in sources:[String]) -> Set<String> {
+        Set(sources.filter { status[$0]?.finished == true })
+    }
+
+    func canShowCompletion(for sources:[String]) -> Bool {
+        guard error.isEmpty, !sources.isEmpty, finishedSources(in:sources).count == sources.count else { return false }
+        return sources.contains { name in
+            guard let state = status[name]?.state else { return false }
+            return state == .complete || state == .empty || state == .partial
+        }
+    }
 
     mutating func updateReports(_ incoming:[String:Object],retry:String?) {
         if let retry {

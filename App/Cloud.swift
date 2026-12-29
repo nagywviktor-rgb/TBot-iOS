@@ -74,6 +74,107 @@ extension CloudFile {
     }
 }
 
+struct CloudProviderPicker: View {
+    @Binding var provider: Provider
+    let controls: CloudControls
+    @State private var showingCapacity = false
+
+    var body: some View {
+        Group {
+            if controls.signedIn {
+                Button { showingCapacity = true } label: { providerLabel }
+                    .popover(isPresented:$showingCapacity,arrowEdge:.bottom) {
+                        VStack(alignment:.leading,spacing:0) {
+                            ForEach(Provider.allCases) { option in
+                                Button {
+                                    showingCapacity = false
+                                    provider = option
+                                } label: {
+                                    HStack(spacing:8) {
+                                        Image(systemName:"checkmark").font(.body.weight(.semibold))
+                                            .opacity(option == provider ? 1 : 0)
+                                            .accessibilityHidden(true)
+                                        Text(option.name)
+                                    }
+                                    .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityAddTraits(option == provider ? .isSelected : [])
+                            }
+                            Divider().padding(.top,6)
+                            CapacityRing(capacity:controls.capacity)
+                                .padding(.vertical,16)
+                        }
+                        .padding(.horizontal,18).padding(.top,8)
+                        .frame(width:246)
+                        .presentationCompactAdaptation(.popover)
+                    }
+            } else {
+                Menu {
+                    Picker("Storage",selection:$provider) {
+                        ForEach(Provider.allCases) { p in Text(p.name).tag(p) }
+                    }
+                    Button("Sign In",systemImage:"person.crop.circle") { controls.login = provider }
+                } label: { providerLabel }
+            }
+        }
+        .accessibilityLabel("\(provider.name) Cloud storage")
+        .onChange(of:controls.signedIn) { _,_ in showingCapacity = false }
+    }
+
+    private var providerLabel: some View {
+        HStack(spacing:5) {
+            Image(systemName:controls.signedIn ? "checkmark.icloud.fill" : "icloud")
+                .foregroundStyle(controls.signedIn ? Color.green : Color.secondary)
+            Text(provider.name).font(.subheadline.weight(.semibold))
+                .lineLimit(1).minimumScaleFactor(0.72)
+            Image(systemName:"chevron.up.chevron.down").font(.caption2.bold())
+        }
+        .padding(.horizontal,10)
+        .frame(maxWidth:.infinity,minHeight:48)
+        .contentShape(Capsule())
+    }
+}
+
+private struct CapacityRing: View {
+    let capacity: CloudCapacity
+
+    var body: some View {
+        switch capacity {
+        case .checking:
+            ProgressView("Checking storage…").font(.subheadline)
+                .frame(maxWidth:.infinity,minHeight:54)
+        case .unavailable:
+            Label("Storage unavailable",systemImage:"icloud.slash")
+                .font(.subheadline).foregroundStyle(.secondary).frame(minHeight:54)
+        case let .available(fraction,remaining,total):
+            HStack(spacing:14) {
+                ZStack {
+                    Circle().stroke(Color(uiColor:.tertiarySystemFill),lineWidth:5)
+                    Circle().trim(from:0,to:CGFloat(fraction))
+                        .stroke(Color.blue,lineWidth:5)
+                        .rotationEffect(.degrees(-90))
+                    Image(systemName:"icloud.fill").font(.title3).foregroundStyle(.blue)
+                }
+                .frame(width:48,height:48).padding(3)
+                VStack(alignment:.leading,spacing:3) {
+                    HStack(alignment:.firstTextBaseline,spacing:4) {
+                        Text(fraction,format:.percent.precision(.fractionLength(0...1)))
+                            .font(.title2.bold()).monospacedDigit()
+                        Text("free").font(.subheadline.weight(.medium))
+                    }
+                    Text("\(remaining) left").font(.subheadline).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal:false,vertical:true)
+            }
+            .accessibilityElement(children:.ignore)
+            .accessibilityLabel("Cloud storage")
+            .accessibilityValue("\(remaining) free of \(total)")
+        }
+    }
+}
+
 struct Cloud: View {
     @Binding var provider: Provider
     @Bindable var controls: CloudControls
@@ -133,7 +234,7 @@ struct Cloud: View {
             let p = provider, current = requestID
             let response = try? await Engine.call(p.base+"storage")
             guard !Task.isCancelled, current == requestID, provider == p else { return }
-            controls.space = CloudControls.storageLabel(response)
+            controls.capacity = CloudCapacity(response)
         }
         .tbotSheet(item:$controls.login,onDismiss:{ Task { await load(provider) } }) { CloudLogin(provider:$0) }
         .tbotSheet(item:$info) { file in
@@ -147,7 +248,7 @@ struct Cloud: View {
     func load(_ p:Provider) async {
         let id = UUID()
         requestID = id
-        controls.space = nil
+        controls.capacity = .checking
         message = ""
         busy = true
         defer { if id == requestID { busy = false } }

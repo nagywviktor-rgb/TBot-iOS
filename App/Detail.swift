@@ -2,7 +2,17 @@ import SwiftUI
 
 struct Detail: View {
     @State var title: Title
-    let onLoaded: (Title) -> Void
+    let origin: PosterOrigin
+    let safeArea: EdgeInsets
+    let dismiss: () -> Void
+    let showSources: (Title) -> Void
+    let showCloud: () -> Void
+    @Environment(Library.self) private var library
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var progress: CGFloat = 0
+    @State private var startFrame: CGRect?
+    @State private var closing = false
+    @State private var backdrop: Image?
     @State private var showStatus = false
     @State private var cast = [Object]()
     @State private var loading = true
@@ -10,12 +20,55 @@ struct Detail: View {
     @State private var attempt = 0
 
     var body: some View {
+        GeometryReader { screen in
+            let bounds = screen.frame(in:.global)
+            let side = max(12,bounds.width * 0.03)
+            let left = max(side,safeArea.leading)
+            let right = max(side,safeArea.trailing)
+            let top = max(16,safeArea.top + 6)
+            let bottom = max(12,side)
+            let card = CGRect(x:bounds.minX + left,y:bounds.minY + top,
+                              width:max(1,bounds.width - left - right),
+                              height:max(1,bounds.height - top - bottom))
+            ZStack(alignment:.topLeading) {
+                DetailBackground(image:backdrop ?? origin.image)
+                    .opacity(progress)
+                    .contentShape(Rectangle())
+                    .onTapGesture { close() }
+                page
+                    .frame(width:card.width,height:card.height)
+                    .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
+                                         reduceMotion:reduceMotion,progress:progress))
+                    .offset(x:left,y:top)
+            }
+            .frame(width:bounds.width,height:bounds.height,alignment:.topLeading)
+        }
+        .accessibilityAction(.escape) { close() }
+        .onAppear {
+            guard progress == 0, !closing else { return }
+            // Keyboard dismissal can move a search row while the card is opening.
+            startFrame = origin.rect
+            withAnimation(PosterZoom.animation(opening:true)) { progress = 1 }
+        }
+        .tbotSheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
+        .task(id:attempt) { await load() }
+    }
+
+    private func close() {
+        guard !closing else { return }
+        closing = true
+        startFrame = origin.rect
+        withAnimation(PosterZoom.animation(opening:false),completionCriteria:.logicallyComplete) {
+            progress = 0
+        } completion: {
+            dismiss()
+        }
+    }
+
+    private var page: some View {
         ScrollView {
             VStack(spacing:15) {
-                Art(title:title,wide:true)
-                    .frame(height:290)
-                    .overlay { LinearGradient(colors:[.clear,Color(uiColor:.systemBackground)],startPoint:.center,endPoint:.bottom) }
-                    .accessibilityHidden(true)
+                header
                 VStack(spacing:10) {
                     Text(title.name).font(.largeTitle.bold()).multilineTextAlignment(.center).textSelection(.enabled)
                     Text([title.caption,title.genre,title.duration].filter { !$0.isEmpty }.joined(separator:" · "))
@@ -29,7 +82,7 @@ struct Detail: View {
                             HStack(spacing:6) { ReleaseBadge(title:title); Image(systemName:"chevron.down").font(.caption2.bold()) }
                         }.buttonStyle(.glass).accessibilityHint("Show release details")
                     }
-                }.padding(.horizontal).padding(.top,-45)
+                }.padding(.horizontal).padding(.top,-15)
                 if !title.overview.isEmpty {
                     Text(title.overview).lineSpacing(4).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20)
                 }
@@ -40,11 +93,74 @@ struct Detail: View {
                 if !cast.isEmpty { credits }
             }.padding(.bottom,20)
         }
-        .ignoresSafeArea(edges:.top)
-        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-        .toolbar { ToolbarItem(placement:.topBarTrailing) { Like(title:title) } }
-        .tbotSheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
-        .task(id:attempt) { await load() }
+        .scrollIndicators(.hidden)
+        .safeAreaInset(edge:.bottom,spacing:0) { actions }
+        .overlay(alignment:.top) {
+            HStack {
+                Button("Back",systemImage:"chevron.left") { close() }
+                Spacer()
+                Like(title:title)
+            }
+            .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
+            .controlSize(.large).padding(12)
+        }
+        .background(Color(uiColor:.systemBackground))
+        .simultaneousGesture(DragGesture(minimumDistance:24).onEnded { drag in
+            if drag.startLocation.x < 24, drag.translation.width > 64,
+               drag.translation.width > abs(drag.translation.height) * 2 { close() }
+        })
+    }
+
+    private var header: some View {
+        AsyncImage(url:title.artwork.isEmpty ? nil : URL(string:title.artwork)) { phase in
+            if let image = phase.image {
+                image.resizable().scaledToFit()
+                    .onAppear { backdrop = image }
+            } else {
+                Rectangle().fill(.quaternary).aspectRatio(16.0/9,contentMode:.fit)
+                    .overlay {
+                        if let poster = origin.image {
+                            Color.clear
+                                .overlay { poster.resizable().scaledToFill().blur(radius:24) }
+                                .overlay { poster.resizable().scaledToFit() }
+                        } else {
+                            Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary)
+                        }
+                    }
+                    .clipped()
+            }
+        }
+        .frame(maxWidth:.infinity)
+        .overlay {
+            LinearGradient(colors:[.clear,Color(uiColor:.systemBackground)],startPoint:UnitPoint(x:0.5,y:0.65),endPoint:.bottom)
+        }
+        .accessibilityHidden(true)
+    }
+
+    private var actions: some View {
+        GlassEffectContainer(spacing:8) {
+            HStack(spacing:12) {
+                Button { showSources(title) } label: {
+                    Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
+                        .font(.headline).foregroundStyle(.white)
+                        .lineLimit(1).minimumScaleFactor(0.75)
+                        .frame(maxWidth:.infinity,minHeight:48)
+                        .background(.blue,in:Capsule())
+                        .contentShape(Capsule())
+                }
+                .glassEffect(.regular.interactive(),in:.capsule)
+                Button(action:showCloud) {
+                    Image(systemName:"icloud").font(.title3).frame(width:48,height:48).contentShape(Circle())
+                }
+                .glassEffect(.regular.interactive(),in:.circle)
+                .accessibilityLabel("Cloud")
+            }
+            .buttonStyle(.plain)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        }
+        .padding(.horizontal,14).padding(.top,8)
+        .padding(.bottom,safeArea.bottom > 70 ? 22 : max(12,safeArea.bottom - 12))
+        .background(Color(uiColor:.systemBackground))
     }
 
     private var credits: some View {
@@ -70,10 +186,7 @@ struct Detail: View {
     private func load() async {
         loading = true
         failed = false
-        defer {
-            loading = false
-            if !Task.isCancelled { onLoaded(title) }
-        }
+        defer { loading = false }
         if let id = title.tmdbID,
            let data = try? await Engine.call("/api/discovery/title/\(title.media)/\(id)"),
            let full = Title.tmdb(data) {

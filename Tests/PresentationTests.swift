@@ -3,12 +3,21 @@ import Foundation
 @main
 struct PresentationTests {
     static func main() {
-        precondition(CloudControls.storageLabel(nil) == "Storage unavailable")
-        precondition(CloudControls.storageLabel(["storage":["remainingBytes":20,"totalBytes":10]]) == "Storage unavailable")
-        for remaining in [0, 1024] {
-            let label = CloudControls.storageLabel(["storage":["remainingBytes":remaining,"totalBytes":2048]])
-            precondition(label.contains(" free of "))
+        precondition(CloudControls().capacity == .checking)
+        precondition(CloudCapacity(nil) == .unavailable)
+        for (remaining,total) in [(20,10),(-1,10),(0,0)] {
+            precondition(CloudCapacity(["storage":["remainingBytes":remaining,"totalBytes":total]]) == .unavailable)
         }
+        for remaining in [0, 1024, 2048] {
+            let capacity = CloudCapacity(["storage":["remainingBytes":remaining,"totalBytes":2048]])
+            guard case let .available(fraction,free,total) = capacity else { fatalError("Missing cloud capacity") }
+            precondition(fraction == Double(remaining) / 2048)
+            precondition(free == ByteCountFormatter.string(fromByteCount:Int64(remaining),countStyle:.file))
+            precondition(total == ByteCountFormatter.string(fromByteCount:2048,countStyle:.file))
+        }
+        let quota = CloudCapacity(["storage":["remainingBytes":"543240000000000","totalBytes":"549760000000000"]])
+        guard case let .available(freeFraction,_,_) = quota else { fatalError("Missing large cloud capacity") }
+        precondition((freeFraction * 1000).rounded() == 988)
         for frame in ["about:blank", "about:srcdoc", "https://challenges.cloudflare.com/"] {
             let url = URL(string:frame)!
             precondition(SourceNavigation.allows(url,host:"sidhub.cc",mainFrame:false))
@@ -86,7 +95,26 @@ struct PresentationTests {
         precondition(SourceReport(["status":"failed","error":"AList authentication failed on the direct route TLS connection failed"]).detail.contains("port"))
         precondition(SourceReport(["status":"failed","error":"Site verification required"]).detail.contains("verification"))
         var snapshot = SourceSnapshot(groups:groups)
+        let progressSources = ["A","B","C"]
+        precondition(snapshot.finishedSources(in:progressSources).isEmpty)
+        precondition(!snapshot.canShowCompletion(for:[]))
+        snapshot.updateReports([
+            "A":["status":"retrying"],
+            "B":["status":"completed","found":0],
+            "C":["status":"failed","activeTasks":1],
+            "Other":["status":"completed"]
+        ],retry:nil)
+        precondition(snapshot.finishedSources(in:progressSources) == Set(["B"]))
+        precondition(!snapshot.canShowCompletion(for:progressSources))
+        precondition(snapshot.canShowCompletion(for:["B"]))
+        precondition(!snapshot.canShowCompletion(for:["C"]))
         snapshot.updateReports(["A":["status":"completed","found":2],"B":["status":"failed"]],retry:nil)
+        precondition(snapshot.finishedSources(in:["A","B"]) == Set(["A","B"]))
+        precondition(snapshot.canShowCompletion(for:["A","B"]))
+        precondition(!snapshot.canShowCompletion(for:["B"]))
+        snapshot.error = "Refresh failed"
+        precondition(!snapshot.canShowCompletion(for:["A","B"]))
+        snapshot.error = ""
         snapshot.updateReports(["A":["status":"queued"],"B":["status":"completed","found":0]],retry:"B")
         precondition(snapshot.status["A"]?.state == .complete && snapshot.status["B"]?.state == .empty)
         var updated = ReleaseGroups([["id":"1","title":"Updated"],["id":"26","title":"Added","size_bytes":100]])

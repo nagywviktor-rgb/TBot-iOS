@@ -14,6 +14,90 @@ private extension SourceState {
     }
 }
 
+private struct SourceProgressRow: View {
+    let sources: [String]
+    let finished: Set<String>
+    let complete: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment:.leading,spacing:6))
+            : AnyLayout(HStackLayout(spacing:8))
+        VStack(alignment:.leading,spacing:12) {
+            layout {
+                ZStack(alignment:.leading) {
+                    Text("Searching…").font(.title3.bold())
+                        .opacity(complete ? 0 : 1)
+                    Label("Search complete",systemImage:"checkmark.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal,11).padding(.vertical,7)
+                        .background(.green.opacity(0.13),in:Capsule())
+                        .scaleEffect(complete || reduceMotion ? 1 : 0.88,anchor:.leading)
+                        .opacity(complete ? 1 : 0)
+                }
+                .frame(maxWidth:.infinity,alignment:.leading)
+                HStack(alignment:.firstTextBaseline,spacing:4) {
+                    Text("\(finished.count)").font(.title2.bold())
+                        .foregroundStyle(complete ? Color.green : .blue)
+                        .contentTransition(.numericText())
+                    Text("/ \(sources.count)").font(.headline)
+                        .foregroundStyle(complete ? Color.green : .secondary)
+                }
+                .monospacedDigit().fixedSize()
+            }
+            HStack(spacing:4) {
+                ForEach(sources,id:\.self) { source in
+                    let filled = finished.contains(source)
+                    Capsule().fill(Color(uiColor:.tertiarySystemFill))
+                        .overlay {
+                            Capsule().fill(LinearGradient(colors:[.blue,.cyan],startPoint:.leading,endPoint:.trailing))
+                                .scaleEffect(x:filled ? 1 : 0,y:1,anchor:.leading)
+                                .animation(reduceMotion ? nil : .smooth(duration:0.32),value:filled)
+                        }
+                        .overlay {
+                            Capsule().fill(Color.green.gradient).opacity(complete ? 1 : 0)
+                        }
+                }
+            }
+            .frame(height:10)
+            .overlay {
+                if !reduceMotion && finished.count < sources.count {
+                    SourceSweep()
+                        .mask {
+                            HStack(spacing:4) {
+                                ForEach(sources,id:\.self) { source in
+                                    Capsule().opacity(finished.contains(source) ? 0 : 1)
+                                }
+                            }
+                        }
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration:0.36).delay(complete ? 0.25 : 0),value:complete)
+        .animation(reduceMotion ? nil : .smooth(duration:0.3),value:finished.count)
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel(complete ? "Search complete" : "Searching")
+        .accessibilityValue("\(finished.count) of \(sources.count) sources finished")
+    }
+}
+
+private struct SourceSweep: View {
+    @State private var moving = false
+    var body: some View {
+        GeometryReader { proxy in
+            LinearGradient(colors:[.clear,.blue.opacity(0.22),.clear],startPoint:.leading,endPoint:.trailing)
+                .frame(width:proxy.size.width * 0.55)
+                .offset(x:proxy.size.width * (moving ? 1 : -0.55))
+                .onAppear {
+                    withAnimation(.linear(duration:1.9).repeatForever(autoreverses:false)) { moving = true }
+                }
+        }
+    }
+}
+
 private struct ReleaseRow: View {
     let release: Release
     let saved: Bool
@@ -22,12 +106,15 @@ private struct ReleaseRow: View {
 
     var body: some View {
         let size = Text(verbatim:release.inlineSize).font(.callout.bold().monospacedDigit())
+        // Keep the divider inline so wrapped filenames can use the full row width.
+        let divider = Text(verbatim:"\u{00a0}│\u{00a0}")
+            .font(.callout.weight(.light)).foregroundColor(.secondary.opacity(0.65))
         let name = Text(verbatim:release.wrappingName).font(.callout).foregroundColor(.primary.opacity(0.84))
         let layout = typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment:.leading,spacing:8))
             : AnyLayout(HStackLayout(alignment:.center,spacing:12))
         layout {
-            Text("\(size)\u{2002}\(name)")
+            Text("\(size)\(divider)\(name)")
                 .lineSpacing(2)
                 .fixedSize(horizontal:false,vertical:true)
                 .frame(maxWidth:.infinity,alignment:.leading)
@@ -41,12 +128,12 @@ private struct ReleaseRow: View {
                         }.font(.footnote.weight(.semibold)).foregroundStyle(.green)
                     } else {
                         Text("Save").font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.blue)
-                            .frame(minWidth:63,minHeight:34)
-                            .background(Color.blue.opacity(0.11),in:Capsule())
+                            .foregroundStyle(.primary)
+                            .frame(minWidth:65,minHeight:34)
+                            .glassEffect(.clear.interactive(),in:.capsule)
                     }
                 }
-                .frame(minWidth:63,minHeight:44)
+                .frame(minWidth:65,minHeight:44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).fixedSize()
@@ -117,13 +204,16 @@ struct Results: View {
     let key:SourceKey
     @State private var searchID:String?
     @State private var snapshot:SourceSnapshot
-    @State private var progress = 0.0
+    @State private var showCompletion = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selected: Release?
     @State private var browser = SeedReader()
     @State private var recovery: Recovery?
     @State private var pendingRetry: String?
     @State private var retrySource: String?
     private var running:Bool { searchID != nil }
+    private var activeSources:[String] { retrySource.map { [$0] } ?? key.sources }
+    private var resultCount:Int { snapshot.groups.recommended.count + snapshot.groups.uncertain.count }
 
     @MainActor init(title:Title, library:Library) {
         self.title = title
@@ -137,11 +227,12 @@ struct Results: View {
     var body: some View {
         NavigationStack {
             List {
-                if running {
-                    ProgressView(value:progress,total:100) { Text("Searching…").font(.caption) }
+                if (running || showCompletion) && !activeSources.isEmpty {
+                    SourceProgressRow(sources:activeSources,finished:snapshot.finishedSources(in:activeSources),complete:showCompletion)
+                        .listRowInsets(EdgeInsets(top:14,leading:16,bottom:18,trailing:16))
                 }
                 if !snapshot.status.isEmpty {
-                    DisclosureGroup("Source Status",isExpanded:$snapshot.expanded) {
+                    DisclosureGroup(isExpanded:$snapshot.expanded) {
                         ForEach(snapshot.status.keys.sorted(),id:\.self) { key in
                             if let report = snapshot.status[key] {
                                 VStack(alignment:.leading,spacing:4) {
@@ -162,6 +253,15 @@ struct Results: View {
                                         recoveryButtons(key)
                                     }
                                 }
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("Source Status")
+                            Spacer()
+                            if resultCount > 0 {
+                                Text(resultCount == 1 ? "1 result" : "\(resultCount) results")
+                                    .font(.subheadline).foregroundStyle(.secondary)
                             }
                         }
                     }
@@ -198,7 +298,7 @@ struct Results: View {
                     Button("Search Again") {
                         retrySource = nil
                         snapshot = SourceSnapshot()
-                        progress = 0
+                        showCompletion = false
                         searchID = UUID().uuidString
                     }.disabled(running)
                 }
@@ -224,7 +324,14 @@ struct Results: View {
                     }
                 }
             }
-            .task(id:searchID) { if let searchID { await run(searchID) } }
+            .task(id:searchID) {
+                if let searchID {
+                    await run(searchID)
+                } else if showCompletion {
+                    do { try await Task.sleep(for:.seconds(2.8)) } catch { return }
+                    withAnimation(reduceMotion ? nil : .smooth(duration:0.3)) { showCompletion = false }
+                }
+            }
             .task { await browser.serve() }
             .onDisappear {
                 if let id = searchID {
@@ -256,15 +363,15 @@ struct Results: View {
         retrySource = source
         snapshot.status[source] = SourceReport(["status":"queued"])
         snapshot.error = ""
-        progress = 0
+        showCompletion = false
         searchID = UUID().uuidString
     }
     func update(_ id:String) async {
         guard let value = try? await Engine.call("/api/live-search/status",["searchId":id]),!Task.isCancelled, id == searchID else { return }
-        progress = (value["progress"] as? NSNumber)?.doubleValue ?? 0
         if let src = value["sources"] as? [String:Object] { snapshot.updateReports(src,retry:retrySource) }
     }
     func run(_ id: String) async {
+        let enabled = activeSources
         defer {
             if !Task.isCancelled && id == searchID {
                 browser.endSeedSearch()
@@ -278,10 +385,10 @@ struct Results: View {
                     snapshot.error = "Refresh failed. Showing your previous results."
                 }
                 library.searches[key] = snapshot
+                showCompletion = snapshot.canShowCompletion(for:enabled)
                 searchID = nil
             }
         }
-        let enabled = retrySource.map { [$0] } ?? key.sources
         guard !enabled.isEmpty else { snapshot.error = "Enable a source in Settings."; return }
         if enabled.contains(SourceSite.seed.rawValue) { browser.beginSeedSearch() }
         // Render these searches in the same WebKit profiles as Open Website.

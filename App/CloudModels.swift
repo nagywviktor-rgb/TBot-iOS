@@ -13,16 +13,23 @@ enum Provider: String, CaseIterable, Identifiable {
     var filter = ""
     var login: Provider?
     var signedIn = false
-    var space: String?
+    var capacity = CloudCapacity.checking
+}
 
-    static func storageLabel(_ response: Object?) -> String {
+enum CloudCapacity: Equatable {
+    case checking, unavailable
+    case available(fractionFree:Double, remaining:String, total:String)
+
+    init(_ response: Object?) {
         guard let storage = response?["storage"] as? Object,
               let remaining = Int64(storage.str("remainingBytes")), remaining >= 0,
               let total = Int64(storage.str("totalBytes")), total > 0, remaining <= total
-        else { return "Storage unavailable" }
-        let free = ByteCountFormatter.string(fromByteCount:remaining,countStyle:.file)
-        let capacity = ByteCountFormatter.string(fromByteCount:total,countStyle:.file)
-        return "\(free) free of \(capacity)"
+        else { self = .unavailable; return }
+        self = .available(
+            fractionFree:Double(remaining) / Double(total),
+            remaining:ByteCountFormatter.string(fromByteCount:remaining,countStyle:.file),
+            total:ByteCountFormatter.string(fromByteCount:total,countStyle:.file)
+        )
     }
 }
 

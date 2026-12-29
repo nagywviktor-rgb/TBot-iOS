@@ -25,17 +25,33 @@ import SwiftUI
     }
 }
 
-struct Art: View {
+// Each visible cell tracks its own poster without invalidating Home as it scrolls.
+private struct PosterCell<Content:View>: View {
+    @State private var origin = PosterOrigin()
+    let content: (PosterOrigin) -> Content
+    var body: some View { content(origin) }
+}
+
+private struct Art: View {
     let title: Title
-    var wide = false
+    let origin: PosterOrigin
+    let radius: CGFloat
+
     var body: some View {
-        let url = wide && !title.artwork.isEmpty ? title.artwork : title.image
         Rectangle().fill(.quaternary).overlay {
-            AsyncImage(url: URL(string:url),transaction:Transaction(animation:.default)) { phase in
-                if let image = phase.image { image.resizable().scaledToFill() }
-                else { Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary) }
+            AsyncImage(url:URL(string:title.image),transaction:Transaction(animation:.default)) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFill()
+                        .onAppear { origin.image = image }
+                } else {
+                    Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary)
+                }
             }
-        }.clipped().accessibilityLabel(title.name)
+        }.clipShape(.rect(cornerRadius:radius)).accessibilityLabel(title.name)
+        .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { rect in
+            origin.rect = rect
+            origin.radius = radius
+        }
     }
 }
 struct Like: View {
@@ -61,24 +77,19 @@ struct Home: View {
     @State private var matches = [Title]()
     @State private var searchPresented = false
     @State private var likedOnly = false
-    private enum Destination: Hashable { case detail(Title), cloud }
-    @State private var path: [Destination] = []
+    @State private var showingCloud = false
+    @State private var detail: (title:Title,origin:PosterOrigin)?
     @AppStorage("cloudProvider") private var provider = Provider.yun
     @State private var cloud = CloudControls()
-    @State private var loadedDetail: Title?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    private var detail:Title? {
-        guard case let .detail(original) = path.last else { return nil }
-        return loadedDetail ?? original
-    }
     @State private var sources: Title?
     @FocusState private var editing: Bool
     @State private var displayedTerm = ""
     @Environment(\.dynamicTypeSize) private var typeSize
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var phase: TitleSearchPhase {
-        TitleSearchPhase(active:searchPresented || (editing && path.isEmpty),term:term,displayedTerm:displayedTerm)
+        TitleSearchPhase(active:searchPresented || (editing && !showingCloud),term:term,displayedTerm:displayedTerm)
     }
     private var titles: [Title] { likedOnly ? library.likes : library.feed }
 
@@ -92,8 +103,21 @@ struct Home: View {
                         .padding(.top,8)
                         .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
                 }
+                .allowsHitTesting(detail == nil || showingCloud)
+                .accessibilityHidden(detail != nil && !showingCloud)
+                .overlay {
+                    if let detail {
+                        Detail(title:detail.title,origin:detail.origin,safeArea:proxy.safeAreaInsets,
+                               dismiss:{ self.detail = nil },showSources:{ sources = $0 },showCloud:openCloud)
+                            .id(detail.title.id)
+                            .ignoresSafeArea()
+                            .opacity(showingCloud ? 0 : 1)
+                            .allowsHitTesting(!showingCloud)
+                            .accessibilityHidden(showingCloud)
+                    }
+                }
         }
-        .onChange(of:path) { _,_ in editing = false }
+        .onChange(of:showingCloud) { _,_ in editing = false }
         .tbotSheet(item:$sources) { Results(title:$0, library:library) }
         .sensoryFeedback(.impact(weight:.light),trigger:sources != nil) { _,open in open }
         .task(id:scenePhase) {
@@ -105,62 +129,38 @@ struct Home: View {
 
     // One inset and one text field keep the controls anchored during pushes and pops.
     private let actionBarHeight: CGFloat = 54
-    private var showingCloud: Bool { path.last == .cloud }
     private var barMotion: Animation? { reduceMotion ? nil : .easeInOut(duration:0.26) }
 
     private func actionBar(width:CGFloat) -> some View {
-        let action = detail.map { library.sourceAction(for:$0) }
-        let showingDetail = action != nil
-        return GlassEffectContainer(spacing:8) {
+        GlassEffectContainer(spacing:8) {
             HStack(spacing:12) {
-                ZStack {
-                    Capsule().fill(Color.blue).opacity(showingDetail ? 1 : 0)
-                    HStack(spacing:8) {
-                        Image(systemName:"magnifyingglass")
-                            .font(.body.weight(.medium))
-                            .accessibilityHidden(true)
-                            .onTapGesture { editing = true }
-                        TextField(showingCloud ? "Search files" : "Search titles",text:showingCloud ? $cloud.filter : $query)
-                            .focused($editing).submitLabel(.search)
-                            .frame(minHeight:44).contentShape(Rectangle())
-                            .onTapGesture { editing = true }
-                            .autocorrectionDisabled().onSubmit { editing = false }
-                            .onChange(of:editing) { _,active in
-                                if active && path.isEmpty { searchPresented = true }
-                            }
-                        if showingCloud ? !cloud.filter.isEmpty : (searchPresented || editing || !query.isEmpty) {
-                            Button {
-                                if showingCloud { cloud.filter = ""; return }
-                                editing = false
-                                searchPresented = false
-                                query = ""
-                            } label: {
-                                Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
-                                    .frame(width:44,height:44).contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityLabel(showingCloud ? "Clear filter" : "Close search").padding(.trailing,-12)
+                HStack(spacing:8) {
+                    Image(systemName:"magnifyingglass")
+                        .font(.body.weight(.medium))
+                        .accessibilityHidden(true)
+                        .onTapGesture { editing = true }
+                    TextField(showingCloud ? "Search files" : "Search titles",text:showingCloud ? $cloud.filter : $query)
+                        .focused($editing).submitLabel(.search)
+                        .frame(minHeight:44).contentShape(Rectangle())
+                        .onTapGesture { editing = true }
+                        .autocorrectionDisabled().onSubmit { editing = false }
+                        .onChange(of:editing) { _,active in
+                            if active && !showingCloud { searchPresented = true }
                         }
+                    if showingCloud ? !cloud.filter.isEmpty : (searchPresented || editing || !query.isEmpty) {
+                        Button {
+                            if showingCloud { cloud.filter = ""; return }
+                            editing = false
+                            searchPresented = false
+                            query = ""
+                        } label: {
+                            Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
+                                .frame(width:44,height:44).contentShape(Rectangle())
+                        }.buttonStyle(.plain).accessibilityLabel(showingCloud ? "Clear filter" : "Close search").padding(.trailing,-12)
                     }
-                    .padding(.horizontal,16)
-                    .opacity(showingDetail ? 0 : 1)
-                    .allowsHitTesting(!showingDetail)
-                    .accessibilityHidden(showingDetail)
-
-                    Button {
-                        if let target = detail { sources = target }
-                    } label: {
-                        Label(action ?? "Find Sources",systemImage:"magnifyingglass")
-                            .font(.headline).foregroundStyle(.white)
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                            .frame(maxWidth:.infinity,maxHeight:.infinity)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .opacity(showingDetail ? 1 : 0)
-                    .allowsHitTesting(showingDetail)
-                    .accessibilityHidden(!showingDetail)
                 }
+                .padding(.horizontal,16)
                 .frame(maxWidth:.infinity).frame(height:48)
-                .animation(barMotion,value:showingDetail)
                 .glassEffect(.regular.interactive(),in:.capsule)
                 cloudButton(width:width)
             }
@@ -173,11 +173,7 @@ struct Home: View {
     private func cloudButton(width:CGFloat) -> some View {
         let expandedWidth = max(48, min(184, width * 0.45))
         return ZStack {
-            Button {
-                editing = false
-                cloud = CloudControls()
-                path.append(.cloud)
-            } label: {
+            Button(action:openCloud) {
                 Image(systemName:"icloud").font(.title3).frame(width:48,height:48)
                     .contentShape(Circle())
             }
@@ -186,32 +182,11 @@ struct Home: View {
             .allowsHitTesting(!showingCloud)
             .accessibilityHidden(showingCloud)
 
-            Menu {
-                if cloud.signedIn {
-                    Button(cloud.space ?? "Checking storage…") {}.disabled(true)
-                }
-                Picker("Storage",selection:$provider) {
-                    ForEach(Provider.allCases) { p in Text(p.name).tag(p) }
-                }
-                if !cloud.signedIn {
-                    Button("Sign In",systemImage:"person.crop.circle") { cloud.login = provider }
-                }
-            } label: {
-                HStack(spacing:5) {
-                    Image(systemName:cloud.signedIn ? "checkmark.icloud.fill" : "icloud")
-                        .foregroundStyle(cloud.signedIn ? Color.green : Color.secondary)
-                    Text(provider.name).font(.subheadline.weight(.semibold))
-                        .lineLimit(1).minimumScaleFactor(0.72)
-                    Image(systemName:"chevron.up.chevron.down").font(.caption2.bold())
-                }
-                .padding(.horizontal,10)
+            CloudProviderPicker(provider:$provider,controls:cloud)
                 .frame(width:expandedWidth,height:48)
-                .contentShape(Capsule())
-            }
-            .accessibilityLabel("\(provider.name) Cloud storage")
-            .opacity(showingCloud ? 1 : 0)
-            .allowsHitTesting(showingCloud)
-            .accessibilityHidden(!showingCloud)
+                .opacity(showingCloud ? 1 : 0)
+                .allowsHitTesting(showingCloud)
+                .accessibilityHidden(!showingCloud)
         }
         .buttonStyle(.plain)
         .frame(width:showingCloud ? expandedWidth : 48,height:48)
@@ -220,7 +195,7 @@ struct Home: View {
     }
 
     private var navigation: some View {
-        NavigationStack(path:$path) {
+        NavigationStack {
             ZStack {
                 // Leave Home mounted at its scroll position, out of sight and out of reach.
                 grid.opacity(phase == .home ? 1 : 0)
@@ -257,14 +232,8 @@ struct Home: View {
                     Button("Settings",systemImage:"gearshape") { editing = false; settings = true }
                 }
             }
-            .navigationDestination(for:Destination.self) { destination in
-                switch destination {
-                case .detail(let title):
-                    Detail(title:title) { full in
-                        if path.last == .detail(title) { loadedDetail = full }
-                    }
-                case .cloud: Cloud(provider:$provider,controls:cloud)
-                }
+            .navigationDestination(isPresented:$showingCloud) {
+                Cloud(provider:$provider,controls:cloud)
             }
             .tbotSheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
             .sensoryFeedback(.selection,trigger:likedOnly)
@@ -282,10 +251,10 @@ struct Home: View {
         ScrollView {
             LazyVGrid(columns:[GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15,alignment:.topLeading)],alignment:.leading,spacing:22) {
                 ForEach(titles) { t in
-                    titleButton(t) {
+                    titleButton(t) { origin in
                         VStack(alignment:.leading,spacing:5) {
-                            Art(title:t).aspectRatio(2.0/3,contentMode:.fit)
-                                .clipShape(.rect(cornerRadius:16))
+                            Art(title:t,origin:origin,radius:16)
+                                .aspectRatio(2.0/3,contentMode:.fit)
                                 .overlay { RoundedRectangle(cornerRadius:16).stroke(.primary.opacity(0.08),lineWidth:1) }
                                 .overlay(alignment:.topTrailing) {
                                     if library.liked(t) {
@@ -326,9 +295,9 @@ struct Home: View {
         List {
             if matches.isEmpty { Text("No matching titles").foregroundStyle(.secondary) }
             ForEach(matches) { t in
-                titleButton(t) {
+                titleButton(t) { origin in
                     HStack(spacing:12) {
-                        Art(title:t).frame(width:48,height:72).clipShape(.rect(cornerRadius:9))
+                        Art(title:t,origin:origin,radius:9).frame(width:48,height:72)
                         VStack(alignment:.leading,spacing:4) {
                             Text(highlight(t.name)).font(.headline)
                             Text(t.caption).font(.subheadline).foregroundStyle(.secondary)
@@ -357,23 +326,29 @@ struct Home: View {
         }
         return label
     }
-    private func titleButton<Content:View>(_ t:Title,@ViewBuilder content:() -> Content) -> some View {
-        Button { open(t) } label: {
-            content().contentShape(Rectangle()).accessibilityElement(children:.combine)
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            Button("Show Details",systemImage:"info.circle") { open(t) }
-            Button(library.sourceAction(for:t),systemImage:"magnifyingglass") { editing = false; sources = t }
-            Button(library.liked(t) ? "Unlike" : "Like",systemImage:library.liked(t) ? "heart.slash" : "heart") { library.toggle(t) }
-            Button("Copy Title",systemImage:"doc.on.doc") { UIPasteboard.general.string = t.name }
-            ShareLink(item:"\(t.name) · \(t.caption)")
+    private func titleButton<Content:View>(_ t:Title,@ViewBuilder content:@escaping (PosterOrigin) -> Content) -> some View {
+        PosterCell { origin in
+            Button { open(t,from:origin) } label: {
+                content(origin).contentShape(Rectangle()).accessibilityElement(children:.combine)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                Button("Show Details",systemImage:"info.circle") { open(t,from:origin) }
+                Button(library.sourceAction(for:t),systemImage:"magnifyingglass") { editing = false; sources = t }
+                Button(library.liked(t) ? "Unlike" : "Like",systemImage:library.liked(t) ? "heart.slash" : "heart") { library.toggle(t) }
+                Button("Copy Title",systemImage:"doc.on.doc") { UIPasteboard.general.string = t.name }
+                ShareLink(item:"\(t.name) · \(t.caption)")
+            }
         }
     }
-    private func open(_ title:Title) {
+    private func open(_ title:Title,from origin:PosterOrigin) {
         editing = false
-        loadedDetail = nil
-        path.append(.detail(title))
+        detail = (title,origin)
+    }
+    private func openCloud() {
+        editing = false
+        cloud = CloudControls()
+        showingCloud = true
     }
     private func direct() {
         guard !term.isEmpty else { return }
