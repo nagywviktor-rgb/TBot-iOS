@@ -126,9 +126,13 @@ struct CloudProviderPicker: View {
     private var providerLabel: some View {
         HStack(spacing:5) {
             Image(systemName:controls.signedIn ? "checkmark.icloud.fill" : "icloud")
+                .font(.title3)
                 .foregroundStyle(controls.signedIn ? Color.green : Color.secondary)
-            Text(provider.name).font(.subheadline.weight(.semibold))
-                .lineLimit(1).minimumScaleFactor(0.72)
+            if !controls.compact {
+                Text(provider.name).font(.subheadline.weight(.semibold))
+                    .lineLimit(1).minimumScaleFactor(0.72)
+                    .transition(.opacity)
+            }
             Image(systemName:"chevron.up.chevron.down").font(.caption2.bold())
         }
         .padding(.horizontal,10)
@@ -178,6 +182,7 @@ private struct CapacityRing: View {
 struct Cloud: View {
     @Binding var provider: Provider
     @Bindable var controls: CloudControls
+    let editing: Bool
     @State private var items = [CloudFile]()
     @State private var busy = true
     @State private var message = ""
@@ -197,6 +202,7 @@ struct Cloud: View {
                 }
             }.padding(.horizontal,16).padding(.vertical,8)
         }
+        .modifier(BrowseControls(compact:$controls.compact,enabled:!editing && controls.filter.isEmpty && !items.isEmpty))
         .background(Color(uiColor:.systemGroupedBackground))
         .overlay {
             if busy && items.isEmpty { ProgressView("Checking Cloud…") }
@@ -212,6 +218,7 @@ struct Cloud: View {
             } else if groups.isEmpty { ContentUnavailableView.search(text:controls.filter) }
         }
         .navigationTitle("Cloud").navigationBarTitleDisplayMode(.inline)
+        .toolbar(controls.compact ? .hidden : .visible,for:.navigationBar)
         .scrollDismissesKeyboard(.immediately)
         .contentMargins(.bottom, 74, for:.scrollContent)
         .toolbar {
@@ -223,6 +230,7 @@ struct Cloud: View {
         }
         .sensoryFeedback(.selection,trigger:provider)
         .task(id:provider) {
+            controls.compact = false
             controls.filter = ""
             items = []
             controls.signedIn = false

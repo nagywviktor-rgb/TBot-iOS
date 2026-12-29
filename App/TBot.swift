@@ -78,6 +78,7 @@ struct Home: View {
     @State private var searchPresented = false
     @State private var likedOnly = false
     @State private var showingCloud = false
+    @State private var homeCompact = false
     @State private var detail: (title:Title,origin:PosterOrigin)?
     @AppStorage("cloudProvider") private var provider = Provider.yun
     @State private var cloud = CloudControls()
@@ -130,49 +131,79 @@ struct Home: View {
     // One inset and one text field keep the controls anchored during pushes and pops.
     private let actionBarHeight: CGFloat = 54
     private var barMotion: Animation? { reduceMotion ? nil : .easeInOut(duration:0.26) }
+    private var compact: Bool { showingCloud ? cloud.compact : homeCompact }
+
+    private func beginSearch() {
+        if compact {
+            withAnimation(reduceMotion ? nil : BrowseControls.motion(compact:false)) {
+                if showingCloud { cloud.compact = false }
+                else { homeCompact = false }
+            }
+        }
+        if !showingCloud { searchPresented = true }
+        editing = true
+    }
 
     private func actionBar(width:CGFloat) -> some View {
-        GlassEffectContainer(spacing:8) {
-            HStack(spacing:12) {
-                HStack(spacing:8) {
-                    Image(systemName:"magnifyingglass")
-                        .font(.body.weight(.medium))
-                        .accessibilityHidden(true)
-                        .onTapGesture { editing = true }
-                    TextField(showingCloud ? "Search files" : "Search titles",text:showingCloud ? $cloud.filter : $query)
-                        .focused($editing).submitLabel(.search)
-                        .frame(minHeight:44).contentShape(Rectangle())
-                        .onTapGesture { editing = true }
-                        .autocorrectionDisabled().onSubmit { editing = false }
-                        .onChange(of:editing) { _,active in
-                            if active && !showingCloud { searchPresented = true }
-                        }
-                    if showingCloud ? !cloud.filter.isEmpty : (searchPresented || editing || !query.isEmpty) {
-                        Button {
-                            if showingCloud { cloud.filter = ""; return }
-                            editing = false
-                            searchPresented = false
-                            query = ""
-                        } label: {
-                            Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
-                                .frame(width:44,height:44).contentShape(Rectangle())
-                        }.buttonStyle(.plain).accessibilityLabel(showingCloud ? "Clear filter" : "Close search").padding(.trailing,-12)
-                    }
-                }
-                .padding(.horizontal,16)
-                .frame(maxWidth:.infinity).frame(height:48)
-                .glassEffect(.regular.interactive(),in:.capsule)
-                cloudButton(width:width)
+        let providerWidth = max(72,min(184,width * 0.45))
+        let fieldWidth = max(48,width - (showingCloud ? providerWidth : 48) - 12)
+        return GlassEffectContainer(spacing:8) {
+            HStack(spacing:0) {
+                searchControl(width:fieldWidth)
+                Spacer(minLength:12)
+                cloudButton(width:showingCloud && cloud.compact ? 72 : providerWidth)
             }
+            .animation(reduceMotion ? nil : BrowseControls.motion(compact:compact),value:compact)
             .animation(barMotion,value:showingCloud)
-            .frame(height:actionBarHeight)
+            .frame(width:width,height:actionBarHeight)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
     }
 
+    private func searchControl(width:CGFloat) -> some View {
+        let prompt = showingCloud ? "Search files" : "Search titles"
+        return ZStack(alignment:.leading) {
+            // Keep the field mounted and at its full width so the first tap can focus it.
+            HStack(spacing:8) {
+                TextField(prompt,text:showingCloud ? $cloud.filter : $query)
+                    .focused($editing).submitLabel(.search)
+                    .frame(minHeight:44).contentShape(Rectangle())
+                    .autocorrectionDisabled().onSubmit { editing = false }
+                    .onChange(of:editing) { _,active in
+                        if active && !showingCloud { searchPresented = true }
+                    }
+                if showingCloud ? !cloud.filter.isEmpty : (searchPresented || editing || !query.isEmpty) {
+                    Button {
+                        if showingCloud { cloud.filter = ""; return }
+                        editing = false
+                        searchPresented = false
+                        query = ""
+                    } label: {
+                        Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
+                            .frame(width:44,height:44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(showingCloud ? "Clear filter" : "Close search").padding(.trailing,-12)
+                }
+            }
+            .padding(.leading,46).padding(.trailing,16)
+            .frame(width:width)
+            .opacity(compact ? 0 : 1)
+            .allowsHitTesting(!compact)
+            .accessibilityHidden(compact)
+            Button(action:beginSearch) {
+                Image(systemName:"magnifyingglass").font(.body.weight(.medium))
+                    .frame(width:48,height:48).contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(prompt))
+            .accessibilityHidden(!compact)
+        }
+        .frame(width:compact ? 48 : width,height:48,alignment:.leading)
+        .clipShape(Capsule())
+        .glassEffect(.regular.interactive(),in:.capsule)
+    }
+
     private func cloudButton(width:CGFloat) -> some View {
-        let expandedWidth = max(48, min(184, width * 0.45))
-        return ZStack {
+        ZStack {
             Button(action:openCloud) {
                 Image(systemName:"icloud").font(.title3).frame(width:48,height:48)
                     .contentShape(Circle())
@@ -183,13 +214,13 @@ struct Home: View {
             .accessibilityHidden(showingCloud)
 
             CloudProviderPicker(provider:$provider,controls:cloud)
-                .frame(width:expandedWidth,height:48)
+                .frame(width:width,height:48)
                 .opacity(showingCloud ? 1 : 0)
                 .allowsHitTesting(showingCloud)
                 .accessibilityHidden(!showingCloud)
         }
         .buttonStyle(.plain)
-        .frame(width:showingCloud ? expandedWidth : 48,height:48)
+        .frame(width:showingCloud ? width : 48,height:48)
         .clipShape(Capsule())
         .glassEffect(.regular.interactive(),in:.capsule)
     }
@@ -219,7 +250,14 @@ struct Home: View {
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(Color(uiColor:.systemBackground))
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
+            .toolbar(homeCompact ? .hidden : .visible,for:.navigationBar)
             .toolbar {
+                if phase == .home && !likedOnly {
+                    ToolbarItem(placement:.principal) {
+                        TBotWordmark().fill(.primary).frame(width:65,height:20)
+                            .accessibilityLabel("TBot").accessibilityAddTraits(.isHeader)
+                    }
+                }
                 ToolbarItem(placement:.topBarLeading) {
                     Button(likedOnly ? "Home" : "Likes",systemImage:likedOnly ? "house" : "heart") {
                         editing = false
@@ -233,7 +271,7 @@ struct Home: View {
                 }
             }
             .navigationDestination(isPresented:$showingCloud) {
-                Cloud(provider:$provider,controls:cloud)
+                Cloud(provider:$provider,controls:cloud,editing:editing)
             }
             .tbotSheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
             .sensoryFeedback(.selection,trigger:likedOnly)
@@ -243,8 +281,7 @@ struct Home: View {
     private var screenTitle: String {
         switch phase {
         case .home: return likedOnly ? "Likes" : "TBot"
-        case .blank: return ""
-        case .loading, .results: return "Search"
+        case .blank, .loading, .results: return "Search"
         }
     }
     private var grid: some View {
@@ -276,6 +313,7 @@ struct Home: View {
                 }
             }
         }
+        .modifier(BrowseControls(compact:$homeCompact,enabled:phase == .home && !likedOnly))
         .id(likedOnly)
         .scrollDismissesKeyboard(.immediately)
         .overlay {

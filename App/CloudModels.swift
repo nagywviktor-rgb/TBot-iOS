@@ -11,6 +11,7 @@ enum Provider: String, CaseIterable, Identifiable {
 
 @Observable final class CloudControls {
     var filter = ""
+    var compact = false
     var login: Provider?
     var signedIn = false
     var capacity = CloudCapacity.checking
