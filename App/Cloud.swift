@@ -34,12 +34,27 @@ extension CloudFile {
             if !art.title.isEmpty { partial = art }
             if result["retryable"] as? Bool != true { break }
         }
-        if let partial { return partial }
-        if !Task.isCancelled, release.title != name, release.tv || !release.years.isEmpty,
-           let rows = try? await Engine.call("/api/suggestions",["q":release.title,"envelope":"1"]) {
-            return release.fallback(rows.rows("results"))
+        guard !Task.isCancelled, release.tv || !release.years.isEmpty || release.title != name,
+              let data = try? await Engine.call("/api/suggestions",["q":release.title,"envelope":"1"]) else { return partial }
+        let rows = data.rows("results")
+        if let art = release.fallback(rows) { return art }
+        // A translated title can collide with an original title. Check both
+        // leading movies for an undated disc release before choosing either.
+        if release.years.isEmpty, !release.tv,
+           name.range(of:#"(?i)blu[ .-]?ray|remux|uhd"#,options:.regularExpression) != nil {
+            let films = release.candidates(rows).filter { CloudArt.candidate($0)?.mediaType == "movie" }
+            guard films.count >= 2, CloudRelease.score(films[1]) > 0,
+                  films.count == 2 || CloudRelease.score(films[1]) > 2 * CloudRelease.score(films[2]) else { return partial }
+            var exact = [CloudArt]()
+            for film in films.prefix(2) {
+                guard !Task.isCancelled, let number = Int(film.str("id")), number > 0,
+                      let detail = try? await Engine.call("/api/discovery/title/movie/\(number)"),
+                      !detail.str("originalTitle").isEmpty else { return partial }
+                if release.matchesTitle(detail.str("originalTitle")), let art = CloudArt.candidate(film) { exact.append(art) }
+            }
+            if exact.count == 1 { return exact[0] }
         }
-        return nil
+        return partial
     }
 
     @MainActor func fetchSize() async {
@@ -175,40 +190,99 @@ struct Cloud: View {
 
 private struct CloudThumbnail: View {
     let file: CloudFile
-    @State private var cached: UIImage?
-    @State private var checkedKey: String?
-    private var placeholder: some View {
-        Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary)
-    }
+    @State private var loaded: UIImage?
+    @State private var loadedID = ""
+    private var identity:String { [file.key,file.imageKey ?? "",file.posterPath].joined(separator:"|") }
     var body: some View {
-        Group {
-            if let cached, let key = file.imageKey, checkedKey == key {
-                Image(uiImage:cached).resizable().scaledToFill()
-            } else if file.posterPath.isEmpty || checkedKey != file.imageKey {
-                placeholder
+        ZStack {
+            if let loaded, loadedID == identity {
+                Image(uiImage:loaded).resizable().scaledToFill()
             } else {
-                AsyncImage(url:URL(string:artURL(file.posterPath,size:"w342"))) { phase in
-                    if let image = phase.image { image.resizable().scaledToFill() }
-                    else if phase.error != nil, file.posterPath.hasPrefix("/") {
-                        AsyncImage(url:URL(string:artURL(file.posterPath,size:"w185"))) { retry in
-                            if let image = retry.image { image.resizable().scaledToFill() }
-                            else { placeholder }
-                        }
-                    } else { placeholder }
+                Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary)
+            }
+        }
+        .task(id:identity) {
+            let current = identity
+            if loadedID == current, loaded != nil { return }
+            let path = file.posterPath
+            if let key = file.imageKey, let result = try? await Engine.call("/api/115/poster-image",["key":key]),
+               let data = Data(base64Encoded:result.str("image")), let image = UIImage(data:data) {
+                guard !Task.isCancelled, current == identity else { return }
+                loaded = image
+                loadedID = current
+                return
+            }
+            let relative = path.replacingOccurrences(of:#"^https://image\.tmdb\.org/t/p/(?:w\d+|original)/"#,with:"/",options:.regularExpression)
+            guard relative.hasPrefix("/") else { return }
+            for size in ["w342","w185"] {
+                guard !Task.isCancelled, let url = URL(string:artURL(relative,size:size)) else { return }
+                if let (data,response) = try? await URLSession.shared.data(for:URLRequest(url:url,cachePolicy:.returnCacheDataElseLoad,timeoutInterval:8)),
+                   (response as? HTTPURLResponse)?.statusCode == 200, let image = UIImage(data:data) {
+                    guard !Task.isCancelled, current == identity else { return }
+                    loaded = image
+                    loadedID = current
+                    return
                 }
             }
         }
-        .task(id:file.imageKey) {
-            let key = file.imageKey
-            guard key != checkedKey else { return }
-            var loaded:UIImage?
-            if let key, let result = try? await Engine.call("/api/115/poster-image",["key":key]),
-               let data = Data(base64Encoded:result.str("image")) {
-                loaded = UIImage(data:data)
+    }
+}
+
+private struct PosterPicker: View {
+    let files: [CloudFile]
+    @Environment(\.dismiss) private var dismiss
+    @State private var query: String
+    @State private var titles = [Title]()
+    @State private var searching = true
+    init(files:[CloudFile]) {
+        self.files = files
+        _query = State(initialValue:files.first?.release.title ?? "")
+    }
+    var body: some View {
+        NavigationStack {
+            List(titles) { title in
+                Button {
+                    Task {
+                        let art = CloudArt(title:title.name,poster:title.poster,mediaType:title.media,
+                                           mediaID:title.tmdbID.map { String($0) },selected:true)
+                        for item in files {
+                            item.needsArtwork = false
+                            item.imageKey = nil
+                            item.posterPath = title.poster
+                            await CloudArtCache.shared.store(art,for:item.key)
+                        }
+                        dismiss()
+                    }
+                } label: {
+                    HStack(spacing:12) {
+                        AsyncImage(url:URL(string:title.poster)) { image in image.resizable().scaledToFill() }
+                            placeholder: { Color.secondary.opacity(0.1) }
+                            .frame(width:58,height:87).clipShape(.rect(cornerRadius:8))
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(title.name).font(.headline)
+                            Text(title.caption).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                }.buttonStyle(.plain)
             }
-            guard !Task.isCancelled else { return }
-            cached = loaded
-            checkedKey = key
+            .overlay {
+                if searching { ProgressView() }
+                else if titles.isEmpty { ContentUnavailableView.search(text:query) }
+            }
+            .searchable(text:$query,prompt:"Movie or TV show")
+            .navigationTitle("Choose Poster").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement:.cancellationAction) { Close() } }
+            .task(id:query) {
+                titles = []
+                let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
+                searching = !term.isEmpty
+                guard searching else { return }
+                do { try await Task.sleep(for:.milliseconds(300)) } catch { return }
+                let result = try? await Engine.call("/api/suggestions",["q":term,"envelope":"1"])
+                guard !Task.isCancelled else { return }
+                titles = Catalog.unique((result?.rows("results") ?? []).compactMap(Title.tmdb)).filter { !$0.poster.isEmpty }
+                searching = false
+            }
         }
     }
 }
@@ -217,6 +291,7 @@ private struct CloudCard: View {
     let group: CloudGroup
     @Binding var info: CloudFile?
     @State private var expanded = false
+    @State private var choosingPoster = false
     private var file: CloudFile { group.first }
     private var multiple: Bool { group.files.count > 1 }
     private var artwork: CloudFile {
@@ -246,6 +321,7 @@ private struct CloudCard: View {
                 if multiple {
                     Button(expanded ? "Collapse" : "Show " + group.summary,systemImage:"rectangle.stack") { withAnimation { expanded.toggle() } }
                 } else { fileMenu(file) }
+                Button("Choose Poster",systemImage:"photo") { choosingPoster = true }
             }
             if expanded && multiple {
                 let sections = group.sections
@@ -263,6 +339,7 @@ private struct CloudCard: View {
         }
         .padding(12).background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:22))
         .sensoryFeedback(.selection,trigger:expanded)
+        .tbotSheet(isPresented:$choosingPoster) { PosterPicker(files:group.files) }
         .task(id:group.files.map { ObjectIdentifier($0) }) {
             do { try await Task.sleep(for:.milliseconds(120)) } catch { return }
             for row in group.files {
@@ -274,7 +351,7 @@ private struct CloudCard: View {
             do { try await Task.sleep(for:.milliseconds(220)) } catch { return }
             for item in group.files where item.needsArtwork {
                 guard !Task.isCancelled else { return }
-                if let art = await item.findArtwork(), !Task.isCancelled {
+                if let art = await item.findArtwork(), !Task.isCancelled, item.needsArtwork {
                     if !art.poster.isEmpty || item.posterPath.isEmpty {
                         item.needsArtwork = art.poster.isEmpty
                         item.imageKey = art.imageKey

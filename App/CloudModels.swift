@@ -66,16 +66,24 @@ struct CloudRelease {
     private static let marker = try! NSRegularExpression(pattern:
         #"(?i)(?:[._\s\[(]+)(S\d{1,3}(?:E\d{1,4})?|season[._\s]*\d+|(?:19|20)\d{2}|(?:2160|1080|720)[pi]|4K|UHD|Blu[ .-]?Ray|WEB[ .-]?(?:DL|Rip)|REMUX|HDTV|x26[45])(?=$|[._\s\])\-])"#)
     init(_ name: String) {
-        let stem = name.replacingOccurrences(of:#"(?i)\.(?:mkv|mp4|m4v|avi|mov|webm|iso|m2ts|ts|wmv)$"#,with:"",options:.regularExpression)
+        let raw = name.replacingOccurrences(of:#"(?i)\.(?:mkv|mp4|m4v|avi|mov|webm|iso|m2ts|ts|wmv)$"#,with:"",options:.regularExpression)
+        // Strip publisher/subtitle tags before deciding where the actual title ends.
+        // Preserve bracketed dates and season numbers as matching evidence.
+        let untagged = raw.replacingOccurrences(of:#"(?i)[\[【]((?:19|20)\d{2}|S\d{1,3}(?:E\d+)?|第[零一二三四五六七八九十0-9]+季)[\]】]"#,with:" $1 ",options:.regularExpression)
+            .replacingOccurrences(of:#"\[[^\]]*\]|【[^】]*】"#,with:" ",options:.regularExpression)
+            .trimmingCharacters(in:.whitespacesAndNewlines)
+        let clean = untagged.isEmpty ? raw : untagged
+        let taggedSeason = CloudPart(clean.replacingOccurrences(of:#"(?<=\p{Han})(?=第[零一二三四五六七八九十0-9]+季)"#,with:" ",options:.regularExpression))
+        let stem = clean.replacingOccurrences(of:#"第\s*[零一二三四五六七八九十0-9]+\s*季(?=[\s._-]+[A-Za-z])"#,with:" ",options:.regularExpression)
         let matches = Self.marker.matches(in:stem,range:NSRange(stem.startIndex...,in:stem))
         let tokens = matches.map { (stem as NSString).substring(with:$0.range(at:1)) }
         years = tokens.filter { $0.count == 4 && Int($0) != nil }
-        let tvPart = CloudPart(stem)
-        part = tvPart
+        let tvPart = CloudPart(stem) ?? (clean == stem ? taggedSeason : nil)
+        part = tvPart ?? taggedSeason
         let beforeMarker = matches.first.flatMap { Range($0.range,in:stem) }.map { String(stem[..<$0.lowerBound]) } ?? stem
         let prefix = tvPart?.prefix ?? stem
         let initial = prefix.count < beforeMarker.count ? prefix : beforeMarker
-        guard !matches.isEmpty || tvPart != nil else {
+        guard !matches.isEmpty || taggedSeason != nil || raw != stem else {
             title = stem.isEmpty ? name : stem
             return
         }
@@ -85,30 +93,39 @@ struct CloudRelease {
             .replacingOccurrences(of:#"\s+"#,with:" ",options:.regularExpression)
             .trimmingCharacters(in:.whitespaces.union(CharacterSet(charactersIn:"-")))
         // A bilingual release can carry a localized prefix before the original title.
-        if let english = base.range(of:#"^\p{Han}[\p{Han}\s·：:，-]*\s+(?=[A-Za-z])"#,options:.regularExpression) {
+        if let english = base.range(of:#"^\p{Han}[\p{Han}\d\s·：:，!！?？、（）()\-]*?\s+(?=[A-Za-z])"#,options:.regularExpression) {
             base.removeSubrange(english)
         }
         title = base.isEmpty ? name : base
     }
 
-    func fallback(_ rows:[Object]) -> CloudArt? {
-        func normalized(_ text:String) -> String {
-            text.lowercased().filter { $0.isLetter || $0.isNumber }
-        }
-        let key = normalized(title)
-        guard !key.isEmpty else { return nil }
+    private static func normalize(_ text:String) -> String {
+        text.lowercased().filter { $0.isLetter || $0.isNumber }
+    }
+    func matchesTitle(_ text:String) -> Bool { Self.normalize(text) == Self.normalize(title) }
+
+    func candidates(_ rows:[Object]) -> [Object] {
+        guard !Self.normalize(title).isEmpty else { return [] }
+        var seen = Set<String>()
         let matches = rows.filter { row in
-            let kind = row.str("mediaType").isEmpty ? row.str("type") : row.str("mediaType")
-            let show = ["TV Shows","tv"].contains(kind)
-            return (show || (!tv && ["Movies","movie"].contains(kind)))
-                && (years.isEmpty || years.contains(row.str("year")))
-                && normalized(row.str("title")) == key
+            guard let art = CloudArt.candidate(row), !tv || art.mediaType == "tv",
+                  years.isEmpty || years.contains(row.str("year")),
+                  matchesTitle(row.str("title")) else { return false }
+            let id = row.str("id")
+            return id.isEmpty || seen.insert((art.mediaType ?? "") + id).inserted
         }
-        guard matches.count == 1, let row = matches.first else { return nil }
-        let path = row.str("posterPath").isEmpty ? row.str("poster") : row.str("posterPath")
-        guard path.hasPrefix("/") || path.hasPrefix("https://image.tmdb.org/") else { return nil }
-        let kind = row.str("mediaType").isEmpty ? row.str("type") : row.str("mediaType")
-        return CloudArt(title:row.str("title"),poster:path,mediaType:["TV Shows","tv"].contains(kind) ? "tv" : "movie",mediaID:row.str("id"))
+        return matches.sorted { Self.score($0) > Self.score($1) }
+    }
+    static func score(_ row:Object) -> Double { Double(row.str("popularity")) ?? 0 }
+    func fallback(_ rows:[Object]) -> CloudArt? {
+        let hits = candidates(rows)
+        guard let first = hits.first else { return nil }
+        if hits.count > 1 {
+            // A remake with a similar score is ambiguous. Keep it available for manual selection.
+            let second = Self.score(hits[1])
+            guard !years.isEmpty, second > 0, Self.score(first) >= max(10,second * 4) else { return nil }
+        }
+        return CloudArt.candidate(first)
     }
 }
 
@@ -119,6 +136,16 @@ struct CloudArt: Codable {
     var mediaID: String? = nil
     var imageKey: String? = nil
     var saved = Date()
+    var selected:Bool? = nil
+
+    static func candidate(_ row:Object) -> CloudArt? {
+        let kind = row.str("mediaType").isEmpty ? row.str("type") : row.str("mediaType")
+        let path = row.str("posterPath").isEmpty ? row.str("poster") : row.str("posterPath")
+        guard ["Movies","movie","TV Shows","tv"].contains(kind),
+              path.hasPrefix("/") || path.hasPrefix("https://image.tmdb.org/t/p/") else { return nil }
+        let type = ["TV Shows","tv"].contains(kind) ? "tv" : "movie"
+        return CloudArt(title:row.str("title"),poster:path,mediaType:type,mediaID:row.str("id"))
+    }
 }
 
 // Apply metadata only when creating a listing. A lookup that finishes during
@@ -131,11 +158,12 @@ actor CloudArtCache {
 
     init() {
         if let data = try? Data(contentsOf:url), let cache = try? JSONDecoder().decode([String:CloudArt].self,from:data) {
-            entries = cache.filter { Date().timeIntervalSince($0.value.saved) < 30 * 86400 }
+            entries = cache.filter { $0.value.selected == true || Date().timeIntervalSince($0.value.saved) < 30 * 86400 }
         }
     }
     func snapshot() -> [String:CloudArt] { entries }
     func store(_ art:CloudArt?,for key:String) {
+        if entries[key]?.selected == true, let art, art.selected != true { return }
         entries[key] = art
         guard !pending else { return }
         pending = true
@@ -198,7 +226,14 @@ actor CloudArtCache {
         let raw = o.str("name")
         let parsed = CloudRelease(raw)
         release = parsed
-        let heading = cached.flatMap { $0.title.isEmpty ? nil : $0.title } ?? parsed.title
+        let heading = cached.flatMap { art -> String? in
+            guard !art.title.isEmpty else { return nil }
+            if art.selected != true && parsed.title != raw &&
+                (art.title == raw || art.title.range(of:#"\p{Han}"#,options:.regularExpression) != nil) {
+                return nil
+            }
+            return art.title
+        } ?? parsed.title
         displayName = heading
         imageKey = cached?.imageKey
         needsArtwork = cached?.mediaType == nil || cached?.poster.isEmpty != false

@@ -93,10 +93,12 @@ private struct ReleaseSection: View {
 }
 
 private enum Recovery: Identifiable {
+    case mini4k
     case website(SourceSite)
     case account(String,String)
     var id: String {
         switch self {
+        case .mini4k: return MiniSession.source
         case let .website(site): return site.id
         case let .account(source,_): return source
         }
@@ -152,7 +154,8 @@ struct Results: View {
                                     if !report.detail.isEmpty {
                                         Text(report.detail).font(.footnote).foregroundStyle(.secondary)
                                     }
-                                    if !running && [.failed,.partial,.timedOut,.skipped,.stopped].contains(report.state) {
+                                    if !running { SessionHint(source:key) }
+                                    if !running && (key == MiniSession.source || [.failed,.partial,.timedOut,.skipped,.stopped].contains(report.state)) {
                                         recoveryButtons(key)
                                     }
                                 }
@@ -192,6 +195,8 @@ struct Results: View {
             }
             .tbotSheet(item:$recovery,onDismiss:resumeRetry) { item in
                 switch item {
+                case .mini4k:
+                    MiniLogin(onSaved:{ pendingRetry = MiniSession.source })
                 case .website(let site):
                     VerificationSheet(site:site,term:title.name) {
                         pendingRetry = site.rawValue
@@ -216,7 +221,9 @@ struct Results: View {
     }
     private func recoveryButtons(_ source:String) -> some View {
         HStack(spacing:16) {
-            if let site = SourceSite(rawValue:source) {
+            if source == MiniSession.source {
+                Button("Sign In to Mini4K") { recovery = .mini4k }
+            } else if let site = SourceSite(rawValue:source) {
                 Button("Open Website") { recovery = .website(site) }
             } else if let accountID = Recovery.accountID(source) {
                 Button("Edit Account") { recovery = .account(source,accountID) }
@@ -259,6 +266,14 @@ struct Results: View {
         }
         let enabled = retrySource.map { [$0] } ?? key.sources
         guard !enabled.isEmpty else { snapshot.error = "Enable a source in Settings."; return }
+        // Render these searches in the same WebKit profiles as Open Website.
+        for site in SourceSite.allCases where enabled.contains(site.rawValue) {
+            tbot_web_use_session(site.rawValue)
+        }
+        if enabled.contains(MiniSession.source) {
+            await MiniSession.prepare()
+            guard !Task.isCancelled, id == searchID else { return }
+        }
         var term = title.name
         if !title.series && !title.year.isEmpty { term += " (" + title.year + ")" }
         var params = ["query":term,"searchId":id,"category":"All","sources":enabled.joined(separator:",")]

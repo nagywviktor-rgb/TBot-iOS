@@ -27,14 +27,52 @@ enum SourceSite: String, CaseIterable, Identifiable {
               url.user == nil, url.password == nil else { return false }
         return url.host == host || (self == .seed && url.host == "seedhub.cc")
     }
-    // Keep cookies inside WebKit. Each source has a separate, in-memory store.
+    // Keep cookies inside WebKit. Each source has a separate persistent profile.
     @MainActor private static var stores = [SourceSite:WKWebsiteDataStore]()
     @MainActor func configuration() -> WKWebViewConfiguration {
         let config = WKWebViewConfiguration()
-        let store = Self.stores[self] ?? WKWebsiteDataStore.nonPersistent()
+        let key = "webProfile." + host
+        let profile = UserDefaults.standard.string(forKey:key).flatMap { UUID(uuidString:$0) } ?? UUID()
+        let store = Self.stores[self] ?? WKWebsiteDataStore(forIdentifier:profile)
+        UserDefaults.standard.set(profile.uuidString,forKey:key)
         Self.stores[self] = store
         config.websiteDataStore = store
         return config
+    }
+}
+
+// Display only the site's expiry hint, never the cookie contents.
+struct SessionHint: View {
+    let source: String
+    @State private var expiration: Date?
+    @State private var login = false
+    var body: some View {
+        VStack(alignment:.leading,spacing:2) {
+            if source == MiniSession.source && MiniSession.needsAttention {
+                Text("Automatic sign-in paused. Open Mini4K to finish signing in.")
+            }
+            if let expiration, expiration > Date() {
+                Text(login ? "Login cookie expires \(expiration.formatted())" : "Verification cookie expires \(expiration.formatted())")
+            }
+        }.font(.caption).foregroundStyle(.secondary)
+        .task(id:source) {
+            let store: WKWebsiteDataStore
+            let host: String
+            if source == MiniSession.source {
+                store = .default()
+                host = "mini4k.io"
+            } else if let site = SourceSite(rawValue:source) {
+                store = site.configuration().websiteDataStore
+                host = site.host
+            } else { return }
+            let cookies = await store.httpCookieStore.allCookies().filter { cookie in
+                let domain = cookie.domain.trimmingCharacters(in:CharacterSet(charactersIn:"."))
+                return host == domain || host.hasSuffix("." + domain)
+            }
+            let session = cookies.first { $0.name.hasPrefix("SSESS") || $0.name.hasPrefix("SESS") }
+            login = source == MiniSession.source && session?.expiresDate != nil
+            expiration = login ? session?.expiresDate : cookies.first { $0.name == "cf_clearance" }?.expiresDate
+        }
     }
 }
 
@@ -207,12 +245,17 @@ struct VerificationSheet: View {
 struct LoginPage: UIViewRepresentable {
     let web: WKWebView
     func makeUIView(context:Context) -> WKWebView {
-        web.load(URLRequest(url:URL(string:"https://mini4k.io/user/login")!))
+        web.load(URLRequest(url:MiniSession.loginURL))
         return web
     }
     func updateUIView(_ uiView:WKWebView,context:Context) {}
 }
 struct MiniLogin: View {
+    var onSaved: (() -> Void)? = nil
+    @State private var setupSaved = false
+    @State private var setup = false
+    @State private var remembered = MiniSession.hasLogin
+    @State private var saving = false
     @Environment(\.dismiss) var dismiss
     @State private var web = WKWebView()
     @State private var error = ""
@@ -220,26 +263,36 @@ struct MiniLogin: View {
         NavigationStack {
             VStack {
                 if !error.isEmpty { Text(error).font(.footnote) }
+                if remembered {
+                    Button("Forget Automatic Login",role:.destructive) {
+                        if MiniSession.forget() { remembered = false; error = "" }
+                        else { error = "Couldn’t remove the saved login." }
+                    }
+                } else {
+                    Button("Set Up Automatic Sign-In") { setup = true }
+                }
                 LoginPage(web:web)
             }.navigationTitle("Mini4K").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Close() }
                 ToolbarItem(placement:.confirmationAction) {
-                    Button("Use Session") { Task { await save() } }
+                    Button("Use Session") { Task { await save() } }.disabled(saving)
                 }
             }
         }
+        .tbotSheet(isPresented:$setup,onDismiss:{
+            if setupSaved { onSaved?(); dismiss() }
+        }) {
+            MiniSetup { setupSaved = true }
+        }
     }
     func save() async {
-        guard let url = web.url, url.scheme == "https", let host = url.host,
-              host == "mini4k.io" || host.hasSuffix(".mini4k.io") else { error = "Return to Mini4K after signing in."; return }
-        let all = await web.configuration.websiteDataStore.httpCookieStore.allCookies()
-        let cookies = all.filter { ["mini4k.io",".mini4k.io"].contains($0.domain.lowercased()) }
-        guard !cookies.isEmpty else { error = "Sign in before saving."; return }
-        let agent = (try? await web.evaluateJavaScript("navigator.userAgent")) as? String ?? ""
-        let header = cookies.map { $0.name+"="+$0.value }.joined(separator:"; ")
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
         do {
-            try await Engine.call("/mobile/mini4k",post:["cookie":header,"agent":agent])
+            try await MiniSession.accept(web)
+            onSaved?()
             dismiss()
         } catch { self.error = error.localizedDescription }
     }

@@ -195,7 +195,7 @@ struct SourceReport {
         } else if ["network","connection","dns","offline","proxy","could not connect","unreachable","could not be reached","site address"].contains(where:{ message.contains($0) }) {
             reason = "Couldn’t connect to the source."
         } else if ["401","login","sign in","authentication","unauthorized"].contains(where:{ message.contains($0) }) {
-            reason = "Check this account in Settings."
+            reason = message.contains("mini4k") ? "Sign in to Mini4K below." : "Check this account in Settings."
         } else if ["layout","invalid response","non-json","non-html","unrecognized"].contains(where:{ message.contains($0) }) {
             reason = "The response format wasn’t recognized."
         } else if message.contains("did not return a page") {

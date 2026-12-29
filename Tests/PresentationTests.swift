@@ -100,6 +100,21 @@ struct PresentationTests {
         precondition(CloudRelease("My.Series.S01.2160p.NF.WEB-DL").title == "My Series")
         precondition(CloudRelease("1917.2019.1080p.mkv").title == "1917")
         precondition(CloudRelease("My.Archive").title == "My.Archive")
+        let bilingual = CloudRelease("【发布组 www.example.org】示例2：回来[杜比视界版本][简繁英字幕].Example.2.Return.2026.2160p")
+        precondition(bilingual.title == "Example 2 Return" && bilingual.years == ["2026"])
+        let season = CloudRelease("示例 第二季[全8集][中文字幕].Example.Series.S02E04.WEB-DL")
+        precondition(season.title == "Example Series" && season.part?.label == "S02E04")
+        precondition(CloudRelease("纯中文第三季[中文字幕].1080p").title == "纯中文")
+        precondition(CloudRelease("最后示例[中文字幕].Demo.2026.2160p").title == "Demo")
+        let undated = CloudRelease("[example.net]样本.The.Sample.UHD.Blu-ray")
+        precondition(undated.title == "The Sample" && undated.matchesTitle("The Sample!"))
+        var popular:Object = ["title":"Sample","id":1,"year":"2026","type":"Movies","poster":"https://image.tmdb.org/t/p/w185/a.jpg","popularity":70]
+        let rare:Object = ["title":"Sample","id":2,"year":"2026","type":"Movies","poster":"/two.jpg","popularity":3]
+        precondition(dual.fallback([rare,popular,popular])?.mediaID == "1")
+        popular["popularity"] = 4
+        precondition(dual.fallback([popular,rare]) == nil)
+        precondition(dual.fallback([rare,rare])?.mediaID == "2")
+        precondition(SourceReport(["status":"failed","error":"Sign in to Mini4K in Settings."]).detail == "Sign in to Mini4K below.")
         let files = [1,2].map { n in
             CloudFile(["id":"\(n)","name":"Show.S01E0\(n).mkv","size":1000],provider:.yun,listing:listing,art:[:])
         }
