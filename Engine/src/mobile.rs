@@ -10,42 +10,56 @@ use std::{
 };
 use tokio::runtime::Runtime;
 
-struct Mobile {
+pub struct Instance {
     runtime: Runtime,
     state: Shared,
     api: Dispatcher,
 }
-static APP: OnceLock<Mobile> = OnceLock::new();
+static APP: OnceLock<Instance> = OnceLock::new();
+
+impl Instance {
+    pub fn start(root: &str) -> Result<Self, String> {
+        let paths = Paths::new(root.into());
+        std::fs::create_dir_all(&paths.engine).map_err(|_| "Storage unavailable")?;
+        paths.ensure();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(4 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .map_err(|_| "Runtime failed")?;
+        let (state, api) = runtime.block_on(async {
+            let state = engine::Engine::new(paths);
+            state.db.open_in_background();
+            state.start();
+            tokio::time::timeout(Duration::from_secs(20), state.net.ready())
+                .await
+                .map_err(|_| "Startup timed out")??;
+            let api = Dispatcher::new(state.clone());
+            Ok::<_, String>((state, api))
+        })?;
+        Ok(Instance {
+            runtime,
+            state,
+            api,
+        })
+    }
+
+    pub fn request(&self, path: &str, body: &str) -> Result<Value, String> {
+        request_with(self, path, body)
+    }
+}
 
 pub fn start(root: &str) -> Result<(), String> {
     if APP.get().is_some() {
         return Ok(());
     }
-    let paths = Paths::new(root.into());
-    std::fs::create_dir_all(&paths.engine).map_err(|_| "Storage unavailable")?;
-    paths.ensure();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(4 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .map_err(|_| "Runtime failed")?;
-    let (state, api) = runtime.block_on(async {
-        let state = engine::Engine::new(paths);
-        state.db.open_in_background();
-        state.start();
-        tokio::time::timeout(Duration::from_secs(20), state.net.ready())
-            .await
-            .map_err(|_| "Startup timed out")??;
-        let api = Dispatcher::new(state.clone());
-        Ok::<_, String>((state, api))
-    })?;
-    APP.set(Mobile {
-        runtime,
-        state,
-        api,
-    })
-    .map_err(|_| "Already running".to_owned())
+    let instance = Instance::start(root)?;
+    APP.set(instance).map_err(|_| "Already running".to_owned())
+}
+
+pub fn wait_web_job() -> String {
+    crate::web::next_blocking()
 }
 
 // The iPhone UI confirms one item in the current listing. Never accept a
@@ -65,6 +79,10 @@ fn confirmed_item(body: &str) -> bool {
 
 pub fn request(path: &str, body: &str) -> Result<Value, String> {
     let m = APP.get().ok_or("Library unavailable")?;
+    request_with(m, path, body)
+}
+
+fn request_with(m: &Instance, path: &str, body: &str) -> Result<Value, String> {
     if path == "/mobile/sources" {
         return Ok(json!({"sources": engine::native_shared::catalogue::LIVE}));
     }

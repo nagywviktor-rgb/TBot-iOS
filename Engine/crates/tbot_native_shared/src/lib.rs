@@ -1,3 +1,4 @@
+#![allow(dead_code, unused_imports)]
 use serde_json::{json, Value};
 pub mod catalogue;
 pub mod matching;
@@ -27,7 +28,7 @@ fn catalogue_dispatch(path: &str) -> Option<Result<Value, String>> {
         "SOURCE_NAMES" => json!(names()),
         "LIVE_SOURCES" if module == "source-catalog" => json!(LIVE),
         "LOCAL_SOURCES" if module == "source-catalog" => json!(LOCAL),
-        "ADDITIONAL_SOURCES" => json!(super::search::sources::additional::ADDITIONAL_SOURCES),
+        "ADDITIONAL_SOURCES" => json!(catalogue::ADDITIONAL_SOURCES),
         "EXTENDED_SOURCE_TIMEOUT_MS" if module == "source-catalog" => json!(1800000),
         "EXTENDED_SEARCH_TIMEOUT_MS" => json!(1920000),
         "WINDOW" if module == "source-averages" => json!(statistics::HUNT_WINDOW),
@@ -37,7 +38,7 @@ fn catalogue_dispatch(path: &str) -> Option<Result<Value, String>> {
 pub(crate) fn arg(args: &[Value], n: usize) -> &Value {
     args.get(n).unwrap_or(&Value::Null)
 }
-pub(crate) fn truthy(v: &Value) -> bool {
+pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -73,7 +74,7 @@ pub(crate) fn string_or_empty(v: &Value) -> String {
         String::new()
     }
 }
-pub(crate) fn js_whitespace(c: char) -> bool {
+pub fn js_whitespace(c: char) -> bool {
     matches!(c,'\u{0009}'..='\u{000d}'|'\u{0020}'|'\u{00a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}')
 }
 pub(crate) fn js_trim(s: &str) -> &str {
@@ -201,7 +202,7 @@ pub(crate) fn js_json_stringify(v: &Value) -> String {
         _ => v.to_string(),
     }
 }
-pub(crate) fn canonicalize_json_numbers(v: &mut Value) {
+pub fn canonicalize_json_numbers(v: &mut Value) {
     match v {
         Value::Number(n) if n.as_i64().is_some_and(|i| i.unsigned_abs() < (1u64 << 53)) => {}
         Value::Number(n) => {

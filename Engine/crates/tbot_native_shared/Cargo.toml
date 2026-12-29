@@ -1,0 +1,15 @@
+[package]
+name = "tbot_native_shared"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+fancy-regex = "0.19"
+hex = "0.4"
+percent-encoding = "2"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-normalization = "0.1"
+url = "2"

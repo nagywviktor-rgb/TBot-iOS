@@ -793,7 +793,7 @@ fn merge_core(
         .collect())
 }
 
-pub(crate) fn expanded_releases(row: Value) -> impl Iterator<Item = Value> {
+pub fn expanded_releases(row: Value) -> impl Iterator<Item = Value> {
     expand_traced(row, None).into_iter().map(|r| r.item)
 }
 fn expand(row: &Value) -> Vec<Value> {

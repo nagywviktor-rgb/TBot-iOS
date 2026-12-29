@@ -1,7 +1,5 @@
 pub(crate) use tokio::task as runtime;
 
-pub mod activity;
-pub mod activity_net;
 pub mod breaker;
 pub mod browser {
     pub mod mini4k;
@@ -15,19 +13,17 @@ pub mod discovery;
 pub mod guangya;
 
 pub mod jsv;
-pub mod native_shared;
+pub use tbot_native_shared as native_shared;
 pub mod net;
 pub mod release_check;
 pub mod results;
 pub mod schema;
 pub mod search;
-pub mod settings;
 pub mod shared;
 pub mod source_averages;
 pub mod subtitles;
 pub mod suggestions;
 pub mod tmdb;
-pub(crate) mod versions;
 
 use crate::paths::Paths;
 use axum::body::Body;
@@ -125,17 +121,11 @@ pub fn router(engine: Shared) -> Router {
     Router::new()
         .merge(credentials::routes())
         .merge(search::routes())
-        .merge(settings::routes())
-        .merge(subtitles::routes())
-        .merge(activity::routes())
-        .merge(tmdb::routes())
         .merge(discovery::routes())
         .merge(release_check::routes())
         .merge(suggestions::routes())
-        .merge(results::routes())
         .merge(cloud::routes())
         .merge(guangya::routes())
-        .merge(versions::routes())
         .fallback(unknown_route)
         .with_state(engine)
 }
@@ -174,12 +164,7 @@ impl Dispatcher {
             .body(body.map(Body::from).unwrap_or_else(Body::empty))
             .map_err(|e| e.to_string())?;
         let work = async {
-            let response = self
-                .router
-                .clone()
-                .oneshot(request)
-                .await
-                .map_err(|e| e.to_string())?;
+            let Ok(response) = self.router.clone().oneshot(request).await;
             let (parts, body) = response.into_parts();
             let bytes = body.collect().await.map_err(|e| e.to_string())?.to_bytes();
             Ok::<_, String>(ApiResponse {

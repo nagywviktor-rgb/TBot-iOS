@@ -1,4 +1,4 @@
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 type Reply = oneshot::Sender<Result<String, String>>;
 static JOBS: LazyLock<Mutex<HashMap<u64, (Option<String>, Reply)>>> =
     LazyLock::new(Default::default);
+static JOB_READY: LazyLock<Condvar> = LazyLock::new(Condvar::new);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 struct Job(u64);
 impl Drop for Job {
@@ -60,6 +61,7 @@ pub async fn render(url: &str, ms: u64, kind: &str) -> Result<String, String> {
             tx,
         ),
     );
+    JOB_READY.notify_one();
     match tokio::time::timeout(Duration::from_millis(ms), rx).await {
         Ok(Ok(Ok(s))) if !s.is_empty() => Ok(s),
         Ok(Ok(Err(error))) => Err(error),
@@ -69,6 +71,15 @@ pub async fn render(url: &str, ms: u64, kind: &str) -> Result<String, String> {
 }
 pub fn next() -> Option<String> {
     JOBS.lock().values_mut().find_map(|v| v.0.take())
+}
+pub fn next_blocking() -> String {
+    let mut jobs = JOBS.lock();
+    loop {
+        if let Some(job) = jobs.values_mut().find_map(|v| v.0.take()) {
+            return job;
+        }
+        JOB_READY.wait(&mut jobs);
+    }
 }
 pub fn finish(id: u64, s: String) {
     if let Some((_, tx)) = JOBS.lock().remove(&id) {

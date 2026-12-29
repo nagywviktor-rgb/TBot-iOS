@@ -1,9 +1,8 @@
 //! Local read-only search exercise. The Python runner supplies an isolated directory and WebKit.
 use serde_json::{json, Value};
 use std::{
-    ffi::{CStr, CString},
+    ffi::CString,
     io::{self, BufRead},
-    time::Duration,
 };
 use tbot_mobile::mobile::*;
 
@@ -13,15 +12,7 @@ fn main() {
         unsafe { tbot_web_use_session(CString::new(name).unwrap().as_ptr()) };
     }
     std::thread::spawn(|| loop {
-        let ptr = tbot_web_next();
-        if ptr.is_null() {
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
-        }
-        unsafe {
-            println!("LAB {}", CStr::from_ptr(ptr).to_str().unwrap());
-            tbot_free(ptr);
-        }
+        println!("LAB {}", wait_web_job());
     });
     for line in io::stdin().lock().lines() {
         let v: Value = serde_json::from_str(&line.unwrap()).unwrap();

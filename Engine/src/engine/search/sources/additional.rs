@@ -17,7 +17,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub const ADDITIONAL_SOURCES: [&str; 2] = ["WatchSoMuch", "Torrentela"];
+pub use crate::engine::native_shared::catalogue::ADDITIONAL_SOURCES;
 
 pub struct SearchOptions {
     pub listing_filter: Option<Value>,

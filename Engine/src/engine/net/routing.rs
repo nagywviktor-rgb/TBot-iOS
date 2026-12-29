@@ -1,6 +1,11 @@
-use super::settings::ProxySettings;
 use once_cell::sync::Lazy;
 use regex::Regex;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxySettings {
+    pub enabled: bool,
+    pub bypass_tun: bool,
+}
 
 pub const SOURCE_ROUTES: &[(&str, Route)] = &[
     ("AList", Route::Direct),

@@ -3,12 +3,12 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Standard Mac runner
+        description: Standard Mac runner (Intel starts immediately; Apple Silicon is faster when its queue is empty)
         type: choice
-        default: macos-26
+        default: macos-26-intel
         options:
-          - macos-26
           - macos-26-intel
+          - macos-26
 permissions:
   contents: read
 concurrency:
@@ -17,33 +17,63 @@ concurrency:
 jobs:
   build:
     if: github.event.repository.private == false && github.ref == 'refs/heads/main'
-    runs-on: ${{ inputs.runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
+    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 25
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '26.0'
       LIBRARY: Engine/target/aarch64-apple-ios/release/libtbot_mobile.a
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check Swift before compiling dependencies
+      - uses: actions/cache/restore@v4
+        id: engine
+        with:
+          path: ${{ env.LIBRARY }}
+          key: iphone-lib-v2-${{ hashFiles('Engine/Cargo.*', 'Engine/crates/**/Cargo.toml', 'Engine/src/**', 'Engine/crates/**/src/**') }}
+      - name: Check Swift before compiling engine
+        if: steps.engine.outputs.cache-hit != 'true'
         run: |
           xcodebuild -version
-          xcrun --sdk iphoneos swiftc -typecheck -whole-module-optimization -parse-as-library -swift-version 5 -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -import-objc-header App/Engine.h App/*.swift
+          xcrun --sdk iphoneos swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -import-objc-header App/Engine.h App/*.swift
       - name: Test presentation logic with offline fixtures
         run: |
           MACOSX_DEPLOYMENT_TARGET=14.0 xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library App/SearchResults.swift App/CloudModels.swift App/MiniAccount.swift Tests/PresentationTests.swift -o "$RUNNER_TEMP/presentation-tests"
           "$RUNNER_TEMP/presentation-tests"
       - uses: actions/cache/restore@v4
-        id: engine
+        id: cargo
+        if: steps.engine.outputs.cache-hit != 'true'
         with:
-          path: ${{ env.LIBRARY }}
-          key: iphone-v1-${{ hashFiles('Engine/Cargo.*', 'Engine/src/**') }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            Engine/target/aarch64-apple-ios/release/deps
+            Engine/target/aarch64-apple-ios/release/build
+            Engine/target/release/deps
+            Engine/target/release/build
+          key: iphone-cargo-v2-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock', 'Engine/crates/**/Cargo.toml', 'Engine/crates/**/src/**') }}
+          restore-keys: |
+            iphone-cargo-v2-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock') }}-
+            iphone-cargo-v2-${{ runner.arch }}-
       - name: Compile on-device engine
         if: steps.engine.outputs.cache-hit != 'true'
         run: |
           rustup target add aarch64-apple-ios
-          cargo build --manifest-path Engine/Cargo.toml --release --locked --target aarch64-apple-ios --lib
+          cargo rustc --manifest-path Engine/Cargo.toml --release --locked --target aarch64-apple-ios --lib --crate-type staticlib
+      - uses: actions/cache/save@v4
+        if: steps.engine.outputs.cache-hit != 'true' && steps.cargo.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            Engine/target/aarch64-apple-ios/release/deps
+            Engine/target/aarch64-apple-ios/release/build
+            Engine/target/release/deps
+            Engine/target/release/build
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
       - uses: actions/cache/save@v4
         if: steps.engine.outputs.cache-hit != 'true'
         with:
