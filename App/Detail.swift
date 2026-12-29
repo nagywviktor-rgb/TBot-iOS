@@ -44,20 +44,27 @@ struct Detail: View {
         }
         .ignoresSafeArea(edges:.top)
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-        .toolbar(.visible,for:.bottomBar)
-        .toolbar {
-            ToolbarItem(placement:.topBarTrailing) { Like(title:title) }
-            ToolbarItem(placement:.bottomBar) {
-                Button { showSources = true } label: {
-                    Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
-                        .labelStyle(.titleAndIcon).font(.headline)
-                        .frame(maxWidth:.infinity,minHeight:30)
-                }.buttonStyle(.glassProminent).controlSize(.large).buttonBorderShape(.capsule)
-            }.sharedBackgroundVisibility(.hidden)
-            if !typeSize.isAccessibilitySize {
-                ToolbarSpacer(.fixed,placement:.bottomBar)
-                ToolbarItem(placement:.bottomBar) { CloudLink() }
-            }
+        .toolbar(.hidden,for:.bottomBar)
+        .toolbar { ToolbarItem(placement:.topBarTrailing) { Like(title:title) } }
+        // Reserve the full row for the primary action, independent of Home's search toolbar.
+        .safeAreaInset(edge:.bottom,spacing:0) {
+            GlassEffectContainer {
+                HStack(spacing:10) {
+                    Button { showSources = true } label: {
+                        Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
+                            .labelStyle(.titleAndIcon).font(.headline)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal:false,vertical:true)
+                            .frame(maxWidth:.infinity,minHeight:30)
+                    }.buttonStyle(.glassProminent).controlSize(.large).buttonBorderShape(.capsule)
+                    if !typeSize.isAccessibilitySize {
+                        NavigationLink { Cloud() } label: {
+                            Label("Cloud",systemImage:"icloud").labelStyle(.iconOnly)
+                                .font(.title3).frame(width:30,height:30)
+                        }.buttonStyle(.glass).controlSize(.large).buttonBorderShape(.circle)
+                    }
+                }
+            }.padding(.horizontal,16).padding(.vertical,9)
         }
         .sensoryFeedback(.impact(weight:.light),trigger:showSources) { _,open in open }
         .tbotSheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
