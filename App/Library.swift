@@ -17,6 +17,7 @@ enum Engine {
         var flags = URLResourceValues()
         flags.isExcludedFromBackup = true
         try directory.setResourceValues(flags)
+        await MiniSession.importSavedLogin(from:directory)
         let path = directory.path
         let ok: Bool = await withCheckedContinuation { c in
             DispatchQueue.global(qos: .userInitiated).async { c.resume(returning: tbot_start(path)) }

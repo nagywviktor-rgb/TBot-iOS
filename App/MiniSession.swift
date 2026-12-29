@@ -2,9 +2,7 @@ import SwiftUI
 import WebKit
 import Security
 
-private struct MiniAccount: Codable {
-    let user: String
-    let password: String
+extension MiniAccount {
     private static var query: Object {
         [kSecClass as String:kSecClassGenericPassword,
          kSecAttrService as String:"TBot.mini4k.io",
@@ -18,10 +16,10 @@ private struct MiniAccount: Codable {
               let data = item as? Data else { return nil }
         return try? JSONDecoder().decode(Self.self,from:data)
     }
-    func save() throws {
+    func save(replace:Bool = true) throws {
         let attributes: Object = [kSecValueData as String:try JSONEncoder().encode(self),
                                   kSecAttrAccessible as String:kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        var result = SecItemUpdate(Self.query as CFDictionary,attributes as CFDictionary)
+        var result = replace ? SecItemUpdate(Self.query as CFDictionary,attributes as CFDictionary) : errSecItemNotFound
         if result == errSecItemNotFound {
             result = SecItemAdd(Self.query.merging(attributes) { _,new in new } as CFDictionary,nil)
         }
@@ -38,11 +36,29 @@ private struct MiniAccount: Codable {
     static let loginURL = URL(string:"https://mini4k.io/user/login")!
     private static var nextCheck = Date.distantPast
     private static var checking = false
+    private static var renewal: Task<Void,Never>?
+    private static let optedOut = "mini4k.noLegacyImport"
+
+    // Runs before the engine opens the account file. Never replace an existing
+    // Keychain login or re-enable one the user explicitly forgot.
+    static func importSavedLogin(from directory:URL) {
+        guard !UserDefaults.standard.bool(forKey:optedOut) else { return }
+        let url = directory.appending(path:"engine/source-credentials.json")
+        guard let data = try? Data(contentsOf:url),
+              let cleaned = MiniAccount.migrate(data,storeAndVerify:{ account in
+                  if MiniAccount.read() == nil { try? account.save(replace:false) }
+                  return MiniAccount.read() == account
+              }) else { return }
+        try? cleaned.write(to:url,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+    }
+
     private static let paused = "mini4k.pauseAutomaticLogin"
     static var hasLogin: Bool { MiniAccount.read() != nil }
     static var needsAttention: Bool { UserDefaults.standard.bool(forKey:paused) }
     static func forget() -> Bool {
         guard MiniAccount.remove() else { return false }
+        renewal?.cancel()
+        UserDefaults.standard.set(true,forKey:optedOut)
         UserDefaults.standard.removeObject(forKey:paused)
         return true
     }
@@ -68,9 +84,17 @@ private struct MiniAccount: Codable {
         nextCheck = Date().addingTimeInterval(900)
     }
     static func prepare() async {
+        if let job = renewal { await job.value; return }
         guard Date() >= nextCheck, !checking, !needsAttention, let account = MiniAccount.read() else { return }
         nextCheck = Date().addingTimeInterval(300)
-        do { try await connect(account) } catch { /* Search can still use an existing session. */ }
+        // A search starting while Home is warming up joins the same attempt.
+        let job = Task<Void,Never> {
+            do { try await connect(account) }
+            catch { /* The engine can still use a previously saved session. */ }
+        }
+        renewal = job
+        await job.value
+        renewal = nil
     }
     static func enable(user:String,password:String) async throws {
         let account = MiniAccount(user:user,password:password)
@@ -93,6 +117,7 @@ private struct MiniAccount: Codable {
             guard !web.isLoading, accepts(web.url) else { continue }
             if await signedIn(web) { try await accept(web); return }
             if submitted { continue }
+            guard !Task.isCancelled else { return }
             // Use the site's own form and CSRF fields. Never interpolate a login into code.
             let submit = #"""
             if (location.origin !== "https://mini4k.io" || location.pathname !== "/user/login") return false;

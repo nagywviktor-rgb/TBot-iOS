@@ -1,15 +1,13 @@
 import SwiftUI
 
 struct Detail: View {
-    @Environment(Library.self) private var library
     @State var title: Title
-    @State private var showSources = false
+    let onLoaded: (Title) -> Void
     @State private var showStatus = false
     @State private var cast = [Object]()
     @State private var loading = true
     @State private var failed = false
     @State private var attempt = 0
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         ScrollView {
@@ -44,31 +42,8 @@ struct Detail: View {
         }
         .ignoresSafeArea(edges:.top)
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden,for:.bottomBar)
         .toolbar { ToolbarItem(placement:.topBarTrailing) { Like(title:title) } }
-        // Reserve the full row for the primary action, independent of Home's search toolbar.
-        .safeAreaInset(edge:.bottom,spacing:0) {
-            GlassEffectContainer {
-                HStack(spacing:10) {
-                    Button { showSources = true } label: {
-                        Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
-                            .labelStyle(.titleAndIcon).font(.headline)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal:false,vertical:true)
-                            .frame(maxWidth:.infinity,minHeight:30)
-                    }.buttonStyle(.glassProminent).controlSize(.large).buttonBorderShape(.capsule)
-                    if !typeSize.isAccessibilitySize {
-                        NavigationLink { Cloud() } label: {
-                            Label("Cloud",systemImage:"icloud").labelStyle(.iconOnly)
-                                .font(.title3).frame(width:30,height:30)
-                        }.buttonStyle(.glass).controlSize(.large).buttonBorderShape(.circle)
-                    }
-                }
-            }.padding(.horizontal,16).padding(.vertical,9)
-        }
-        .sensoryFeedback(.impact(weight:.light),trigger:showSources) { _,open in open }
         .tbotSheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
-        .tbotSheet(isPresented:$showSources) { Results(title:title, library:library) }
         .task(id:attempt) { await load() }
     }
 
@@ -95,7 +70,10 @@ struct Detail: View {
     private func load() async {
         loading = true
         failed = false
-        defer { loading = false }
+        defer {
+            loading = false
+            if !Task.isCancelled { onLoaded(title) }
+        }
         if let id = title.tmdbID,
            let data = try? await Engine.call("/api/discovery/title/\(title.media)/\(id)"),
            let full = Title.tmdb(data) {

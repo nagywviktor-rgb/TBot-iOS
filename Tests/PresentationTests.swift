@@ -11,6 +11,17 @@ struct PresentationTests {
         precondition(TitleSearchPhase(active:true,term:"",displayedTerm:"Sh") == .blank)
         precondition(TitleSearchPhase(active:false,term:"",displayedTerm:"Sh") == .home)
 
+        let legacy = Data(#"{"version":1,"sources":{"mini4k":{"username":" test ","password":" sample "},"other":{"value":"keep"}}}"#.utf8)
+        precondition(MiniAccount.migrate(legacy) { _ in false } == nil)
+        let cleaned = MiniAccount.migrate(legacy) { $0 == MiniAccount(user:"test",password:" sample ") }
+        let accountFile = try! JSONSerialization.jsonObject(with:cleaned!) as! Object
+        let sources = accountFile["sources"] as! Object
+        precondition(sources["mini4k"] == nil && (sources["other"] as? Object)?.str("value") == "keep")
+        precondition(MiniAccount.migrate(cleaned!) { _ in fatalError() } == nil)
+        for bad in ["{}", "broken", #"{"version":1,"sources":{"mini4k":{"username":"test","password":""}}}"#] {
+            precondition(MiniAccount.migrate(Data(bad.utf8)) { _ in fatalError() } == nil)
+        }
+
         let filename = "示例.Movie_Title.2160p.Blu-Ray.mkv"
         let release = Release(["id":"sample","title":filename,"size_bytes":156_590_000_000 as Int64])
         precondition(!release.inlineSize.contains(" ") && release.inlineSize != "Size\u{00a0}unknown")

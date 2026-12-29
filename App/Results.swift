@@ -222,7 +222,7 @@ struct Results: View {
     private func recoveryButtons(_ source:String) -> some View {
         HStack(spacing:16) {
             if source == MiniSession.source {
-                Button("Sign In to Mini4K") { recovery = .mini4k }
+                Button(MiniSession.hasLogin && !MiniSession.needsAttention ? "Manage Sign-In" : "Sign In to Mini4K") { recovery = .mini4k }
             } else if let site = SourceSite(rawValue:source) {
                 Button("Open Website") { recovery = .website(site) }
             } else if let accountID = Recovery.accountID(source) {

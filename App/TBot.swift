@@ -61,7 +61,15 @@ struct Home: View {
     @State private var matches = [Title]()
     @State private var searchPresented = false
     @State private var likedOnly = false
-    @State private var selected: Title?
+    private enum Destination: Hashable { case detail(Title), cloud }
+    @State private var path: [Destination] = []
+    @State private var loadedDetail: Title?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    private var detail:Title? {
+        guard case let .detail(original) = path.last else { return nil }
+        return loadedDetail ?? original
+    }
     @State private var sources: Title?
     @FocusState private var editing: Bool
     @State private var displayedTerm = ""
@@ -73,8 +81,95 @@ struct Home: View {
     private var titles: [Title] { likedOnly ? library.likes : library.feed }
 
     var body: some View {
-        NavigationStack {
-            // Keep the toolbar and its search field mounted when the content changes.
+        GeometryReader { proxy in
+            navigation
+                .safeAreaInset(edge:.bottom,spacing:0) {
+                    if path.last != .cloud {
+                        actionBar
+                            .padding(.horizontal, min(28,proxy.size.width * 0.064))
+                            .padding(.top,8)
+                            .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
+                    }
+                }
+        }
+        .tbotSheet(item:$sources) { Results(title:$0, library:library) }
+        .sensoryFeedback(.impact(weight:.light),trigger:sources != nil) { _,open in open }
+        .task(id:scenePhase) {
+            if scenePhase == .active && library.selected.contains(MiniSession.source) {
+                await MiniSession.prepare()
+            }
+        }
+    }
+
+    // One persistent surface outside the push/pop animation. Its center and the
+    // Cloud button stay fixed as the search capsule grows equally in both directions.
+    private var actionBar: some View {
+        let action = detail.map { library.sourceAction(for:$0) }
+        let showingDetail = action != nil
+        return GlassEffectContainer(spacing:8) {
+            HStack(spacing:12) {
+                HStack(spacing:8) {
+                    Image(systemName:"magnifyingglass")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(showingDetail ? Color.white : Color.primary)
+                        .accessibilityHidden(true)
+                        .onTapGesture { if !showingDetail { editing = true } }
+                    if let action {
+                        Text(action).font(.headline).foregroundStyle(.white)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .transition(.opacity)
+                    } else {
+                        TextField("Search titles",text:$query)
+                            .focused($editing).submitLabel(.search)
+                            .frame(minHeight:44).contentShape(Rectangle())
+                            .onTapGesture { editing = true }
+                            .autocorrectionDisabled().onSubmit { editing = false }
+                            .onChange(of:editing) { _,active in
+                                if active { searchPresented = true }
+                            }
+                            .transition(.opacity)
+                        if searchPresented || editing || !query.isEmpty {
+                            Button {
+                                editing = false
+                                searchPresented = false
+                                query = ""
+                            } label: {
+                                Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
+                                    .frame(width:44,height:44).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("Close search").padding(.trailing,-12)
+                        }
+                    }
+                }
+                .padding(.horizontal,16)
+                .frame(maxWidth:.infinity)
+                .frame(height:showingDetail ? 54 : 48)
+                .glassEffect(.regular.tint(showingDetail ? Color.blue : Color.clear).interactive(),in:.capsule)
+                .accessibilityHidden(showingDetail)
+                .overlay {
+                    if let target = detail, let action {
+                        Button { sources = target } label: {
+                            Color.clear.contentShape(Capsule())
+                        }.buttonStyle(.plain).accessibilityLabel(action)
+                    }
+                }
+                .animation(reduceMotion ? nil : .smooth(duration:0.32),value:showingDetail)
+                Button {
+                    editing = false
+                    path.append(.cloud)
+                } label: {
+                    Image(systemName:"icloud").font(.title3).frame(width:48,height:48)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain).glassEffect(.regular.interactive(),in:.circle)
+                .accessibilityLabel("Cloud")
+            }
+            .frame(height:54)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        }
+    }
+
+    private var navigation: some View {
+        NavigationStack(path:$path) {
             ZStack {
                 // Leave Home mounted at its scroll position, out of sight and out of reach.
                 grid.opacity(phase == .home ? 1 : 0)
@@ -97,10 +192,7 @@ struct Home: View {
             }
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(Color(uiColor:.systemBackground))
-            .searchable(text:$query,isPresented:$searchPresented,prompt:"Search titles")
-            .searchFocused($editing)
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible,for:.bottomBar)
             .toolbar {
                 ToolbarItem(placement:.topBarLeading) {
                     Button(likedOnly ? "Home" : "Likes",systemImage:likedOnly ? "house" : "heart") {
@@ -113,17 +205,17 @@ struct Home: View {
                 ToolbarItem(placement:.topBarTrailing) {
                     Button("Settings",systemImage:"gearshape") { editing = false; settings = true }
                 }
-                DefaultToolbarItem(kind:.search,placement:.bottomBar)
-                ToolbarSpacer(.fixed,placement:.bottomBar)
-                ToolbarItem(placement:.bottomBar) {
-                    CloudLink()
+            }
+            .navigationDestination(for:Destination.self) { destination in
+                switch destination {
+                case .detail(let title):
+                    Detail(title:title) { full in
+                        if path.last == .detail(title) { loadedDetail = full }
+                    }
+                case .cloud: Cloud()
                 }
             }
-            .navigationDestination(item:$selected) { title in
-                Detail(title:title)
-            }
             .tbotSheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
-            .tbotSheet(item:$sources) { Results(title:$0, library:library) }
             .sensoryFeedback(.selection,trigger:likedOnly)
             .task(id:term) { [text = term] in await search(text) }
         }
@@ -211,17 +303,22 @@ struct Home: View {
         return label
     }
     private func titleButton<Content:View>(_ t:Title,@ViewBuilder content:() -> Content) -> some View {
-        Button { editing = false; selected = t } label: {
+        Button { open(t) } label: {
             content().contentShape(Rectangle()).accessibilityElement(children:.combine)
         }
         .buttonStyle(.plain)
         .contextMenu {
-            Button("Show Details",systemImage:"info.circle") { editing = false; selected = t }
+            Button("Show Details",systemImage:"info.circle") { open(t) }
             Button(library.sourceAction(for:t),systemImage:"magnifyingglass") { editing = false; sources = t }
             Button(library.liked(t) ? "Unlike" : "Like",systemImage:library.liked(t) ? "heart.slash" : "heart") { library.toggle(t) }
             Button("Copy Title",systemImage:"doc.on.doc") { UIPasteboard.general.string = t.name }
             ShareLink(item:"\(t.name) · \(t.caption)")
         }
+    }
+    private func open(_ title:Title) {
+        editing = false
+        loadedDetail = nil
+        path.append(.detail(title))
     }
     private func direct() {
         guard !term.isEmpty else { return }
@@ -241,13 +338,5 @@ struct Home: View {
         guard !Task.isCancelled, term == text else { return }
         matches = rows
         displayedTerm = text
-    }
-}
-
-struct CloudLink: View {
-    var body: some View {
-        NavigationLink { Cloud() } label: {
-            Label("Cloud",systemImage:"icloud").labelStyle(.titleAndIcon)
-        }
     }
 }

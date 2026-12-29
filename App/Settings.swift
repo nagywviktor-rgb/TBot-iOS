@@ -21,7 +21,10 @@ struct SettingsScreen: View {
                     }
                 }
                 Section {
-                    Button("Sign In to Mini4K") { login = true }
+                    Button { login = true } label: {
+                        LabeledContent("Mini4K",value:MiniSession.needsAttention ? "Check Sign-In" :
+                            (MiniSession.hasLogin ? "Automatic" : "Sign In"))
+                    }
                     ForEach(accounts.indices,id:\.self) { index in
                         let account = accounts[index]
                         if account.str("id") != "mini4k" {
@@ -44,7 +47,7 @@ struct SettingsScreen: View {
                     Text("Catalog data from TMDB and Cinemeta. Source searches run on this device.").font(.footnote).foregroundStyle(.secondary)
                 }
             }.navigationTitle("Settings").toolbar { Close() }
-            .tbotSheet(isPresented:$login) { MiniLogin() }
+            .tbotSheet(isPresented:$login,onDismiss:{ refreshID = UUID() }) { MiniLogin() }
             .task(id:refreshID) {
                 do { accounts = try await Engine.call("/api/source-credentials").rows("sources") }
                 catch { message = error.localizedDescription }
