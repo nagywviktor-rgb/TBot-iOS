@@ -143,6 +143,8 @@ struct CloudProviderPicker: View {
 
 private struct CapacityRing: View {
     let capacity: CloudCapacity
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var drawn = false
 
     var body: some View {
         switch capacity {
@@ -156,9 +158,11 @@ private struct CapacityRing: View {
             HStack(spacing:14) {
                 ZStack {
                     Circle().stroke(Color(uiColor:.tertiarySystemFill),lineWidth:5)
-                    Circle().trim(from:0,to:CGFloat(fraction))
+                    Circle().trim(from:0,to:drawn || reduced ? CGFloat(fraction) : 0)
                         .stroke(Color.blue,lineWidth:5)
                         .rotationEffect(.degrees(-90))
+                        .onAppear { withAnimation(reduced ? nil : Motion.success) { drawn = true } }
+                        .onDisappear { drawn = false }
                     Image(systemName:"icloud.fill").font(.title3).foregroundStyle(.blue)
                 }
                 .frame(width:48,height:48).padding(3)
@@ -179,14 +183,39 @@ private struct CapacityRing: View {
     }
 }
 
+private struct CloudSkeleton: View {
+    var body: some View {
+        VStack(spacing:12) {
+            ForEach(0..<6,id:\.self) { _ in
+                HStack(spacing:14) {
+                    RoundedRectangle(cornerRadius:12).frame(width:76,height:112)
+                    VStack(alignment:.leading,spacing:10) {
+                        Capsule().frame(height:14)
+                        Capsule().frame(width:80,height:10)
+                    }
+                    .padding(.trailing,32)
+                }
+                .padding(12)
+                .background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:22))
+            }
+        }
+        .modifier(Skeleton())
+        .padding(.horizontal,16).padding(.vertical,8)
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel("Loading Cloud")
+    }
+}
+
 struct Cloud: View {
     @Binding var provider: Provider
     @Bindable var controls: CloudControls
     let editing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var items = [CloudFile]()
     @State private var busy = true
     @State private var message = ""
     @State private var info: CloudFile?
+    @State private var deletedKey: String?
     @State private var requestID = UUID()
 
     private var groups: [CloudGroup] {
@@ -195,18 +224,26 @@ struct Cloud: View {
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(spacing:12) {
-                ForEach(groups) { group in
-                    CloudCard(group:group,info:$info).id(group.first.key)
-                }
-            }.padding(.horizontal,16).padding(.vertical,8)
+        let waiting = busy && items.isEmpty
+        return ScrollView {
+            if waiting {
+                CloudSkeleton()
+            } else {
+                LazyVStack(spacing:12) {
+                    ForEach(groups) { group in
+                        CloudCard(group:group,info:$info).id(group.first.key)
+                            .transition(reduced ? .opacity : .opacity.combined(with:.scale(scale:0.95)))
+                    }
+                }.padding(.horizontal,16).padding(.vertical,8)
+            }
         }
+        .animation(reduced ? nil : Motion.fade,value:waiting)
+        .id(provider)
         .modifier(BrowseControls(compact:$controls.compact,enabled:!editing && controls.filter.isEmpty && !items.isEmpty))
         .background(Color(uiColor:.systemGroupedBackground))
         .overlay {
-            if busy && items.isEmpty { ProgressView("Checking Cloud…") }
-            else if !message.isEmpty {
+            if waiting { EmptyView() }
+            else if !message.isEmpty && items.isEmpty {
                 ContentUnavailableView {
                     Label("Cloud Unavailable",systemImage:"icloud.slash")
                 } description: { Text(message) } actions: {
@@ -216,6 +253,20 @@ struct Cloud: View {
             } else if items.isEmpty {
                 ContentUnavailableView("No Saved Files",systemImage:"icloud",description:Text("Items saved to \(provider.name) will appear here."))
             } else if groups.isEmpty { ContentUnavailableView.search(text:controls.filter) }
+        }
+        .safeAreaInset(edge:.top,spacing:0) {
+            if !message.isEmpty && !items.isEmpty {
+                HStack {
+                    Label("Refresh failed. Showing previous files.",systemImage:"exclamationmark.triangle")
+                    Spacer()
+                    if controls.signedIn {
+                        Button("Retry") { Task { await load(provider) } }
+                    } else {
+                        Button("Sign In") { controls.login = provider }
+                    }
+                }
+                .font(.subheadline).padding().background(.regularMaterial)
+            }
         }
         .navigationTitle("Cloud").navigationBarTitleDisplayMode(.inline)
         .toolbar(controls.compact ? .hidden : .visible,for:.navigationBar)
@@ -232,7 +283,7 @@ struct Cloud: View {
         .task(id:provider) {
             controls.compact = false
             controls.filter = ""
-            items = []
+            withAnimation(reduced ? nil : Motion.fade) { items = [] }
             controls.signedIn = false
             await load(provider)
         }
@@ -244,10 +295,17 @@ struct Cloud: View {
             guard !Task.isCancelled, current == requestID, provider == p else { return }
             controls.capacity = CloudCapacity(response)
         }
-        .tbotSheet(item:$controls.login,onDismiss:{ Task { await load(provider) } }) { CloudLogin(provider:$0) }
-        .tbotSheet(item:$info) { file in
-            FileInfo(file:file) {
-                items.removeAll { $0.key == file.key }
+        .tbotSheet(item:$controls.login,onDismiss:{
+            items = []
+            Task { await load(provider) }
+        }) { CloudLogin(provider:$0) }
+        .tbotSheet(item:$info,onDismiss:{
+            guard let key = deletedKey else { return }
+            deletedKey = nil
+            withAnimation(reduced ? nil : Motion.disclosure) { items.removeAll { $0.key == key } }
+        }) { file in
+            FileInfo(file:file,stale:!message.isEmpty || busy) {
+                deletedKey = file.key
                 Task { await CloudArtCache.shared.store(nil,for:file.key) }
             }
         }
@@ -262,8 +320,11 @@ struct Cloud: View {
         defer { if id == requestID { busy = false } }
         var authenticated = false
         do {
-            try await Engine.call(p.base+"auth-status")
+            let auth = try await Engine.call(p.base+"auth-status")
             guard id == requestID, provider == p else { return }
+            if let first = items.first, first.provider != p || first.session != auth.str("session") {
+                items = []
+            }
             authenticated = true
             controls.signedIn = true
             let result = try await Engine.call(p.base+"yun-list",["readOnly":"1"])
@@ -274,7 +335,6 @@ struct Cloud: View {
         } catch {
             if id == requestID && provider == p {
                 controls.signedIn = authenticated
-                items = []
                 message = error.localizedDescription
             }
         }
@@ -283,6 +343,7 @@ struct Cloud: View {
 
 private struct CloudThumbnail: View {
     let file: CloudFile
+    @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var loaded: UIImage?
     @State private var loadedID = ""
     private var identity:String { [file.key,file.imageKey ?? "",file.posterPath].joined(separator:"|") }
@@ -294,6 +355,7 @@ private struct CloudThumbnail: View {
                 Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary)
             }
         }
+        .animation(reduced ? nil : Motion.artwork,value:loadedID == identity)
         .task(id:identity) {
             let current = identity
             if loadedID == current, loaded != nil { return }
@@ -381,6 +443,7 @@ private struct PosterPicker: View {
 }
 
 private struct CloudCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
     let group: CloudGroup
     @Binding var info: CloudFile?
     @State private var expanded = false
@@ -393,7 +456,7 @@ private struct CloudCard: View {
     var body: some View {
         VStack(spacing:12) {
             Button {
-                if multiple { withAnimation { expanded.toggle() } } else { info = file }
+                if multiple { toggleGroup() } else { info = file }
             } label: {
                 HStack(spacing:14) {
                     CloudThumbnail(file:artwork)
@@ -407,25 +470,28 @@ private struct CloudCard: View {
                             Text(ep).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
-                    Image(systemName:multiple && expanded ? "chevron.down" : "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+                    Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(multiple && expanded ? 90 : 0))
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain)
             .contextMenu {
                 if multiple {
-                    Button(expanded ? "Collapse" : "Show " + group.summary,systemImage:"rectangle.stack") { withAnimation { expanded.toggle() } }
+                    Button(expanded ? "Collapse" : "Show " + group.summary,systemImage:"rectangle.stack",action:toggleGroup)
                 } else { fileMenu(file) }
                 Button("Choose Poster",systemImage:"photo") { choosingPoster = true }
             }
             if expanded && multiple {
                 let sections = group.sections
                 ForEach(sections) { section in
-                    Divider()
-                    if section.rows.count > 1 && section.id != Int.max && sections.count > 1 {
-                        DisclosureGroup("Season \(section.id)") {
-                            ForEach(section.rows) { row in itemButton(row) }
-                        }.font(.subheadline.bold())
-                    } else {
-                        ForEach(section.rows) { row in itemButton(row) }
+                    VStack(spacing:12) {
+                        Divider()
+                        if section.rows.count > 1 && section.id != Int.max && sections.count > 1 {
+                            DisclosureGroup("Season \(section.id)") {
+                                episodes(section.rows)
+                            }.font(.subheadline.bold())
+                        } else {
+                            episodes(section.rows)
+                        }
                     }
                 }
             }
@@ -455,6 +521,18 @@ private struct CloudCard: View {
             }
         }
     }
+    private func toggleGroup() {
+        withAnimation(reduced ? nil : Motion.disclosure) { expanded.toggle() }
+    }
+    private func episodes(_ rows:[CloudFile]) -> some View {
+        ForEach(Array(rows.enumerated()),id:\.element.key) { index,row in
+            itemButton(row)
+                .transition(reduced ? AnyTransition.opacity : .asymmetric(
+                    insertion:.opacity.combined(with:.offset(y:-6))
+                        .animation(Motion.disclosure.delay(Double(min(index,4)) * 0.035)),
+                    removal:.opacity))
+        }
+    }
     private func itemButton(_ row:CloudFile) -> some View {
         Button { info = row } label: {
             HStack {
@@ -475,6 +553,7 @@ private struct CloudCard: View {
 
 private struct FileInfo: View {
     let file: CloudFile
+    let stale: Bool
     let onDeleted: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var confirm = false
@@ -488,7 +567,7 @@ private struct FileInfo: View {
                 Text(file.name).textSelection(.enabled).listRowBackground(SheetSurface.row)
                 LabeledContent("Size",value:file.bytes).listRowBackground(SheetSurface.row)
                 if !error.isEmpty { Text(error).foregroundStyle(.red).listRowBackground(SheetSurface.row) }
-                if file.deleteBody == nil { Text("Refresh Cloud before deleting this item.").foregroundStyle(.secondary).listRowBackground(SheetSurface.row) }
+                if stale || file.deleteBody == nil { Text("Refresh Cloud before deleting this item.").foregroundStyle(.secondary).listRowBackground(SheetSurface.row) }
             }
             .navigationTitle(file.folder ? "Folder Info" : "File Info").navigationBarTitleDisplayMode(.inline)
             .toolbar { Close().disabled(deleting) }
@@ -498,7 +577,7 @@ private struct FileInfo: View {
                     else { Label(action,systemImage:"trash").frame(maxWidth:.infinity) }
                 }
                 .buttonStyle(.glassProminent).tint(.red).controlSize(.large).padding(.horizontal)
-                .disabled(deleting || file.deleteBody == nil)
+                .disabled(deleting || stale || file.deleteBody == nil)
                 .confirmationDialog("\(action)?",isPresented:$confirm,titleVisibility:.visible) {
                     Button(action,role:.destructive) { Task { await remove() } }
                     Button("Cancel",role:.cancel) {}

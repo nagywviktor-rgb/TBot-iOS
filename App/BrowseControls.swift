@@ -20,11 +20,6 @@ struct BrowseControls: ViewModifier {
         }
     }
 
-    static func motion(compact:Bool) -> Animation {
-        compact ? .timingCurve(0.31,0.06,0.22,1,duration:0.24)
-                : .timingCurve(0.20,0.77,0.24,1,duration:0.27)
-    }
-
     func body(content:Content) -> some View {
         content
             .scrollEdgeEffectHidden(compact,for:.top)
@@ -53,7 +48,7 @@ struct BrowseControls: ViewModifier {
     private func setCompact(_ value:Bool) {
         travel = 0
         guard value != compact else { return }
-        withAnimation(reduceMotion ? nil : Self.motion(compact:value)) { compact = value }
+        withAnimation(reduceMotion ? nil : Motion.browse(compact:value)) { compact = value }
     }
 }
 

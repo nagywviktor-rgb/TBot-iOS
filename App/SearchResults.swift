@@ -70,6 +70,8 @@ struct ReleaseGroups {
     private(set) var recommended = [Release]()
     private(set) var uncertain = [Release]()
 
+    var ids: Set<String> { Set(recommended.map(\.id) + uncertain.map(\.id)) }
+
     // Keep the engine's size order within each confidence group.
     init(_ rows:[Object] = [], seasonLimit:Int? = nil) {
         for row in rows {
@@ -163,6 +165,7 @@ struct SourceReport {
     let state: SourceState
     let detail: String
     let finished: Bool
+    var checked: Bool { finished && (state == .complete || state == .empty) }
 
     init(_ source:Object) {
         let coverage = source["coverage"] as? Object ?? [:]
@@ -259,12 +262,12 @@ struct SourceSnapshot {
         Set(sources.filter { status[$0]?.finished == true })
     }
 
+    func checkedCount(in sources:[String]) -> Int {
+        sources.filter { status[$0]?.checked == true }.count
+    }
+
     func canShowCompletion(for sources:[String]) -> Bool {
-        guard error.isEmpty, !sources.isEmpty, finishedSources(in:sources).count == sources.count else { return false }
-        return sources.contains { name in
-            guard let state = status[name]?.state else { return false }
-            return state == .complete || state == .empty || state == .partial
-        }
+        error.isEmpty && !sources.isEmpty && finishedSources(in:sources).count == sources.count
     }
 
     mutating func updateReports(_ incoming:[String:Object],retry:String?) {

@@ -6,10 +6,9 @@ import SwiftUI
     var body: some Scene {
         WindowGroup {
             Group {
-                if library.ready {
-                    Home().sensoryFeedback(.selection,trigger:library.likeChange)
-                } else if library.error.isEmpty {
-                    ProgressView("Opening TBot…")
+                if library.ready || library.error.isEmpty {
+                    Home().disabled(!library.ready)
+                        .sensoryFeedback(.selection,trigger:library.likeChange)
                 } else {
                     ContentUnavailableView {
                         Label("Library Unavailable",systemImage:"exclamationmark.triangle")
@@ -39,9 +38,10 @@ private struct Art: View {
 
     var body: some View {
         Rectangle().fill(.quaternary).overlay {
-            AsyncImage(url:URL(string:title.image),transaction:Transaction(animation:.default)) { phase in
+            AsyncImage(url:URL(string:title.image)) { phase in
                 if let image = phase.image {
                     image.resizable().scaledToFill()
+                        .modifier(ArtworkReveal())
                         .onAppear { origin.image = image }
                 } else {
                     Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary)
@@ -56,9 +56,10 @@ private struct Art: View {
 }
 struct Like: View {
     @Environment(Library.self) var library
+    @Environment(\.accessibilityReduceMotion) private var reduced
     let title: Title
     var body: some View {
-        Button { withAnimation { library.toggle(title) } } label: {
+        Button { withAnimation(reduced ? nil : Motion.symbol) { library.toggle(title) } } label: {
             Image(systemName:library.liked(title) ? "heart.fill" : "heart")
                 .contentTransition(.symbolEffect(.replace))
         }.accessibilityLabel(library.liked(title) ? "Unlike" : "Like")
@@ -87,12 +88,19 @@ struct Home: View {
     @State private var sources: Title?
     @FocusState private var editing: Bool
     @State private var displayedTerm = ""
+    @State private var nearEnd = false
+    @State private var spinnerTerm = ""
     @Environment(\.dynamicTypeSize) private var typeSize
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var phase: TitleSearchPhase {
         TitleSearchPhase(active:searchPresented || (editing && !showingCloud),term:term,displayedTerm:displayedTerm)
     }
     private var titles: [Title] { likedOnly ? library.likes : library.feed }
+    private var automaticPage: Int? {
+        guard nearEnd, !likedOnly, phase == .home, !showingCloud, detail == nil,
+              !library.pageNeedsRetry else { return nil }
+        return library.nextPage
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -121,8 +129,8 @@ struct Home: View {
         .onChange(of:showingCloud) { _,_ in editing = false }
         .tbotSheet(item:$sources) { Results(title:$0, library:library) }
         .sensoryFeedback(.impact(weight:.light),trigger:sources != nil) { _,open in open }
-        .task(id:scenePhase) {
-            if scenePhase == .active && library.selected.contains(MiniSession.source) {
+        .task(id:scenePhase == .active && library.ready) {
+            if library.ready && scenePhase == .active && library.selected.contains(MiniSession.source) {
                 await MiniSession.prepare()
             }
         }
@@ -135,7 +143,7 @@ struct Home: View {
 
     private func beginSearch() {
         if compact {
-            withAnimation(reduceMotion ? nil : BrowseControls.motion(compact:false)) {
+            withAnimation(reduceMotion ? nil : Motion.browse(compact:false)) {
                 if showingCloud { cloud.compact = false }
                 else { homeCompact = false }
             }
@@ -153,7 +161,7 @@ struct Home: View {
                 Spacer(minLength:12)
                 cloudButton(width:showingCloud && cloud.compact ? 72 : providerWidth)
             }
-            .animation(reduceMotion ? nil : BrowseControls.motion(compact:compact),value:compact)
+            .animation(reduceMotion ? nil : Motion.browse(compact:compact),value:compact)
             .animation(barMotion,value:showingCloud)
             .frame(width:width,height:actionBarHeight)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
@@ -168,20 +176,29 @@ struct Home: View {
                 TextField(prompt,text:showingCloud ? $cloud.filter : $query)
                     .focused($editing).submitLabel(.search)
                     .frame(minHeight:44).contentShape(Rectangle())
-                    .autocorrectionDisabled().onSubmit { editing = false }
+                    .autocorrectionDisabled().onSubmit {
+                        if !showingCloud { library.remember(term) }
+                        editing = false
+                    }
                     .onChange(of:editing) { _,active in
                         if active && !showingCloud { searchPresented = true }
                     }
                 if showingCloud ? !cloud.filter.isEmpty : (searchPresented || editing || !query.isEmpty) {
                     Button {
                         if showingCloud { cloud.filter = ""; return }
+                        if !query.isEmpty {
+                            query = ""
+                            editing = true
+                            return
+                        }
                         editing = false
                         searchPresented = false
-                        query = ""
                     } label: {
                         Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
                             .frame(width:44,height:44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityLabel(showingCloud ? "Clear filter" : "Close search").padding(.trailing,-12)
+                    }.buttonStyle(.plain)
+                        .accessibilityLabel(showingCloud ? "Clear filter" : (query.isEmpty ? "Close search" : "Clear search"))
+                        .padding(.trailing,-12)
                 }
             }
             .padding(.leading,46).padding(.trailing,16)
@@ -230,23 +247,24 @@ struct Home: View {
             ZStack {
                 // Leave Home mounted at its scroll position, out of sight and out of reach.
                 grid.opacity(phase == .home ? 1 : 0)
+                    .scaleEffect(phase == .home || reduceMotion ? 1 : 0.98)
                     .allowsHitTesting(phase == .home)
                     .accessibilityHidden(phase != .home)
-                    .animation(nil,value:phase)
                 switch phase {
-                case .home, .blank:
+                case .home:
                     EmptyView()
+                case .blank:
+                    recentSearches.transition(.opacity)
                 case .loading:
-                    ProgressView {
-                        Text("Searching…").font(.subheadline).foregroundStyle(.secondary)
+                    if spinnerTerm == term {
+                        ProgressView("Searching…")
+                            .transition(.opacity)
                     }
-                    .progressViewStyle(.circular)
-                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.center)
-                    .transition(.identity)
                 case .results:
-                    results.transition(.identity)
+                    results.transition(.opacity.combined(with:.offset(y:reduceMotion ? 0 : 8)))
                 }
             }
+            .animation(reduceMotion ? nil : Motion.fade,value:phase)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(Color(uiColor:.systemBackground))
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
@@ -276,6 +294,12 @@ struct Home: View {
             .tbotSheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
             .sensoryFeedback(.selection,trigger:likedOnly)
             .task(id:term) { [text = term] in await search(text) }
+            .task(id:term) { [text = term] in
+                spinnerTerm = ""
+                guard !text.isEmpty else { return }
+                do { try await Task.sleep(for:.milliseconds(480)) } catch { return }
+                if term == text && phase == .loading { spinnerTerm = text }
+            }
         }
     }
     private var screenTitle: String {
@@ -285,42 +309,39 @@ struct Home: View {
         }
     }
     private var grid: some View {
-        ScrollView {
-            LazyVGrid(columns:[GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15,alignment:.topLeading)],alignment:.leading,spacing:22) {
-                ForEach(titles) { t in
-                    titleButton(t) { origin in
-                        VStack(alignment:.leading,spacing:5) {
-                            Art(title:t,origin:origin,radius:16)
-                                .aspectRatio(2.0/3,contentMode:.fit)
-                                .overlay { RoundedRectangle(cornerRadius:16).stroke(.primary.opacity(0.08),lineWidth:1) }
-                                .overlay(alignment:.topTrailing) {
-                                    if library.liked(t) {
-                                        Image(systemName:"heart.fill").foregroundStyle(.pink).padding(7).background(.thinMaterial,in:Circle()).padding(8)
-                                    }
-                                }
-                                .padding(.bottom,3)
-                            Text(t.name).font(.subheadline.bold()).lineLimit(2,reservesSpace:true)
-                            Text(t.caption).font(.caption).foregroundStyle(.secondary)
-                            ReleaseBadge(title:t)
-                        }.frame(maxWidth:.infinity,alignment:.leading)
-                    }
-                }
-            }.padding(.horizontal,16).padding(.top,8)
-            if !likedOnly {
+        let columns = [GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15,alignment:.topLeading)]
+        let waiting = !likedOnly && titles.isEmpty && (!library.ready || library.loading)
+        return ScrollView {
+            if waiting {
+                CatalogSkeleton(columns:columns)
+            } else {
+                posterGrid(columns:columns)
+            }
+            if !likedOnly && !titles.isEmpty {
                 if library.loading { ProgressView().padding() }
-                else if let n = library.nextPage {
+                else if library.pageNeedsRetry, let n = library.nextPage {
                     Button("Load More") { Task { await library.reload(page:n) } }.buttonStyle(.glass).padding()
                 }
             }
+        }
+        .animation(reduceMotion ? nil : Motion.fade,value:waiting)
+        .onScrollGeometryChange(for:Bool.self) { geometry in
+            geometry.visibleRect.maxY + 300 >= geometry.contentSize.height
+        } action: { _,near in nearEnd = near }
+        .task(id:automaticPage) { [page = automaticPage] in
+            guard let page else { return }
+            // Let the previous page lay out before deciding whether the end is still near.
+            do { try await Task.sleep(for:.milliseconds(100)) } catch { return }
+            if page == automaticPage { await library.reload(page:page) }
         }
         .modifier(BrowseControls(compact:$homeCompact,enabled:phase == .home && !likedOnly))
         .id(likedOnly)
         .scrollDismissesKeyboard(.immediately)
         .overlay {
-            if titles.isEmpty {
+            if !waiting && titles.isEmpty {
                 if likedOnly {
                     ContentUnavailableView("No Likes Yet",systemImage:"heart",description:Text("Press and hold a title to like it."))
-                } else if !library.loading {
+                } else {
                     ContentUnavailableView {
                         Label("Catalog Unavailable",systemImage:"film")
                     } actions: { Button("Try Again") { Task { await library.reload() } } }
@@ -328,6 +349,56 @@ struct Home: View {
             }
         }
         .refreshable { if !likedOnly { await library.reload() } }
+    }
+    private func posterGrid(columns:[GridItem]) -> some View {
+        LazyVGrid(columns:columns,alignment:.leading,spacing:18) {
+            ForEach(titles) { t in
+                titleButton(t) { origin in
+                    VStack(alignment:.leading,spacing:3) {
+                        Art(title:t,origin:origin,radius:16)
+                            .aspectRatio(2.0/3,contentMode:.fit)
+                            .overlay { RoundedRectangle(cornerRadius:16).stroke(.primary.opacity(0.08),lineWidth:1) }
+                            .overlay(alignment:.topTrailing) {
+                                if library.liked(t) {
+                                    Image(systemName:"heart.fill").foregroundStyle(.pink).padding(7).background(.thinMaterial,in:Circle()).padding(8)
+                                }
+                            }
+                            .padding(.bottom,3)
+                        Text(t.name).font(.subheadline.bold()).lineLimit(2)
+                        Text(t.caption).font(.caption).foregroundStyle(.secondary)
+                        ReleaseBadge(title:t).foregroundStyle(.secondary)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+            }
+        }.padding(.horizontal,16).padding(.top,8)
+    }
+    @ViewBuilder private var recentSearches: some View {
+        if library.recentSearches.isEmpty {
+            ContentUnavailableView("Search titles",systemImage:"magnifyingglass",
+                description:Text("Search for a movie or TV show."))
+        } else {
+            List {
+                Section {
+                    ForEach(library.recentSearches,id:\.self) { recent in
+                        Button {
+                            query = recent
+                            editing = false
+                            library.remember(recent)
+                        } label: {
+                            Label(recent,systemImage:"clock.arrow.circlepath")
+                                .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                } header: {
+                    HStack {
+                        Text("Recent searches")
+                        Spacer()
+                        Button("Clear All") { library.clearRecentSearches() }
+                    }.textCase(nil)
+                }
+            }
+            .listStyle(.plain).scrollDismissesKeyboard(.immediately)
+        }
     }
     private var results: some View {
         List {
@@ -369,10 +440,14 @@ struct Home: View {
             Button { open(t,from:origin) } label: {
                 content(origin).contentShape(Rectangle()).accessibilityElement(children:.combine)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PosterPress())
             .contextMenu {
                 Button("Show Details",systemImage:"info.circle") { open(t,from:origin) }
-                Button(library.sourceAction(for:t),systemImage:"magnifyingglass") { editing = false; sources = t }
+                Button(library.sourceAction(for:t),systemImage:"magnifyingglass") {
+                    library.remember(term)
+                    editing = false
+                    sources = t
+                }
                 Button(library.liked(t) ? "Unlike" : "Like",systemImage:library.liked(t) ? "heart.slash" : "heart") { library.toggle(t) }
                 Button("Copy Title",systemImage:"doc.on.doc") { UIPasteboard.general.string = t.name }
                 ShareLink(item:"\(t.name) · \(t.caption)")
@@ -380,6 +455,7 @@ struct Home: View {
         }
     }
     private func open(_ title:Title,from origin:PosterOrigin) {
+        library.remember(term)
         editing = false
         detail = (title,origin)
     }
@@ -390,6 +466,7 @@ struct Home: View {
     }
     private func direct() {
         guard !term.isEmpty else { return }
+        library.remember(term)
         editing = false
         sources = Title(id:"query",name:term)
     }

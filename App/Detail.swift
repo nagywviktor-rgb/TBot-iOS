@@ -11,6 +11,8 @@ struct Detail: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var progress: CGFloat = 0
     @State private var startFrame: CGRect?
+    @State private var drag = CGSize.zero
+    @GestureState private var dragging = false
     @State private var closing = false
     @State private var backdrop: Image?
     @State private var showStatus = false
@@ -30,20 +32,26 @@ struct Detail: View {
             let card = CGRect(x:bounds.minX + left,y:bounds.minY + top,
                               width:max(1,bounds.width - left - right),
                               height:max(1,bounds.height - top - bottom))
+            let fraction = min(1,drag.width / card.width)
             ZStack(alignment:.topLeading) {
                 DetailBackground(image:backdrop ?? origin.image)
-                    .opacity(progress)
+                    .opacity(progress * (1 - fraction * 0.85))
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
                 page
                     .frame(width:card.width,height:card.height)
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
                                          reduceMotion:reduceMotion,progress:progress))
-                    .offset(x:left,y:top)
+                    .scaleEffect(1 - fraction * 0.32)
+                    .offset(x:left + drag.width,y:top + drag.height)
+                    .simultaneousGesture(dismissGesture(card))
             }
             .frame(width:bounds.width,height:bounds.height,alignment:.topLeading)
         }
         .accessibilityAction(.escape) { close() }
+        .onChange(of:dragging) { _,active in
+            if !active && !closing && drag != .zero { cancelDrag() }
+        }
         .onAppear {
             guard progress == 0, !closing else { return }
             // Keyboard dismissal can move a search row while the card is opening.
@@ -54,11 +62,36 @@ struct Detail: View {
         .task(id:attempt) { await load() }
     }
 
+    private func dismissGesture(_ card:CGRect) -> some Gesture {
+        DragGesture(minimumDistance:8,coordinateSpace:.global)
+            .updating($dragging) { _,active,_ in active = true }
+            .onChanged { value in
+                let delta = value.translation
+                guard !closing, !reduceMotion, value.startLocation.x < card.minX + 26,
+                      drag != .zero || delta.width > abs(delta.height) * 2 else { return }
+                drag = CGSize(width:max(0,delta.width),height:delta.height * 0.25)
+            }
+            .onEnded { value in
+                let delta = value.translation
+                guard value.startLocation.x < card.minX + 26, delta.width > abs(delta.height),
+                      delta.width > card.width * 0.26 ||
+                      (delta.width > 32 && value.predictedEndTranslation.width > card.width * 0.48)
+                else { cancelDrag(); return }
+                close()
+            }
+    }
+
+    private func cancelDrag() {
+        guard !closing, drag != .zero else { return }
+        withAnimation(reduceMotion ? nil : .spring(duration:0.3,bounce:0.14)) { drag = .zero }
+    }
+
     private func close() {
         guard !closing else { return }
         closing = true
         startFrame = origin.rect
         withAnimation(PosterZoom.animation(opening:false),completionCriteria:.logicallyComplete) {
+            drag = .zero
             progress = 0
         } completion: {
             dismiss()
@@ -105,17 +138,15 @@ struct Detail: View {
             .controlSize(.large).padding(12)
         }
         .background(Color(uiColor:.systemBackground))
-        .simultaneousGesture(DragGesture(minimumDistance:24).onEnded { drag in
-            if drag.startLocation.x < 24, drag.translation.width > 64,
-               drag.translation.width > abs(drag.translation.height) * 2 { close() }
-        })
     }
 
     private var header: some View {
-        AsyncImage(url:title.artwork.isEmpty ? nil : URL(string:title.artwork)) { phase in
+        AsyncImage(url:title.artwork.isEmpty ? nil : URL(string:title.artwork),
+                   transaction:Transaction(animation:reduceMotion ? nil : Motion.artwork)) { phase in
             if let image = phase.image {
                 image.resizable().scaledToFit()
-                    .onAppear { backdrop = image }
+                    .transition(.opacity)
+                    .onAppear { withAnimation(reduceMotion ? nil : Motion.artwork) { backdrop = image } }
             } else {
                 Rectangle().fill(.quaternary).aspectRatio(16.0/9,contentMode:.fit)
                     .overlay {
@@ -128,6 +159,7 @@ struct Detail: View {
                         }
                     }
                     .clipped()
+                    .transition(.opacity)
             }
         }
         .frame(maxWidth:.infinity)

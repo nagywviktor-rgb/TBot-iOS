@@ -128,6 +128,21 @@ enum Catalog {
 @Observable @MainActor final class Library {
     var feed = [Title]()
     var nextPage: Int?
+    var pageNeedsRetry = false
+    private(set) var recentSearches = UserDefaults.standard.stringArray(forKey:"recentTitleSearches") ?? []
+
+    func remember(_ query:String) {
+        let term = query.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        recentSearches.removeAll { $0.localizedCaseInsensitiveCompare(term) == .orderedSame }
+        recentSearches.insert(term,at:0)
+        recentSearches = Array(recentSearches.prefix(8))
+        UserDefaults.standard.set(recentSearches,forKey:"recentTitleSearches")
+    }
+    func clearRecentSearches() {
+        recentSearches = []
+        UserDefaults.standard.removeObject(forKey:"recentTitleSearches")
+    }
     let checks = ReleaseChecks()
     var likeChange = 0
     var likes = (try? JSONDecoder().decode([Title].self,from:UserDefaults.standard.data(forKey:"likes") ?? Data())) ?? []
@@ -158,22 +173,26 @@ enum Catalog {
         } catch { self.error = error.localizedDescription }
     }
     func reload(page:Int = 1) async {
-        guard !loading else { return }
+        guard !loading, page == 1 || page == nextPage else { return }
         loading = true
         defer { loading = false }
         let params = ["media":"all","sort":"recommended","page":String(page),"refresh":page == 1 && !feed.isEmpty ? "1" : "0"]
         if let data = try? await Engine.call("/api/discovery/feed",params) {
             let rows = data.rows("items").compactMap(Title.tmdb)
             if !rows.isEmpty || page > 1 {
-                feed = Catalog.unique((page == 1 ? [] : feed) + rows)
-                nextPage = rows.isEmpty ? nil : Int(data.str("nextPage"))
+                let updated = Catalog.unique((page == 1 ? [] : feed) + rows)
+                let next = Int(data.str("nextPage"))
+                nextPage = !rows.isEmpty && (next ?? 0) > page ? next : nil
+                // Don't continuously fetch if the next page only repeated existing titles.
+                pageNeedsRetry = page > 1 && updated.count == feed.count && nextPage != nil
+                feed = updated
                 return
             }
         }
         if page == 1 {
             let titles = await Catalog.fallback("")
-            if !titles.isEmpty { feed = titles; nextPage = nil }
-        }
+            if !titles.isEmpty { feed = titles; nextPage = nil; pageNeedsRetry = false }
+        } else { pageNeedsRetry = true }
     }
     func liked(_ t: Title) -> Bool { likes.contains {$0.key == t.key || $0.id == t.id} }
     func toggle(_ t: Title) {
