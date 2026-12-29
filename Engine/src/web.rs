@@ -1,7 +1,7 @@
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         LazyLock,
@@ -21,14 +21,36 @@ impl Drop for Job {
     }
 }
 
-pub async fn render(url: &str, ms: u64, kind: &str) -> Result<String, String> {
+static SESSIONS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+pub fn use_session(source: &str) {
+    if matches!(source, "SeedHub" | "LimeTorrents" | "Torrentela") {
+        SESSIONS.lock().insert(source.to_owned());
+    }
+}
+pub fn uses_session(source: &str) -> bool {
+    SESSIONS.lock().contains(source)
+}
+fn check_target(url: &str, kind: &str) -> Result<(), String> {
     let target = url::Url::parse(url).map_err(|_| "Invalid web address")?;
+    let allowed = match target.host_str() {
+        Some("www.seedhub.cc" | "seedhub.cc") => matches!(kind, "page" | "tabs" | "link"),
+        Some("www.limetorrents.fun") => kind == "lime",
+        Some("torrentela.com") => kind == "torrentela",
+        _ => false,
+    };
     if target.scheme() != "https"
-        || !matches!(target.host_str(), Some("www.seedhub.cc" | "seedhub.cc"))
+        || !allowed
+        || !target.username().is_empty()
+        || target.password().is_some()
         || target.port().is_some()
     {
         return Err("Unsupported host".into());
     }
+    Ok(())
+}
+
+pub async fn render(url: &str, ms: u64, kind: &str) -> Result<String, String> {
+    check_target(url, kind)?;
     let job = Job(NEXT.fetch_add(1, Ordering::Relaxed));
     let (tx, rx) = oneshot::channel();
     JOBS.lock().insert(
@@ -41,8 +63,8 @@ pub async fn render(url: &str, ms: u64, kind: &str) -> Result<String, String> {
     match tokio::time::timeout(Duration::from_millis(ms), rx).await {
         Ok(Ok(Ok(s))) if !s.is_empty() => Ok(s),
         Ok(Ok(Err(error))) => Err(error),
-        Err(_) => Err("SeedHub page timed out.".into()),
-        _ => Err("SeedHub did not return a page.".into()),
+        Err(_) => Err("Website page timed out.".into()),
+        _ => Err("Website did not return a page.".into()),
     }
 }
 pub fn next() -> Option<String> {
@@ -57,10 +79,10 @@ pub fn finish(id: u64, s: String) {
 pub fn fail(id: u64, code: i32) {
     if let Some((_, tx)) = JOBS.lock().remove(&id) {
         let reason = match code {
-            400..=599 => format!("SeedHub returned HTTP {code}"),
-            -1001 => "SeedHub page timed out.".into(),
-            -1206..=-1200 => "SeedHub secure connection failed.".into(),
-            _ => "SeedHub page connection failed.".into(),
+            400..=599 => format!("Website returned HTTP {code}"),
+            -1001 => "Website page timed out.".into(),
+            -1206..=-1200 => "Website secure connection failed.".into(),
+            _ => "Website connection failed.".into(),
         };
         let _ = tx.send(Err(reason));
     }
@@ -69,6 +91,22 @@ pub fn fail(id: u64, code: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_jobs_are_scoped_to_their_site() {
+        assert!(check_target("https://www.limetorrents.fun/search/", "lime").is_ok());
+        assert!(check_target("https://torrentela.com/", "torrentela").is_ok());
+        assert!(check_target("https://torrentela.com/", "link").is_err());
+        assert!(check_target("https://www.seedhub.cc/", "lime").is_err());
+        for url in [
+            "https://torrentela.com.example.org/",
+            "http://torrentela.com/",
+            "https://user@torrentela.com/",
+            "https://torrentela.com:8080/",
+        ] {
+            assert!(check_target(url, "torrentela").is_err());
+        }
+    }
 
     #[tokio::test]
     async fn browser_errors_reach_the_right_request() {

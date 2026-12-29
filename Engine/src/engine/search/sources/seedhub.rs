@@ -118,7 +118,7 @@ fn check_waf_response(html: &str, log: &dyn Fn(&str)) -> bool {
 }
 
 pub fn should_skip_axios_probe() -> bool {
-    now_ms() < *SKIP_AXIOS_UNTIL.lock()
+    crate::web::uses_session("SeedHub") || now_ms() < *SKIP_AXIOS_UNTIL.lock()
 }
 
 pub fn remember_browser_required() {

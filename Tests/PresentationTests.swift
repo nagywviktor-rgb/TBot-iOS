@@ -43,6 +43,18 @@ struct PresentationTests {
         precondition(SourceReport(["status":"failed","found":2,"error":"HTTP 403"]).state == .partial)
         precondition(SourceReport(["status":"failed","error":"Connection failed"]).detail.contains("connect"))
         precondition(SourceReport(["status":"skipped","error":"Check the signing key"]).detail.contains("signing key"))
+        let denied = SourceReport(["status":"failed","error":"Filmparser rejected details (HTTP 403)."])
+        precondition(denied.state == .failed && denied.detail.contains("details") && !denied.detail.contains("password"))
+        precondition(SourceReport(["status":"failed","error":"AList authentication failed on the direct route"]).detail.contains("HTTPS"))
+        var snapshot = SourceSnapshot(groups:groups)
+        snapshot.updateReports(["A":["status":"completed","found":2],"B":["status":"failed"]],retry:nil)
+        snapshot.updateReports(["A":["status":"queued"],"B":["status":"completed","found":0]],retry:"B")
+        precondition(snapshot.status["A"]?.state == .complete && snapshot.status["B"]?.state == .empty)
+        var updated = ReleaseGroups([["id":"1","title":"Updated"],["id":"26","title":"Added","size_bytes":100]])
+        updated.includePrevious(groups)
+        precondition(updated.recommended.count == 14 && updated.uncertain.count == 12)
+        precondition(updated.recommended.first?.id == "26")
+        precondition(updated.recommended.first(where:{ $0.id == "1" })?.name == "Updated")
 
         let key = SourceKey(id:"movie:1",name:"Example",sources:["A","B"])
         var cache = [key:SourceSnapshot(groups:groups)]

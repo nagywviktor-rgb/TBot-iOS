@@ -246,6 +246,11 @@ fn account_of(values: &Value) -> CrawlResult<(String, String)> {
             401,
         ));
     }
+    if str_or_empty(values.get("signingKey")).trim().is_empty() {
+        return Err(CrawlError::new(
+            "Set the Filmparser signing key in Settings.",
+        ));
+    }
     Ok((email, password))
 }
 
@@ -380,14 +385,26 @@ impl Client {
             Err(error) => {
                 cancellation_of(signal)?;
                 let status = error.status.unwrap_or(0);
-                if status == 401 || status == 403 {
+                if status == 401
+                    || (status == 403
+                        && (session.is_none()
+                            || rejection_reason(error.data.as_deref()) == "Session expired."))
+                {
                     retire();
                 }
 
                 let message = if status == 429 {
                     "Filmparser rate limit reached; try later.".to_string()
                 } else if status == 401 || status == 403 {
-                    "Filmparser rejected access. Check the account and access key on filmparser.xyz.".to_string()
+                    let stage = if session.is_some() {
+                        "details"
+                    } else if account_key.is_some() {
+                        "login"
+                    } else {
+                        "search"
+                    };
+                    let reason = rejection_reason(error.data.as_deref());
+                    format!("Filmparser rejected {stage} (HTTP {status}). {reason}")
                 } else {
                     unreachable_message(&error)
                 };
@@ -446,7 +463,7 @@ impl Client {
             format!("{}/api/auth/login", self.base),
             json!({ "email": email, "password": password }),
         )
-        .route(Route::Proxy);
+        .route(Route::Direct);
         let response = self.call(req, signal, Some(&key), None).await?;
         if fingerprint(&(self.credentials)()) != key {
             return Err(fail("Filmparser account changed; search again.", 401));
@@ -532,7 +549,12 @@ impl Client {
                 return Err(fail("Filmparser account changed; search again.", 401));
             }
             match response {
-                Err(error) if attempt == 0 && reused && matches!(error.status, Some(401 | 403)) => {
+                Err(error)
+                    if attempt == 0
+                        && reused
+                        && (error.status == Some(401)
+                            || error.message.contains("Session expired.")) =>
+                {
                     let _turn =
                         runtime::race2(signal, None, async { Ok(self.login_tail.lock().await) })
                             .await?;
@@ -550,6 +572,47 @@ impl Client {
             }
         }
         unreachable!("detail has at most two attempts")
+    }
+}
+
+#[test]
+fn account_rejection_reasons_are_redacted() {
+    assert_eq!(
+        rejection_reason(Some(&json!({"error":"session expired for private user"}))),
+        "Session expired."
+    );
+    assert_eq!(rejection_reason(Some(&json!({"error":"private user"}))), "");
+    assert_eq!(
+        rejection_reason(Some(&json!({"message":"quota exceeded"}))),
+        "Account quota exhausted."
+    );
+}
+
+// Never propagate raw account responses or session data to the status UI.
+fn rejection_reason(body: Option<&Value>) -> &'static str {
+    let Some(body) = body else { return "" };
+    if body.as_str().is_some_and(runtime::is_challenge) {
+        return "Site verification required.";
+    }
+    let text = ["message", "error", "detail", "msg"]
+        .iter()
+        .filter_map(|k| body[*k].as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if mentions(&["quota", "limit reached", "次数", "额度", "上限"]) {
+        "Account quota exhausted."
+    } else if mentions(&["membership", "subscription", "vip", "会员", "权限", "积分"]) {
+        "Account permission required."
+    } else if mentions(&["captcha", "human verification", "验证码", "人机验证"]) {
+        "Site verification required."
+    } else if mentions(&["token", "签名", "signature", "密钥", "令牌"]) {
+        "Request authorization rejected."
+    } else if mentions(&["session", "login", "登录"]) {
+        "Session expired."
+    } else {
+        ""
     }
 }
 

@@ -26,6 +26,26 @@ fn private_fields_are_not_returned_to_swift() {
     assert!(!result.to_string().contains(&sentinel));
     let list = invoke(route, "");
     assert!(!list.to_string().contains(&sentinel));
+    let keep = invoke(route, r#"{"source":"guangya","values":{"clientID":null}}"#);
+    assert_eq!(keep["value"]["source"]["configured"], true);
+    assert!(!keep.to_string().contains(&sentinel));
+    let mut entry = serde_json::json!({"source":"alist","values":{
+        "host":"https://example.invalid","username":"user","password":sentinel
+    }});
+    assert_eq!(
+        invoke(route, &entry.to_string())["value"]["source"]["configured"],
+        true
+    );
+    entry["values"]["password"] = serde_json::Value::Null;
+    let unchanged = invoke(route, &entry.to_string());
+    assert_eq!(unchanged["value"]["source"]["configured"], true);
+    assert!(!unchanged.to_string().contains(&sentinel));
+    for (field, replacement) in [("username", "other"), ("host", "https://other.invalid")] {
+        let mut changed = entry.clone();
+        changed["values"][field] = replacement.into();
+        assert!(invoke(route, &changed.to_string())["error"].is_string());
+    }
+    assert!(!invoke(route, "").to_string().contains(&sentinel));
     let clear = invoke(route, r#"{"source":"guangya","values":{}}"#);
     assert_eq!(clear["value"]["source"]["configured"], false);
     assert!(invoke("/api/guangya/qr/token", "")["error"].is_string());

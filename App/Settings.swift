@@ -4,6 +4,7 @@ struct SettingsScreen: View {
     @Environment(Library.self) var library
     @AppStorage("appearance") var appearance = "System"
     @State private var accounts = [Object]()
+    @State private var refreshID = UUID()
     @State private var login = false
     @State private var message = ""
     var body: some View {
@@ -25,7 +26,7 @@ struct SettingsScreen: View {
                         let account = accounts[index]
                         if account.str("id") != "mini4k" {
                             NavigationLink {
-                                EditAccount(account:account)
+                                EditAccount(account:account) { _ in refreshID = UUID() }
                             } label: {
                                 HStack {
                                     Text(account.str("name"))
@@ -44,7 +45,7 @@ struct SettingsScreen: View {
                 }
             }.navigationTitle("Settings").toolbar { Close() }
             .tbotSheet(isPresented:$login) { MiniLogin() }
-            .task {
+            .task(id:refreshID) {
                 do { accounts = try await Engine.call("/api/source-credentials").rows("sources") }
                 catch { message = error.localizedDescription }
             }
@@ -53,6 +54,7 @@ struct SettingsScreen: View {
 }
 struct EditAccount: View {
     let account: Object
+    var didSave: ((Bool) -> Void)? = nil
     @State private var values = [String:String]()
     @State private var message = ""
     @State private var saving = false
@@ -65,27 +67,71 @@ struct EditAccount: View {
                     let key = field.str("key")
                     let input = Binding<String>(get: { values[key] ?? "" }, set: { values[key] = $0 })
                     if field.str("type") == "password" {
-                        SecureField(field.str("label") + (field["stored"] as? Bool == true ? " (re-enter to save)" : ""),text:input)
+                        SecureField(field.str("label") + (field["stored"] as? Bool == true ? " (saved)" : ""),text:input)
                     } else {
                         TextField(field.str("label"),text:input)
                     }
                 }
-            } footer: { Text(account.str("description")) }
+            } footer: {
+                if account.str("id") == "alist" {
+                    Text("Use the HTTPS address supplied by your AList server. Enter the password again when changing the server or username.")
+                } else {
+                    Text(account.str("description"))
+                }
+            }
             if !message.isEmpty { Text(message) }
             Button("Save") { Task { await save() } }.disabled(saving)
-            if account["configured"] as? Bool == true {
-                Button("Clear Account",role:.destructive) { values = [:]; Task { await save() } }.disabled(saving)
+            if account["configured"] as? Bool == true || account.rows("fields").contains(where:{ $0["stored"] as? Bool == true }) {
+                Button("Clear Account",role:.destructive) { Task { await save(clear:true) } }.disabled(saving)
             }
         }.textInputAutocapitalization(.never).autocorrectionDisabled()
         .navigationTitle(account.str("name")).navigationBarTitleDisplayMode(.inline)
-        .onAppear { for f in account.rows("fields") { values[f.str("key")] = f.str("value") } }
+        .onAppear { if values.isEmpty { for f in account.rows("fields") { values[f.str("key")] = f.str("value") } } }
     }
-    func save() async {
+    func save(clear:Bool = false) async {
+        guard !saving else { return }
+        if !clear && account.str("id") == "alist" && values["host"]?.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("https://") != true {
+            message = "Enter a secure HTTPS server address."
+            return
+        }
         saving = true
         defer { saving = false }
         do {
-            try await Engine.call("/api/source-credentials",post:["source":account.str("id"),"values":values])
+            var submitted:Object = clear ? [:] : values
+            if !clear {
+                for field in account.rows("fields") where field["stored"] as? Bool == true {
+                    let key = field.str("key")
+                    if values[key] == "" { submitted[key] = NSNull() }
+                }
+            }
+            try await Engine.call("/api/source-credentials",post:["source":account.str("id"),"values":submitted])
+            didSave?(!clear)
             dismiss()
         } catch { message = error.localizedDescription }
+    }
+}
+
+struct SourceAccountSheet: View {
+    let accountID: String
+    let didSave: (Bool) -> Void
+    @State private var account: Object?
+    @State private var failed = false
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let account {
+                    EditAccount(account:account,didSave:didSave)
+                } else if failed {
+                    Text("Couldn’t load account settings.")
+                } else {
+                    ProgressView()
+                }
+            }
+            .toolbar { ToolbarItem(placement:.cancellationAction) { Close() } }
+            .task {
+                account = try? await Engine.call("/api/source-credentials").rows("sources").first { $0.str("id") == accountID }
+                failed = account == nil
+            }
+        }
     }
 }

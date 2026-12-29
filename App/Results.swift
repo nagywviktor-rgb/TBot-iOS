@@ -59,6 +59,24 @@ private struct ReleaseSection: View {
     }
 }
 
+private enum Recovery: Identifiable {
+    case website(SourceSite)
+    case account(String,String)
+    var id: String {
+        switch self {
+        case let .website(site): return site.id
+        case let .account(source,_): return source
+        }
+    }
+    static func accountID(_ source:String) -> String? {
+        if source == "AList" { return "alist" }
+        if source.contains("filmparser.xyz") { return "filmparser" }
+        if source.hasPrefix("Torrent Claw") { return "torrentclaw" }
+        if source == "BitSearch API" { return "bitsearch" }
+        return nil
+    }
+}
+
 struct Results: View {
     @Environment(Library.self) var library
     let title: Title
@@ -68,6 +86,9 @@ struct Results: View {
     @State private var progress = 0.0
     @State private var selected: Release?
     @State private var browser = SeedReader()
+    @State private var recovery: Recovery?
+    @State private var pendingRetry: String?
+    @State private var retrySource: String?
     private var running:Bool { searchID != nil }
 
     @MainActor init(title:Title, library:Library) {
@@ -99,6 +120,9 @@ struct Results: View {
                                     if !report.detail.isEmpty {
                                         Text(report.detail).font(.footnote).foregroundStyle(.secondary)
                                     }
+                                    if !running && [.failed,.partial,.timedOut,.skipped,.stopped].contains(report.state) {
+                                        recoveryButtons(key)
+                                    }
                                 }
                             }
                         }
@@ -121,6 +145,7 @@ struct Results: View {
                 ToolbarItem(placement:.cancellationAction) { Close() }
                 ToolbarItem(placement:.topBarTrailing) {
                     Button("Search Again") {
+                        retrySource = nil
                         snapshot = SourceSnapshot()
                         progress = 0
                         searchID = UUID().uuidString
@@ -128,6 +153,19 @@ struct Results: View {
                 }
             }
             .tbotSheet(item:$selected) { SaveRelease(release:$0) }
+            .tbotSheet(item:$recovery,onDismiss:resumeRetry) { item in
+                switch item {
+                case .website(let site):
+                    VerificationSheet(site:site,term:title.name) {
+                        pendingRetry = site.rawValue
+                        recovery = nil
+                    }
+                case .account(let source,let accountID):
+                    SourceAccountSheet(accountID:accountID) { saved in
+                        if saved { pendingRetry = source }
+                    }
+                }
+            }
             .task(id:searchID) { if let searchID { await run(searchID) } }
             .task { await browser.serve() }
             .onDisappear {
@@ -139,14 +177,40 @@ struct Results: View {
             }
         }.presentationDetents([.large]).presentationDragIndicator(.visible)
     }
+    private func recoveryButtons(_ source:String) -> some View {
+        HStack(spacing:16) {
+            if let site = SourceSite(rawValue:source) {
+                Button("Open Website") { recovery = .website(site) }
+            } else if let accountID = Recovery.accountID(source) {
+                Button("Edit Account") { recovery = .account(source,accountID) }
+            }
+            Button("Retry") { retry(source) }.accessibilityLabel("Retry \(source)")
+        }.buttonStyle(.borderless).font(.subheadline).padding(.vertical,5)
+    }
+    private func resumeRetry() {
+        if let pendingRetry { retry(pendingRetry) }
+        pendingRetry = nil
+    }
+    private func retry(_ source:String) {
+        guard !running, key.sources.contains(source) else { return }
+        retrySource = source
+        snapshot.status[source] = SourceReport(["status":"queued"])
+        snapshot.error = ""
+        progress = 0
+        searchID = UUID().uuidString
+    }
     func update(_ id:String) async {
         guard let value = try? await Engine.call("/api/live-search/status",["searchId":id]),!Task.isCancelled, id == searchID else { return }
         progress = (value["progress"] as? NSNumber)?.doubleValue ?? 0
-        if let src = value["sources"] as? [String:Object] { snapshot.status = src.mapValues { SourceReport($0) } }
+        if let src = value["sources"] as? [String:Object] { snapshot.updateReports(src,retry:retrySource) }
     }
     func run(_ id: String) async {
         defer {
             if !Task.isCancelled && id == searchID {
+                if let retrySource, let report = snapshot.status[retrySource],
+                   [.queued,.searching,.retrying].contains(report.state) {
+                    snapshot.status[retrySource] = SourceReport(["status":"failed"])
+                }
                 if snapshot.isEmpty && (!snapshot.error.isEmpty || !snapshot.hasResponse),
                    let previous = library.searches[key], !previous.isEmpty {
                     snapshot.groups = previous.groups
@@ -156,7 +220,7 @@ struct Results: View {
                 searchID = nil
             }
         }
-        let enabled = key.sources
+        let enabled = retrySource.map { [$0] } ?? key.sources
         guard !enabled.isEmpty else { snapshot.error = "Enable a source in Settings."; return }
         var term = title.name
         if !title.series && !title.year.isEmpty { term += " (" + title.year + ")" }
@@ -167,14 +231,15 @@ struct Results: View {
             params["pick"] = pick.json
         }
         var lookup = params
-        lookup.merge(["source":enabled.joined(separator:","),"order":"DESC","sortBy":"size_bytes","limit":"1000","enrich":"0","allCached":"1"]) { _,n in n }
+        let all = key.sources.joined(separator:",")
+        lookup.merge(["source":all,"sources":all,"order":"DESC","sortBy":"size_bytes","limit":"1000","enrich":"0","allCached":"1"]) { _,n in n }
         let monitor = Task {
             var ticks = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(1)) } catch { return }
                 await update(id)
                 ticks += 1
-                if ticks % 3 == 0, let data = try? await Engine.call("/api/torrents",lookup),
+                if retrySource == nil, ticks % 3 == 0, let data = try? await Engine.call("/api/torrents",lookup),
                    !Task.isCancelled, running, id == searchID {
                     snapshot.groups = ReleaseGroups(data.rows("items"),seasonLimit:title.series ? title.seasons.max() : nil)
                 }
@@ -186,10 +251,14 @@ struct Results: View {
         monitor.cancel()
         guard !Task.isCancelled, id == searchID else { return }
         await update(id)
+        if let retrySource, let report = snapshot.status[retrySource],
+           ![.complete,.partial].contains(report.state) { return }
         do {
             let data = try await Engine.call("/api/torrents",lookup)
             guard !Task.isCancelled, id == searchID else { return }
-            snapshot.groups = ReleaseGroups(data.rows("items"),seasonLimit:title.series ? title.seasons.max() : nil)
+            var groups = ReleaseGroups(data.rows("items"),seasonLimit:title.series ? title.seasons.max() : nil)
+            if retrySource != nil { groups.includePrevious(snapshot.groups) }
+            snapshot.groups = groups
         } catch { snapshot.error = "Couldn’t load results. Try Search Again." }
     }
 }

@@ -77,20 +77,23 @@ pub(super) async fn alist_send(engine: &Shared, req: Req) -> CrawlResult<Resp> {
     throw_if_cancelled()?;
     let full = req.full_url();
     let url = url::Url::parse(&full)
-        .map_err(|_| CrawlError::new(format!("Invalid URL: {full}")).code("ERR_INVALID_URL"))?;
+        .map_err(|_| CrawlError::new("Invalid AList address").code("ERR_INVALID_URL"))?;
     guarded(None, async {
-        let client = engine
-            .net
-            .client_via(crate::engine::net::Route::Lan, &url)
-            .await
-            .map_err(CrawlError::new)?;
-
-        #[cfg(any())]
-        let client = engine
-            .net
-            .client(&url, Some("AList"))
-            .await
-            .map_err(CrawlError::new)?;
+        let route = crate::engine::net::Route::Lan;
+        let client = if req.method == reqwest::Method::POST {
+            if url.scheme() != "https" {
+                return Err(
+                    CrawlError::new("AList needs an HTTPS server address.").code("ERR_INVALID_URL")
+                );
+            }
+            engine
+                .net
+                .source_client_no_redirects(&url, "AList", Some(route), false)
+                .await
+        } else {
+            engine.net.client_via(route, &url).await
+        }
+        .map_err(CrawlError::new)?;
         send_with(&client, req, url, None).await
     })
     .await
@@ -140,9 +143,11 @@ async fn get_token(engine: &Shared, state: &State, owner: &RequestOwner) -> Opti
             let token = data
                 .get("data")
                 .and_then(|d| d.get("token"))
-                .filter(|t| truthy(t))
-                .map(|t| js_string(Some(t)));
-            if data.get("code") == Some(&json!(200)) {
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            if super::status_code(&data) == Some(200) {
                 if let Some(token) = token {
                     *state.token.lock() = Some((rev, token.clone()));
                     *state.last_auth_error.lock() = None;
@@ -234,10 +239,7 @@ async fn token_for(engine: &Shared, state: &State, owner: &RequestOwner) -> Craw
 
 fn refused(result: &CrawlResult<Resp>) -> bool {
     match result {
-        Ok(response) => response
-            .data()
-            .get("code")
-            .is_some_and(|code| *code == json!(401) || *code == json!(403)),
+        Ok(response) => matches!(super::status_code(&response.data()), Some(401 | 403)),
         Err(err) => matches!(err.status, Some(401 | 403)),
     }
 }

@@ -123,6 +123,14 @@ fn spec(id: &str) -> Option<&'static SourceSpec> {
 static EMPTY: Value = Value::String(String::new());
 
 pub fn normalize(id: &str, raw: &Value) -> Result<Map<String, Value>, (StatusCode, String)> {
+    normalize_fields(id, raw, false)
+}
+
+fn normalize_fields(
+    id: &str,
+    raw: &Value,
+    loading: bool,
+) -> Result<Map<String, Value>, (StatusCode, String)> {
     let source = spec(id).ok_or_else(|| invalid("Unknown source or invalid credentials."))?;
     let raw = raw
         .as_object()
@@ -135,9 +143,11 @@ pub fn normalize(id: &str, raw: &Value) -> Result<Map<String, Value>, (StatusCod
     }
     let mut values = Map::new();
     for field in source.fields {
+        let required =
+            field.required && !(loading && id == "filmparser" && field.key == "signingKey");
         let given = raw
             .get(field.key)
-            .or(if field.required { None } else { Some(&EMPTY) });
+            .or(if required { None } else { Some(&EMPTY) });
         let value = given
             .and_then(Value::as_str)
             .filter(|v| v.len() <= 8192 && !v.contains(['\0', '\r', '\n']));
@@ -149,7 +159,7 @@ pub fn normalize(id: &str, raw: &Value) -> Result<Map<String, Value>, (StatusCod
         } else {
             value.trim().to_string()
         };
-        if field.required && value.is_empty() {
+        if required && value.is_empty() {
             return Err(invalid(format!("{} is required.", field.label)));
         }
         values.insert(field.key.into(), Value::String(value));
@@ -219,7 +229,9 @@ fn load(path: &std::path::Path) -> Loaded {
     };
     let mut loaded = Loaded::default();
     for (id, values) in sources {
-        match normalize(id, values) {
+        // Desktop exports can omit the separate client key. Keep valid account
+        // fields editable, but don't mark the account ready or use it yet.
+        match normalize_fields(id, values, true) {
             Ok(values) => {
                 loaded.saved.insert(id.clone(), values);
             }
@@ -395,7 +407,7 @@ pub async fn save(engine: &Shared, id: &str, raw: &Value) -> Result<Value, (Stat
     }
 
     let mut supplied = raw.clone();
-    if engine.net.is_server() {
+    {
         let spec = spec(id).ok_or_else(|| invalid("Unknown source."))?;
         for field in spec.fields.iter().filter(|field| field.kind == "password") {
             if supplied.get(field.key) != Some(&Value::Null) {
@@ -403,7 +415,7 @@ pub async fn save(engine: &Shared, id: &str, raw: &Value) -> Result<Value, (Stat
             }
             for key in ["host", "username", "email"] {
                 if spec.fields.iter().any(|f| f.key == key)
-                    && field.key == "password"
+                    && !value(engine, id, field.key).is_empty()
                     && supplied.get(key).and_then(Value::as_str)
                         != Some(value(engine, id, key).as_str())
                 {
@@ -500,4 +512,18 @@ async fn post(State(engine): State<Shared>, Json(body): Json<Value>) -> Response
 
 pub fn routes() -> Router<Shared> {
     Router::new().route("/api/source-credentials", get(list).post(post))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn incomplete_import_can_be_edited_but_not_submitted() {
+        let entry = json!({"email":"example@example.invalid","password":"example"});
+        let loaded = normalize_fields("filmparser", &entry, true).unwrap();
+        assert_eq!(loaded["signingKey"], "");
+        assert_eq!(loaded["email"], entry["email"]);
+        assert!(normalize("filmparser", &entry).is_err());
+        assert!(normalize_fields("filmparser", &json!({"email":"a"}), true).is_err());
+    }
 }

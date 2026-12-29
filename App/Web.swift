@@ -1,6 +1,110 @@
 import SwiftUI
 import WebKit
 
+enum SourceSite: String, CaseIterable, Identifiable {
+    case seed = "SeedHub", lime = "LimeTorrents", torrentela = "Torrentela"
+    var id: String { rawValue }
+    func searchURL(_ term:String) -> URL {
+        let slug = term.split(whereSeparator:{ $0.isWhitespace }).joined(separator:"-")
+        let letters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn:"-_"))
+        let path:String
+        switch self {
+        case .seed: path = "/s/" + (term.addingPercentEncoding(withAllowedCharacters:letters) ?? "") + "/"
+        case .lime: path = "/search/all/" + (slug.addingPercentEncoding(withAllowedCharacters:letters) ?? "") + "/size/1/"
+        case .torrentela: path = "/all/torrents/" + (slug.lowercased().addingPercentEncoding(withAllowedCharacters:letters) ?? "") + ".html"
+        }
+        return URL(string:"https://\(host)" + path) ?? URL(string:"https://\(host)/")!
+    }
+    var host: String {
+        switch self {
+        case .seed: return "www.seedhub.cc"
+        case .lime: return "www.limetorrents.fun"
+        case .torrentela: return "torrentela.com"
+        }
+    }
+    func allows(_ url:URL?) -> Bool {
+        guard let url, url.scheme == "https", (url.port ?? 443) == 443,
+              url.user == nil, url.password == nil else { return false }
+        return url.host == host || (self == .seed && url.host == "seedhub.cc")
+    }
+    // Keep cookies inside WebKit. Each source has a separate, in-memory store.
+    @MainActor private static var stores = [SourceSite:WKWebsiteDataStore]()
+    @MainActor func configuration() -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        let store = Self.stores[self] ?? WKWebsiteDataStore.nonPersistent()
+        Self.stores[self] = store
+        config.websiteDataStore = store
+        return config
+    }
+}
+
+private struct VerificationPage: UIViewRepresentable {
+    let site: SourceSite
+    let term: String
+    @Binding var failed: Bool
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+        let parent: VerificationPage
+        init(_ parent:VerificationPage) { self.parent = parent }
+        func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction,
+                     decisionHandler:@escaping (WKNavigationActionPolicy) -> Void) {
+            let url = action.request.url
+            if action.targetFrame?.isMainFrame == false {
+                decisionHandler(url?.scheme == "https" || url?.absoluteString == "about:blank" ? .allow : .cancel)
+                return
+            }
+            let allowed = action.targetFrame != nil && parent.site.allows(url)
+            decisionHandler(allowed ? .allow : .cancel)
+        }
+        func webView(_ webView:WKWebView, didFailProvisionalNavigation navigation:WKNavigation!, withError error:Error) {
+            if (error as NSError).code != NSURLErrorCancelled { parent.failed = true }
+        }
+        func webView(_ webView:WKWebView, didFail navigation:WKNavigation!, withError error:Error) {
+            if (error as NSError).code != NSURLErrorCancelled { parent.failed = true }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context:Context) -> WKWebView {
+        let view = WKWebView(frame:.zero,configuration:site.configuration())
+        view.navigationDelegate = context.coordinator
+        view.load(URLRequest(url:site.searchURL(term)))
+        return view
+    }
+    func updateUIView(_ view:WKWebView,context:Context) {}
+}
+
+struct VerificationSheet: View {
+    let site: SourceSite
+    let term: String
+    let retry: () -> Void
+    @State private var failed = false
+    @State private var loadID = UUID()
+    var body: some View {
+        NavigationStack {
+            VStack(spacing:0) {
+                if failed {
+                    ContentUnavailableView {
+                        Label("Page unavailable",systemImage:"wifi.exclamationmark")
+                    } description: {
+                        Text("Check your connection and try again.")
+                    } actions: {
+                        Button("Reload") { loadID = UUID(); failed = false }
+                    }
+                } else {
+                    Text("Complete any verification on this site, then tap Retry.").font(.subheadline).padding()
+                    VerificationPage(site:site,term:term,failed:$failed).id(loadID)
+                }
+            }
+            .navigationTitle(site.host).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Close() }
+                ToolbarItem(placement:.confirmationAction) {
+                    Button("Retry") { tbot_web_use_session(site.rawValue); retry() }.disabled(failed)
+                }
+            }
+        }
+    }
+}
+
 @MainActor final class SeedReader {
     private var jobs = [UInt64:SeedPage]()
     func serve() async {
@@ -11,7 +115,11 @@ import WebKit
                 tbot_free(pointer)
                 if let job = (try? JSONSerialization.jsonObject(with:data)) as? Object,
                    let id = UInt64(job.str("id")), let url = URL(string:job.str("url")) {
-                    let page = SeedPage(id:id,mode:job.str("kind")) { [weak self] in self?.jobs[id] = nil }
+                    guard let site = SourceSite.allCases.first(where:{ $0.allows(url) }) else {
+                        tbot_web_fail(id,403)
+                        continue
+                    }
+                    let page = SeedPage(id:id,mode:job.str("kind"),site:site) { [weak self] in self?.jobs[id] = nil }
                     jobs[id] = page
                     page.load(url)
                 }
@@ -26,12 +134,13 @@ import WebKit
     let remove: () -> Void
     private var done = false
     private let view: WKWebView
-    init(id:UInt64, mode:String,remove:@escaping () -> Void) {
+    let site: SourceSite
+    init(id:UInt64, mode:String,site:SourceSite,remove:@escaping () -> Void) {
+        self.site = site
         self.id = id
         self.mode = mode
         self.remove = remove
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        let config = site.configuration()
         view = WKWebView(frame:CGRect(x:0,y:0,width:390,height:820),configuration:config)
         super.init()
         view.navigationDelegate = self
@@ -58,7 +167,7 @@ import WebKit
             finish(url.absoluteString)
             return
         }
-        let allow = url?.scheme == "https" && ["www.seedhub.cc","seedhub.cc"].contains(url?.host ?? "") && (url?.port ?? 443) == 443
+        let allow = site.allows(url)
         decisionHandler(allow ? .allow : .cancel)
     }
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {

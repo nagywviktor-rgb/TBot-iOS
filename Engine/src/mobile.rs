@@ -170,6 +170,10 @@ pub unsafe extern "C" fn tbot_call(path: *const c_char, body: *const c_char) -> 
     )
 }
 #[no_mangle]
+pub unsafe extern "C" fn tbot_web_use_session(source: *const c_char) {
+    crate::web::use_session(&read(source));
+}
+#[no_mangle]
 pub extern "C" fn tbot_web_next() -> *mut c_char {
     crate::web::next().map_or(std::ptr::null_mut(), output)
 }

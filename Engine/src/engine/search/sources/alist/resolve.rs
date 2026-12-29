@@ -39,7 +39,7 @@ async fn resolve_path(engine: &Shared, path: &str) -> CrawlResult<Option<String>
 
     let response = response?;
     let data = response.data();
-    if data.get("code") == Some(&json!(200)) {
+    if super::status_code(&data) == Some(200) {
         if let Some(raw) = data
             .get("data")
             .and_then(|d| d.get("raw_url"))
@@ -117,7 +117,7 @@ pub async fn get_raw_url(engine: &Shared, file_path: &str) -> CrawlResult<Option
             let body = response.data();
             let data = body.get("data").filter(|d| d.is_object());
             let items = match (
-                body.get("code") == Some(&json!(200)),
+                super::status_code(&body) == Some(200),
                 data.and_then(|d| d.get("content")),
             ) {
                 (true, Some(Value::Array(items))) => items.clone(),

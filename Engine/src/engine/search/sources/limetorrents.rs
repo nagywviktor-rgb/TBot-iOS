@@ -122,6 +122,12 @@ async fn fetch_page(engine: &Shared, page: u32, slug: &str) -> CrawlResult<Vec<I
         encode_uri_component(slug)
     );
 
+    if crate::web::uses_session(SOURCE) {
+        let html = crate::web::render(&url, 12000, "lime")
+            .await
+            .map_err(CrawlError::new)?;
+        return super::runtime::blocking(move || parse_response(Value::String(html))).await;
+    }
     let req = Req::get(url).headers(axios_config_headers()).timeout(10000);
     http::hedged(
         std::time::Duration::from_millis(3500),

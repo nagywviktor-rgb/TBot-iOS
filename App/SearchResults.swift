@@ -59,6 +59,21 @@ struct ReleaseGroups {
         }
     }
 
+    mutating func includePrevious(_ previous:ReleaseGroups) {
+        var ids = Set((recommended + uncertain).map(\.id))
+        var links = Set((recommended + uncertain).map(\.link).filter { !$0.isEmpty })
+        func missing(_ row:Release) -> Bool {
+            guard !ids.contains(row.id), row.link.isEmpty || !links.contains(row.link) else { return false }
+            ids.insert(row.id)
+            links.insert(row.link)
+            return true
+        }
+        recommended += previous.recommended.filter(missing)
+        uncertain += previous.uncertain.filter(missing)
+        recommended.sort { $0.size > $1.size }
+        uncertain.sort { $0.size > $1.size }
+    }
+
     private static func conflictingSeason(_ title:String,limit:Int?) -> Bool {
         guard let limit, limit > 0 else { return false }
         for match in title.matches(of:#/(?i)(?:^|[^a-z0-9])s(?:eason[ ._-]*)?([0-9]{1,4})(?=e[0-9]|[^a-z0-9]|$)/#) {
@@ -147,12 +162,35 @@ struct SourceReport {
         } else if initial == .timedOut || ["timeout","timed out","deadline exceeded"].contains(where:{ message.contains($0) }) {
             reason = "The source didn’t respond in time."
             if !found { result = .timedOut }
+        } else if message.contains("filmparser rejected") && message.contains("account quota") {
+            reason = "Filmparser reports that the account quota has been reached."
+            if !found { result = .limited }
+        } else if message.contains("filmparser rejected") && message.contains("account permission") {
+            reason = "Filmparser requires additional account access."
+        } else if message.contains("filmparser rejected") && message.contains("site verification") {
+            reason = "Filmparser requires verification on its website."
+        } else if message.contains("filmparser rejected") && message.contains("request authorization") {
+            reason = "Filmparser refused request authorization. Check the signing key."
+        } else if message.contains("filmparser rejected details") {
+            reason = "Signed in, but Filmparser denied access to release details" + (message.contains("403") ? " (HTTP 403)." : ".")
+        } else if message.contains("filmparser rejected search") {
+            reason = "Filmparser refused the title search."
+        } else if message.contains("filmparser rejected login") {
+            reason = "Filmparser rejected sign-in. Check your account."
+        } else if message.contains("alist needs an https") {
+            reason = "Enter the HTTPS address of your AList server."
+        } else if message.contains("alist search index") {
+            reason = "Search isn’t enabled or indexed on this AList server."
+        } else if message.contains("alist search failed (code 403)") {
+            reason = "This AList account doesn’t have search access."
+        } else if message.contains("alist authentication failed") && message.contains("direct route") {
+            reason = "Couldn’t connect to AList. Check the server’s HTTPS address and certificate."
         } else if message.contains("sign in to filmparser") || message.contains("signing key") || message.contains("filmparser rejected access") {
             reason = "Check the email, password and signing key in Settings."
             if !found { result = .skipped }
         } else if message.contains("not configured") || source.str("lastErrorKind") == "not_configured" {
             reason = "Set up this source in Settings."
-        } else if ["challenge","cloudflare","anti-bot","waf block"].contains(where:{ message.contains($0) }) {
+        } else if ["challenge","verification","cloudflare","anti-bot","waf block"].contains(where:{ message.contains($0) }) {
             reason = "The site requires verification."
         } else if message.contains("403") {
             reason = "The server refused access (HTTP 403)."
@@ -193,6 +231,14 @@ struct SourceSnapshot {
     var status = [String:SourceReport]()
     var isEmpty:Bool { groups.recommended.isEmpty && groups.uncertain.isEmpty }
     var hasResponse:Bool { status.values.contains { $0.state == .complete || $0.state == .empty } }
+
+    mutating func updateReports(_ incoming:[String:Object],retry:String?) {
+        if let retry {
+            if let report = incoming[retry] { status[retry] = SourceReport(report) }
+        } else {
+            status = incoming.mapValues { SourceReport($0) }
+        }
+    }
     var recommendedPage = ReleasePage()
     var uncertainPage = ReleasePage()
     var expanded = false

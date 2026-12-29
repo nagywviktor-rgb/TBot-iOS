@@ -34,7 +34,25 @@ pub struct Resolved {
 
 const CHANGED: &str = "AList login details changed. Search again to use the updated account.";
 const NOT_CONFIGURED: &str =
-    "AList is not configured (set ALIST_HOST / ALIST_USERNAME / ALIST_PASSWORD in engine/.env)";
+    "AList is not configured. Check the server address, username and password in Settings.";
+
+fn status_code(value: &Value) -> Option<u16> {
+    let code = value.get("code")?;
+    if let Some(n) = code.as_u64() {
+        u16::try_from(n).ok()
+    } else {
+        code.as_str()?.trim().parse().ok()
+    }
+}
+
+#[test]
+fn accepts_numeric_and_string_status_codes() {
+    assert_eq!(status_code(&json!({"code":"200"})), Some(200));
+    assert_eq!(status_code(&json!({"code":403})), Some(403));
+    assert_eq!(status_code(&json!({"code":"401"})), Some(401));
+    assert_eq!(status_code(&json!({"code":false})), None);
+    assert_eq!(status_code(&json!({})), None);
+}
 const SEED_ROOT: &str = "/种子库";
 
 #[derive(Clone, PartialEq, Eq)]
@@ -316,16 +334,19 @@ async fn search_variant(
             err.retry_after = response.header("retry-after");
             return Err(err);
         }
-        match body.get("code") {
-            Some(code) if *code == json!(200) => {}
+        match status_code(&body) {
+            Some(200) => {}
             Some(code) => {
-                let message = body
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or("no message");
+                let message = body["message"].as_str().unwrap_or("").to_lowercase();
+                if message.contains("search not available")
+                    || message.contains("search is disabled")
+                    || message.contains("search not enabled")
+                    || message.contains("search index")
+                {
+                    return Err(CrawlError::new("AList search index unavailable."));
+                }
                 return Err(CrawlError::new(format!(
-                    "AList search failed (code {code}): {message}"
+                    "AList search failed (code {code})"
                 )));
             }
             None => {

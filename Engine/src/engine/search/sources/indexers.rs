@@ -210,6 +210,7 @@ pub fn same_search(left: &url::Url, right: &url::Url, page_keys: &[&str]) -> boo
 }
 
 pub struct HtmlGet {
+    torrentela: bool,
     send: Transport,
     cookies: Mutex<HashMap<String, IndexMap<String, String>>>,
     timeout: u64,
@@ -219,6 +220,7 @@ pub struct HtmlGet {
 impl HtmlGet {
     pub fn new(engine: &crate::engine::Shared, source: &str, opts: &AdapterOpts) -> HtmlGet {
         HtmlGet {
+            torrentela: source == "Torrentela",
             send: create_request_session(opts.transport(engine, source), opts.signal.clone()),
             cookies: Mutex::new(HashMap::new()),
             timeout: 10_000,
@@ -291,7 +293,21 @@ impl HtmlGet {
     }
 
     pub async fn get(&self, url: &str) -> CrawlResult<String> {
-        let html = self.raw(url, Vec::new()).await?.text();
+        let html = if self.torrentela && crate::web::uses_session("Torrentela") {
+            cancellation(self.signal.as_ref())?;
+            let html = crate::web::render(url, 12000, "torrentela")
+                .await
+                .map_err(CrawlError::new)?;
+            cancellation(self.signal.as_ref())?;
+            if super::runtime::is_challenge(&html) {
+                return Err(
+                    CrawlError::new("Site verification challenge").code("TBOT_SOURCE_BLOCKED")
+                );
+            }
+            html
+        } else {
+            self.raw(url, Vec::new()).await?.text()
+        };
         if html.trim().is_empty() {
             return Err(CrawlError::new("empty or non-HTML response"));
         }
