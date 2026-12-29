@@ -63,6 +63,8 @@ fn offline_library_and_boundaries() {
         "/api/discovery/title/tv/42",
         "/api/discovery/title/movie/42",
         "/api/115/poster?name=",
+        "/api/115/poster-image?key=movie%2F42",
+        "/api/115/poster-image?key=invalid",
     ] {
         let error = request(route, "").expect_err("a new library has no metadata account");
         assert_ne!(error, "Unknown operation", "{route}");
@@ -74,6 +76,10 @@ fn offline_library_and_boundaries() {
     ] {
         assert!(request("/api/release-check/batch", invalid).is_err());
     }
+    assert_eq!(
+        request("/api/115/poster-image?key=tv%2F42", "{}").unwrap_err(),
+        "Unknown operation"
+    );
     let check = request(
         "/api/release-check/batch",
         r#"{"titles":[{"id":42,"mediaType":"movie"},{"id":42,"mediaType":"tv"},{"id":42,"mediaType":"movie"}]}"#,

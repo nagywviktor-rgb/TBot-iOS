@@ -106,6 +106,34 @@ struct PresentationTests {
         let series = CloudGroup.collect(files)
         precondition(series.count == 1 && series[0].files.count == 2)
         precondition(series[0].bytes == ByteCountFormatter.string(fromByteCount:2000,countStyle:.file))
+        func cloud(_ file:String, id:String, media:String? = nil, tmdb:String? = nil) -> CloudFile {
+            let data:Object = ["name":file,"id":id,"isFolder":true,"totalSize":1000]
+            let item = CloudFile(data,provider:.guangya,listing:listing,art:[:])
+            guard let media else { return item }
+            let match = CloudArt(title:"Example",poster:"/image.jpg",mediaType:media,mediaID:tmdb,imageKey:"\(media)/\(tmdb ?? "")")
+            return CloudFile(data,provider:.guangya,listing:listing,art:[item.key:match])
+        }
+        let s2 = cloud("Example.Season.2.1080p",id:"2")
+        let s1 = cloud("[Group] Example.S01.2160p",id:"1",media:"tv",tmdb:"42")
+        let s10 = cloud("Example.第十季",id:"10")
+        let stack = CloudGroup.collect([s10,s2,s1])
+        precondition(stack.count == 1 && stack[0].summary == "3 seasons")
+        precondition(stack[0].sorted.map(\.id) == ["1","2","10"])
+        precondition(stack[0].sorted[1].deleteBody?.str("id") == "2")
+        precondition(stack[0].sorted[0].imageKey == "tv/42")
+        precondition(CloudGroup.collect([s2,s1],filter:"Season 2").first?.files.count == 2)
+        let episode = cloud("Example.2x03.mkv",id:"203")
+        precondition(episode.episode == "S02E03")
+        precondition(CloudGroup.collect([episode,s2,s1])[0].sections.map { $0.rows.count } == [1,2])
+        precondition(CloudPart("Example.S01-S03.1080p")?.label == "Seasons 1–3")
+        precondition(CloudPart("Example.S01E02-E04")?.label == "S01E02–E04")
+        precondition(CloudPart("Example.S02.2160p")?.label == "Season 2")
+        let film = cloud("Example.S01",id:"film",media:"movie",tmdb:"42")
+        let remakeShow = cloud("Example.S01",id:"other",media:"tv",tmdb:"43")
+        precondition(CloudGroup.collect([film,s1,remakeShow,s2]).count == 4)
+        let old = try! JSONDecoder().decode(CloudArt.self,from:Data(#"{"title":"Old","poster":"/image.jpg","saved":0}"#.utf8))
+        precondition(old.imageKey == nil && old.mediaID == nil)
+        print("Cloud seasons, episode groups, cache migration and identity isolation passed.")
         print("Release grouping, pages, source states, cloud sizes, cached names and delete guards passed.")
     }
 }

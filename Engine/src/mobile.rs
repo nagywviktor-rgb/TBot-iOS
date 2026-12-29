@@ -84,7 +84,10 @@ pub fn request(path: &str, body: &str) -> Result<Value, String> {
     }
     let route = path.split('?').next().unwrap_or("");
     let allowed = match route {
-        "/api/discovery/feed" | "/api/suggestions" | "/api/115/poster" => body.is_empty(),
+        "/api/discovery/feed"
+        | "/api/suggestions"
+        | "/api/115/poster"
+        | "/api/115/poster-image" => body.is_empty(),
         "/api/115/folder-size" | "/api/guangya/folder-size" => body.is_empty(),
         "/api/115/delete" | "/api/guangya/delete" => path == route && confirmed_item(body),
         "/api/release-check/batch" => !body.is_empty(),
@@ -132,6 +135,11 @@ pub fn request(path: &str, body: &str) -> Result<Value, String> {
         "application/json",
         Duration::from_secs(210),
     ))?;
+    // The bridge accepts JSON. Only the local Cloud artwork route returns image bytes.
+    if route == "/api/115/poster-image" && r.status == 200 {
+        use base64::Engine;
+        return Ok(json!({"image":base64::engine::general_purpose::STANDARD.encode(&r.body)}));
+    }
     let v: Value = serde_json::from_slice(&r.body).map_err(|_| "Unreadable response")?;
     if r.status >= 400 || v["ok"] == false {
         return Err(v["error"]

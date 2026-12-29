@@ -9,11 +9,59 @@ enum Provider: String, CaseIterable, Identifiable {
     var base: String { "/api/\(rawValue)/" }
 }
 
+// Native counterpart of desktop Cloud's tvPartOf and filenameTvShow.
+struct CloudPart {
+    let season: Int
+    let last: Int
+    let number: Int?
+    let end: Int?
+    let prefix: String
+    private static let pattern = try! NSRegularExpression(pattern:
+        #"(?i)(?:^|[\s._\-\[(])(?:S(\d{1,3})(?:[._\s-]*E(\d{1,4})(?:[._\s]*[-~]?[._\s]*E?(\d{1,4})(?!\d|p|bit|fps|k))?|\s*[-~]\s*S?(\d{1,3})(?!\d|p|bit|fps|k))?|seasons?[\s._-]*(\d{1,3})(?:\s*(?:[-~+,&]|to|and)\s*(\d{1,3}))?|(\d{1,2})x(\d{1,3})|第\s*([0-9一二三四五六七八九十]+)\s*季|(complete[\s._-]+series))(?=[\s._\-\])/]|$)"#)
+    private static func value(_ text:String) -> Int? {
+        if let n = Int(text) { return n }
+        let digits = Array("零一二三四五六七八九")
+        let parts = text.components(separatedBy:"十")
+        if parts.count == 2 {
+            let tens = parts[0].first.flatMap { digits.firstIndex(of:$0) } ?? 1
+            let ones = parts[1].first.flatMap { digits.firstIndex(of:$0) } ?? 0
+            return tens * 10 + ones
+        }
+        return text.first.flatMap { digits.firstIndex(of:$0) }
+    }
+    init?(_ name:String) {
+        guard let match = Self.pattern.firstMatch(in:name,range:NSRange(name.startIndex...,in:name)),
+              let cut = Range(match.range,in:name) else { return nil }
+        let raw = name as NSString
+        func n(_ index:Int) -> Int? {
+            let r = match.range(at:index)
+            return r.location == NSNotFound ? nil : Self.value(raw.substring(with:r))
+        }
+        prefix = String(name[..<cut.lowerBound])
+        let start = n(1) ?? n(5) ?? n(7) ?? n(9) ?? Int.max
+        season = start
+        last = max(start,n(4) ?? n(6) ?? start)
+        number = n(2) ?? n(8)
+        end = n(3)
+    }
+    var label: String {
+        if season == Int.max { return "Complete Series" }
+        if let number {
+            let tag = String(format:"S%02dE%02d",season,number)
+            if let end, end > number { return tag + String(format:"–E%02d",end) }
+            return tag
+        }
+        return last > season ? "Seasons \(season)–\(last)" : "Season \(season)"
+    }
+    var rank:Int { last > season ? 0 : number == nil ? 1 : 2 }
+}
+
 // Derive a stable heading before the first frame. Never rewrite the storage name.
 struct CloudRelease {
     let title: String
     let years: [String]
-    let tv: Bool
+    let part: CloudPart?
+    var tv:Bool { part != nil }
 
     private static let marker = try! NSRegularExpression(pattern:
         #"(?i)(?:[._\s\[(]+)(S\d{1,3}(?:E\d{1,4})?|season[._\s]*\d+|(?:19|20)\d{2}|(?:2160|1080|720)[pi]|4K|UHD|Blu[ .-]?Ray|WEB[ .-]?(?:DL|Rip)|REMUX|HDTV|x26[45])(?=$|[._\s\])\-])"#)
@@ -22,13 +70,19 @@ struct CloudRelease {
         let matches = Self.marker.matches(in:stem,range:NSRange(stem.startIndex...,in:stem))
         let tokens = matches.map { (stem as NSString).substring(with:$0.range(at:1)) }
         years = tokens.filter { $0.count == 4 && Int($0) != nil }
-        tv = tokens.contains { $0.lowercased().hasPrefix("s") }
-        guard let marker = matches.first, let cut = Range(marker.range,in:stem) else {
+        let tvPart = CloudPart(stem)
+        part = tvPart
+        let beforeMarker = matches.first.flatMap { Range($0.range,in:stem) }.map { String(stem[..<$0.lowerBound]) } ?? stem
+        let prefix = tvPart?.prefix ?? stem
+        let initial = prefix.count < beforeMarker.count ? prefix : beforeMarker
+        guard !matches.isEmpty || tvPart != nil else {
             title = stem.isEmpty ? name : stem
             return
         }
-        var base = String(stem[..<cut.lowerBound])
-            .replacingOccurrences(of:#"[._\s]+"#,with:" ",options:.regularExpression)
+        var base = initial
+            .replacingOccurrences(of:#"^(?:\s*(?:\[[^\]]+\]|【[^】]+】)\s*)+"#,with:"",options:.regularExpression)
+            .replacingOccurrences(of:#"(?<!\d)\.|\.(?!\d)|_"#,with:" ",options:.regularExpression)
+            .replacingOccurrences(of:#"\s+"#,with:" ",options:.regularExpression)
             .trimmingCharacters(in:.whitespaces.union(CharacterSet(charactersIn:"-")))
         // A bilingual release can carry a localized prefix before the original title.
         if let english = base.range(of:#"^\p{Han}[\p{Han}\s·：:，-]*\s+(?=[A-Za-z])"#,options:.regularExpression) {
@@ -53,13 +107,17 @@ struct CloudRelease {
         guard matches.count == 1, let row = matches.first else { return nil }
         let path = row.str("posterPath").isEmpty ? row.str("poster") : row.str("posterPath")
         guard path.hasPrefix("/") || path.hasPrefix("https://image.tmdb.org/") else { return nil }
-        return CloudArt(title:row.str("title"),poster:path)
+        let kind = row.str("mediaType").isEmpty ? row.str("type") : row.str("mediaType")
+        return CloudArt(title:row.str("title"),poster:path,mediaType:["TV Shows","tv"].contains(kind) ? "tv" : "movie",mediaID:row.str("id"))
     }
 }
 
 struct CloudArt: Codable {
     let title: String
     let poster: String
+    var mediaType: String? = nil
+    var mediaID: String? = nil
+    var imageKey: String? = nil
     var saved = Date()
 }
 
@@ -111,6 +169,9 @@ actor CloudArtCache {
     let key: String
     let displayName: String
     let release: CloudRelease
+    let seriesID: String?
+    var imageKey: String?
+    var needsArtwork: Bool
     var posterPath: String
     var size: Int64?
     var sizeFailed = false
@@ -137,15 +198,16 @@ actor CloudArtCache {
         let raw = o.str("name")
         let parsed = CloudRelease(raw)
         release = parsed
-        var heading = parsed.title
-        if let range = raw.range(of:#"(?i)(?<![a-z0-9])S\d{1,3}E\d{1,4}(?!\d)"#,options:.regularExpression) {
-            let base = String(raw[..<range.lowerBound]).replacingOccurrences(of:#"[._\s]+"#,with:" ",options:.regularExpression)
-                .trimmingCharacters(in:.whitespaces.union(CharacterSet(charactersIn:"-")))
-            series = base.isEmpty ? nil : base
-            episode = String(raw[range]).uppercased()
-        } else { series = nil; episode = nil }
-        if let cached, !cached.title.isEmpty { heading = cached.title }
+        let heading = cached.flatMap { $0.title.isEmpty ? nil : $0.title } ?? parsed.title
         displayName = heading
+        imageKey = cached?.imageKey
+        needsArtwork = cached?.mediaType == nil || cached?.poster.isEmpty != false
+        let tv = cached?.mediaType == "tv"
+        let identified = tv && (Int(cached?.mediaID ?? "") ?? 0) > 0
+        seriesID = identified ? cached?.mediaID : nil
+        let hasPrefix = parsed.part?.prefix.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty == false
+        series = cached?.mediaType != "movie" && (identified || hasPrefix) ? heading : nil
+        episode = cached?.mediaType == "movie" ? nil : parsed.part?.label
     }
 
     var deleteBody: Object? {
@@ -170,17 +232,76 @@ struct CloudGroup: Identifiable {
         guard sizes.count == files.count else { return "Calculating size…" }
         return ByteCountFormatter.string(fromByteCount:sizes.reduce(0,+),countStyle:.file)
     }
-    static func collect(_ rows:[CloudFile]) -> [CloudGroup] {
+    var sorted:[CloudFile] {
+        files.sorted { a,b in
+            let l = a.release.part, r = b.release.part
+            let left = (l?.season ?? Int.max,l?.rank ?? 3,l?.number ?? 0,l?.last ?? 0)
+            let right = (r?.season ?? Int.max,r?.rank ?? 3,r?.number ?? 0,r?.last ?? 0)
+            return left == right ? a.name.localizedStandardCompare(b.name) == .orderedAscending : left < right
+        }
+    }
+    struct Section: Identifiable {
+        let id:Int
+        var rows:[CloudFile]
+    }
+    var sections:[Section] {
+        var result = [Section]()
+        for item in sorted {
+            let n = item.release.part?.season ?? Int.max
+            if result.last?.id == n {
+                result[result.count - 1].rows.append(item)
+            } else {
+                result.append(Section(id:n,rows:[item]))
+            }
+        }
+        return result
+    }
+
+    var summary:String {
+        let parts = files.compactMap { $0.release.part }
+        if parts.count == files.count && parts.allSatisfy({ $0.number != nil }) {
+            return "\(files.count) episodes"
+        }
+        if parts.count == files.count && parts.allSatisfy({ $0.number == nil && $0.season == $0.last && $0.season != Int.max }) {
+            let count = Set(parts.map(\.season)).count
+            if count == files.count { return "\(count) seasons" }
+        }
+        return "\(files.count) items"
+    }
+    static func collect(_ rows:[CloudFile],filter:String = "") -> [CloudGroup] {
         var groups = [CloudGroup]()
         var index = [String:Int]()
+        func norm(_ s:String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
+        var known = [String:Set<String>]()
         for row in rows {
-            let key = row.series.map { "tv:" + $0.lowercased() } ?? "file:" + row.id
+            if let id = row.seriesID {
+                for title in [row.displayName,row.release.title] {
+                    known[norm(title),default:[]].insert(id)
+                }
+            }
+        }
+        for row in rows {
+            var key = "file:" + row.id
+            if let series = row.series, !norm(series).isEmpty {
+                let name = norm(series)
+                let ids = known[name] ?? []
+                if let id = row.seriesID ?? (ids.count == 1 ? ids.first : nil) {
+                    key = "tv:" + id
+                } else {
+                    key = "tv-name:" + name + (ids.count > 1 ? ":" + (row.release.years.first ?? row.id) : "")
+                }
+            }
             if let i = index[key] { groups[i].files.append(row) }
             else {
                 index[key] = groups.count
                 groups.append(CloudGroup(id:key,first:row,files:[row]))
             }
         }
-        return groups
+        guard !filter.isEmpty else { return groups }
+        return groups.filter { group in
+            group.files.contains { row in
+                [row.displayName,row.name,row.release.title,row.episode ?? ""].contains { $0.localizedCaseInsensitiveContains(filter) }
+            }
+        }
     }
 }

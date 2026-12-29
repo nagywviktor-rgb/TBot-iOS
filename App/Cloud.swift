@@ -4,22 +4,40 @@ import CoreImage.CIFilterBuiltins
 extension CloudFile {
     @MainActor private static var fetching = 0
 
-    func findArtwork() async -> CloudArt? {
-        var params = ["name":name,"item":id,"cloud":provider.rawValue]
-        if folder { params["folder"] = id }
+    @MainActor private static var artworkRequests = 0
+
+    @MainActor func findArtwork() async -> CloudArt? {
+        while Self.artworkRequests >= 3 {
+            do { try await Task.sleep(for:.milliseconds(150)) } catch { return nil }
+        }
+        guard !Task.isCancelled else { return nil }
+        Self.artworkRequests += 1
+        defer { Self.artworkRequests -= 1 }
+        var params = ["name":name,"cloud":provider.rawValue]
+        if provider == .yun {
+            params["item"] = id
+            if folder { params["folder"] = id }
+        }
         if !hash.isEmpty { params["hash"] = hash }
-        let result = try? await Engine.call("/api/115/poster",params)
-        if let result, !artURL(result.str("posterPath")).isEmpty {
-            return CloudArt(title:result.str("title"),poster:result.str("posterPath"))
+        var partial:CloudArt?
+        for attempt in 0..<3 {
+            if attempt > 0 {
+                do { try await Task.sleep(for:.seconds(attempt)) } catch { return nil }
+            }
+            guard !Task.isCancelled else { return nil }
+            guard let result = try? await Engine.call("/api/115/poster",params) else { continue }
+            let path = result.str("posterPath")
+            let art = CloudArt(title:result.str("title"),poster:path,
+                               mediaType:result.str("mediaType"),mediaID:result.str("id"),
+                               imageKey:result["cloudPosterKey"] as? String)
+            if !artURL(path).isEmpty { return art }
+            if !art.title.isEmpty { partial = art }
+            if result["retryable"] as? Bool != true { break }
         }
-        // Only send a parsed media title to the existing suggestions service.
+        if let partial { return partial }
         if !Task.isCancelled, release.title != name, release.tv || !release.years.isEmpty,
-           let rows = try? await Engine.call("/api/suggestions",["q":release.title,"envelope":"1"]),
-           let match = release.fallback(rows.rows("results")) {
-            return match
-        }
-        if let result, !result.str("title").isEmpty {
-            return CloudArt(title:result.str("title"),poster:"")
+           let rows = try? await Engine.call("/api/suggestions",["q":release.title,"envelope":"1"]) {
+            return release.fallback(rows.rows("results"))
         }
         return nil
     }
@@ -55,7 +73,7 @@ struct Cloud: View {
 
     private var groups: [CloudGroup] {
         let term = filter.trimmingCharacters(in:.whitespacesAndNewlines)
-        return CloudGroup.collect(items.filter { term.isEmpty || $0.displayName.localizedCaseInsensitiveContains(term) || $0.name.localizedCaseInsensitiveContains(term) || $0.series?.localizedCaseInsensitiveContains(term) == true })
+        return CloudGroup.collect(items,filter:term)
     }
 
     var body: some View {
@@ -155,17 +173,54 @@ struct Cloud: View {
     }
 }
 
+private struct CloudThumbnail: View {
+    let file: CloudFile
+    @State private var cached: UIImage?
+    @State private var checkedKey: String?
+    private var placeholder: some View {
+        Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary)
+    }
+    var body: some View {
+        Group {
+            if let cached, let key = file.imageKey, checkedKey == key {
+                Image(uiImage:cached).resizable().scaledToFill()
+            } else if file.posterPath.isEmpty || checkedKey != file.imageKey {
+                placeholder
+            } else {
+                AsyncImage(url:URL(string:artURL(file.posterPath,size:"w342"))) { phase in
+                    if let image = phase.image { image.resizable().scaledToFill() }
+                    else if phase.error != nil, file.posterPath.hasPrefix("/") {
+                        AsyncImage(url:URL(string:artURL(file.posterPath,size:"w185"))) { retry in
+                            if let image = retry.image { image.resizable().scaledToFill() }
+                            else { placeholder }
+                        }
+                    } else { placeholder }
+                }
+            }
+        }
+        .task(id:file.imageKey) {
+            let key = file.imageKey
+            guard key != checkedKey else { return }
+            var loaded:UIImage?
+            if let key, let result = try? await Engine.call("/api/115/poster-image",["key":key]),
+               let data = Data(base64Encoded:result.str("image")) {
+                loaded = UIImage(data:data)
+            }
+            guard !Task.isCancelled else { return }
+            cached = loaded
+            checkedKey = key
+        }
+    }
+}
+
 private struct CloudCard: View {
     let group: CloudGroup
     @Binding var info: CloudFile?
     @State private var expanded = false
     private var file: CloudFile { group.first }
-    private var placeholder: some View {
-        Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary)
-    }
     private var multiple: Bool { group.files.count > 1 }
-    private var sorted: [CloudFile] {
-        group.files.sorted { ($0.episode ?? "").localizedStandardCompare($1.episode ?? "") == .orderedAscending }
+    private var artwork: CloudFile {
+        group.files.first { $0.imageKey != nil } ?? group.files.first { !$0.posterPath.isEmpty } ?? file
     }
     var body: some View {
         VStack(spacing:12) {
@@ -173,24 +228,15 @@ private struct CloudCard: View {
                 if multiple { withAnimation { expanded.toggle() } } else { info = file }
             } label: {
                 HStack(spacing:14) {
-                    AsyncImage(url:file.posterPath.isEmpty ? nil : URL(string:artURL(file.posterPath,size:"w185"))) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() }
-                        else if phase.error != nil, file.posterPath.hasPrefix("/") {
-                            AsyncImage(url:URL(string:artURL(file.posterPath,size:"w342"))) { retry in
-                                if let image = retry.image { image.resizable().scaledToFill() }
-                                else { placeholder }
-                            }
-                        } else { placeholder }
-                    }.frame(width:76,height:112).background(.quaternary).clipShape(.rect(cornerRadius:12))
+                    CloudThumbnail(file:artwork)
+                        .frame(width:76,height:112).background(.quaternary).clipShape(.rect(cornerRadius:12))
                     VStack(alignment:.leading,spacing:7) {
                         Text(file.displayName).font(.headline).lineLimit(3)
                         Text(group.bytes).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                        if let ep = file.episode {
-                            Text(multiple ? "\(sorted.first?.episode ?? ep) – \(sorted.last?.episode ?? ep)" : ep)
-                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
                         if multiple {
-                            Label("\(group.files.count) items",systemImage:"rectangle.stack").font(.subheadline).foregroundStyle(.tint)
+                            Label(group.summary,systemImage:"rectangle.stack").font(.subheadline).foregroundStyle(.tint)
+                        } else if let ep = file.episode {
+                            Text(ep).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     Image(systemName:multiple && expanded ? "chevron.down" : "chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
@@ -198,20 +244,20 @@ private struct CloudCard: View {
             }.buttonStyle(.plain)
             .contextMenu {
                 if multiple {
-                    Button(expanded ? "Collapse" : "Show Episodes",systemImage:"rectangle.stack") { withAnimation { expanded.toggle() } }
+                    Button(expanded ? "Collapse" : "Show " + group.summary,systemImage:"rectangle.stack") { withAnimation { expanded.toggle() } }
                 } else { fileMenu(file) }
             }
             if expanded && multiple {
-                ForEach(sorted) { row in
+                let sections = group.sections
+                ForEach(sections) { section in
                     Divider()
-                    Button { info = row } label: {
-                        HStack {
-                            Text(row.episode ?? "").font(.caption.bold().monospacedDigit())
-                            Text(row.name).lineLimit(2).font(.caption)
-                            Spacer()
-                            Text(row.bytes).font(.caption).foregroundStyle(.secondary)
-                        }.frame(minHeight:44).contentShape(Rectangle())
-                    }.buttonStyle(.plain).contextMenu { fileMenu(row) }
+                    if section.rows.count > 1 && section.id != Int.max && sections.count > 1 {
+                        DisclosureGroup("Season \(section.id)") {
+                            ForEach(section.rows) { row in itemButton(row) }
+                        }.font(.subheadline.bold())
+                    } else {
+                        ForEach(section.rows) { row in itemButton(row) }
+                    }
                 }
             }
         }
@@ -224,14 +270,32 @@ private struct CloudCard: View {
                 await row.fetchSize()
             }
         }
-        .task(id:ObjectIdentifier(file)) {
-            let item = file
-            guard item.posterPath.isEmpty else { return }
+        .task(id:group.files.map { ObjectIdentifier($0) }) {
             do { try await Task.sleep(for:.milliseconds(220)) } catch { return }
-            guard let art = await item.findArtwork(), !Task.isCancelled else { return }
-            item.posterPath = art.poster
-            await CloudArtCache.shared.store(art,for:item.key)
+            for item in group.files where item.needsArtwork {
+                guard !Task.isCancelled else { return }
+                if let art = await item.findArtwork(), !Task.isCancelled {
+                    if !art.poster.isEmpty || item.posterPath.isEmpty {
+                        item.needsArtwork = art.poster.isEmpty
+                        item.imageKey = art.imageKey
+                        item.posterPath = art.poster
+                        await CloudArtCache.shared.store(art,for:item.key)
+                    }
+                }
+            }
         }
+    }
+    private func itemButton(_ row:CloudFile) -> some View {
+        Button { info = row } label: {
+            HStack {
+                VStack(alignment:.leading,spacing:4) {
+                    if let label = row.episode { Text(label).font(.subheadline.bold().monospacedDigit()) }
+                    Text(row.name).lineLimit(2).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(row.bytes).font(.caption).foregroundStyle(.secondary)
+            }.frame(minHeight:44).contentShape(Rectangle())
+        }.buttonStyle(.plain).contextMenu { fileMenu(row) }
     }
     @ViewBuilder private func fileMenu(_ row:CloudFile) -> some View {
         Button(row.folder ? "Folder Info" : "File Info",systemImage:"info.circle") { info = row }

@@ -185,7 +185,7 @@ struct Results: View {
                 }
             }
             .tbotSheet(item:$selected) { release in
-                SaveRelease(release:release) {
+                SaveRelease(release:release,title:title) {
                     snapshot.savedIDs.insert(release.id)
                     if !running { library.searches[key] = snapshot }
                 }
@@ -302,6 +302,7 @@ struct Results: View {
 
 struct SaveRelease: View {
     let release: Release
+    let title: Title
     let onSaved: () -> Void
     @State private var link = ""
     @State private var message = ""
@@ -352,7 +353,18 @@ struct SaveRelease: View {
             let auth = try await Engine.call(p.base+"auth-status")
             let session = auth.str("session")
             guard !session.isEmpty else { throw Failure("Sign in to Cloud first.") }
-            try await Engine.call(p.base+"offline-add",post:["cloudSession":session,"magnet":link,"title":release.name,"operationId":UUID().uuidString])
+            var body:Object = ["cloudSession":session,"magnet":link,"title":release.name,"operationId":UUID().uuidString]
+            if let id = title.tmdbID, id > 0 {
+                var identity:Object = ["title":title.name,"mediaType":title.media,"tmdbId":id]
+                if let year = Int(title.year) { identity["year"] = year }
+                if let url = URL(string:title.poster), url.host == "image.tmdb.org", !url.lastPathComponent.isEmpty {
+                    identity["posterPath"] = "/" + url.lastPathComponent
+                }
+                body["searchIdentity"] = identity
+            } else if title.id == "query" {
+                body["searchQuery"] = title.name
+            }
+            try await Engine.call(p.base+"offline-add",post:body)
             saved = true
             onSaved()
             message = "Sent to \(p.name)."
