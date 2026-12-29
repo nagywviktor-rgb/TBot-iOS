@@ -11,6 +11,13 @@ struct PresentationTests {
         precondition(TitleSearchPhase(active:true,term:"",displayedTerm:"Sh") == .blank)
         precondition(TitleSearchPhase(active:false,term:"",displayedTerm:"Sh") == .home)
 
+        let filename = "示例.Movie_Title.2160p.Blu-Ray.mkv"
+        let release = Release(["id":"sample","title":filename,"size_bytes":156_590_000_000 as Int64])
+        precondition(!release.inlineSize.contains(" ") && release.inlineSize != "Size\u{00a0}unknown")
+        precondition(release.wrappingName.contains(".\u{200b}Movie_\u{200b}Title"))
+        precondition(release.wrappingName.replacingOccurrences(of:"\u{200b}",with:"") == filename)
+        precondition(release.name == filename)
+        precondition(Release([:]).inlineSize == "Size\u{00a0}unknown")
         var rows = [Object]()
         for n in 1...25 {
             rows.append(["id":"\(n)", "title":"Example \(n)", "less_certain":n.isMultiple(of:2)])
@@ -59,7 +66,9 @@ struct PresentationTests {
         let key = SourceKey(id:"movie:1",name:"Example",sources:["A","B"])
         var cache = [key:SourceSnapshot(groups:groups)]
         cache[key]?.recommendedPage.extend()
+        cache[key]?.savedIDs.insert("1")
         let reopened = cache[SourceKey(id:"movie:1",name:"Example",sources:["B","A"])]
+        precondition(reopened?.savedIDs == Set(["1"]))
         precondition(reopened?.recommendedPage.limit == 20 && reopened?.groups.recommended.count == 13)
         precondition(cache[SourceKey(id:"tv:1",name:"Example",sources:["A","B"])] == nil)
         precondition(cache[SourceKey(id:"movie:1",name:"Example",sources:["A"])] == nil)

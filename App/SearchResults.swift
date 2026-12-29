@@ -41,6 +41,20 @@ struct Release: Identifiable {
     var formattedSize: String {
         size > 0 ? ByteCountFormatter.string(fromByteCount:size,countStyle:.file) : "Size unknown"
     }
+
+    var inlineSize: String {
+        formattedSize.replacingOccurrences(of:" ",with:"\u{00a0}")
+    }
+
+    // Allow long release names to wrap at punctuation without changing the copied or saved name.
+    var wrappingName: String {
+        var text = ""
+        for character in name {
+            text.append(character)
+            if character == "." || character == "_" || character == "-" { text.append("\u{200b}") }
+        }
+        return text
+    }
 }
 
 struct ReleaseGroups {
@@ -228,6 +242,7 @@ struct SourceKey: Hashable {
 
 struct SourceSnapshot {
     var groups = ReleaseGroups()
+    var savedIDs = Set<String>()
     var status = [String:SourceReport]()
     var isEmpty:Bool { groups.recommended.isEmpty && groups.uncertain.isEmpty }
     var hasResponse:Bool { status.values.contains { $0.state == .complete || $0.state == .empty } }

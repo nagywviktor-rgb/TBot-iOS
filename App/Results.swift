@@ -14,33 +14,66 @@ private extension SourceState {
     }
 }
 
+private struct ReleaseRow: View {
+    let release: Release
+    let saved: Bool
+    let open: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let size = Text(verbatim:release.inlineSize).font(.callout.bold().monospacedDigit())
+        let name = Text(verbatim:release.wrappingName).font(.callout).foregroundColor(.primary.opacity(0.84))
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment:.leading,spacing:8))
+            : AnyLayout(HStackLayout(alignment:.center,spacing:12))
+        layout {
+            Text("\(size)\u{2002}\(name)")
+                .lineSpacing(2)
+                .fixedSize(horizontal:false,vertical:true)
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .accessibilityLabel(Text(verbatim:release.formattedSize + ", " + release.name))
+            Button(action:open) {
+                Group {
+                    if saved {
+                        HStack(spacing:3) {
+                            Image(systemName:"checkmark")
+                            Text("Saved")
+                        }.font(.footnote.weight(.semibold)).foregroundStyle(.green)
+                    } else {
+                        Text("Save").font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.blue)
+                            .frame(minWidth:63,minHeight:34)
+                            .background(Color.blue.opacity(0.11),in:Capsule())
+                    }
+                }
+                .frame(minWidth:63,minHeight:44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).fixedSize()
+            .accessibilityLabel(saved ? "Saved, view options for \(release.name)" : "Save \(release.name)")
+        }
+        .listRowInsets(EdgeInsets(top:15,leading:16,bottom:15,trailing:16))
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
+        .listRowSeparatorTint(Color(uiColor:.separator))
+        .contextMenu {
+            Button("Save to Cloud",systemImage:"icloud.and.arrow.down",action:open)
+            Button("Copy Release Name",systemImage:"doc.on.doc") { UIPasteboard.general.string = release.name }
+        }
+    }
+}
+
 private struct ReleaseSection: View {
     let heading: String
     let rows: [Release]
+    let savedIDs: Set<String>
     @Binding var page: ReleasePage
     @Binding var selected: Release?
-    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         Section {
             ForEach(rows.prefix(page.limit)) { row in
-                let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment:.leading)) : AnyLayout(HStackLayout(alignment:.center,spacing:12))
-                layout {
-                    VStack(alignment:.leading,spacing:6) {
-                        Text(verbatim:row.name).bold().fixedSize(horizontal:false,vertical:true)
-                        Text(row.formattedSize).monospacedDigit()
-                    }
-                    .font(.subheadline).foregroundStyle(.primary)
-                    .frame(maxWidth:.infinity,alignment:.leading)
-                    Button("Save") { selected = row }
-                        .buttonStyle(.bordered).buttonBorderShape(.capsule)
-                        .fixedSize().accessibilityLabel("Save \(row.name)")
-                }
-                .padding(.vertical,4)
-                .contextMenu {
-                    Button("Save to Cloud",systemImage:"icloud.and.arrow.down") { selected = row }
-                    Button("Copy Release Name",systemImage:"doc.on.doc") { UIPasteboard.general.string = row.name }
-                }
+                ReleaseRow(release:row,saved:savedIDs.contains(row.id)) { selected = row }
             }
             if rows.count > page.limit || page.limit > ReleasePage.step {
                 HStack {
@@ -130,10 +163,10 @@ struct Results: View {
                 }
                 if !snapshot.error.isEmpty { Text(snapshot.error).foregroundStyle(.secondary) }
                 if !snapshot.groups.recommended.isEmpty {
-                    ReleaseSection(heading:"Recommended",rows:snapshot.groups.recommended,page:$snapshot.recommendedPage,selected:$selected)
+                    ReleaseSection(heading:"Recommended",rows:snapshot.groups.recommended,savedIDs:snapshot.savedIDs,page:$snapshot.recommendedPage,selected:$selected)
                 }
                 if !snapshot.groups.uncertain.isEmpty {
-                    ReleaseSection(heading:"Less Certain",rows:snapshot.groups.uncertain,page:$snapshot.uncertainPage,selected:$selected)
+                    ReleaseSection(heading:"Less Certain",rows:snapshot.groups.uncertain,savedIDs:snapshot.savedIDs,page:$snapshot.uncertainPage,selected:$selected)
                 }
                 if !running && snapshot.isEmpty && snapshot.error.isEmpty {
                     Text(snapshot.hasResponse ? "No matching releases. Try a shorter title." : "No results available. Check Source Status.")
@@ -152,7 +185,12 @@ struct Results: View {
                     }.disabled(running)
                 }
             }
-            .tbotSheet(item:$selected) { SaveRelease(release:$0) }
+            .tbotSheet(item:$selected) { release in
+                SaveRelease(release:release) {
+                    snapshot.savedIDs.insert(release.id)
+                    if !running { library.searches[key] = snapshot }
+                }
+            }
             .tbotSheet(item:$recovery,onDismiss:resumeRetry) { item in
                 switch item {
                 case .website(let site):
@@ -265,6 +303,7 @@ struct Results: View {
 
 struct SaveRelease: View {
     let release: Release
+    let onSaved: () -> Void
     @State private var link = ""
     @State private var message = ""
     @State private var busy = false
@@ -316,6 +355,7 @@ struct SaveRelease: View {
             guard !session.isEmpty else { throw Failure("Sign in to Cloud first.") }
             try await Engine.call(p.base+"offline-add",post:["cloudSession":session,"magnet":link,"title":release.name,"operationId":UUID().uuidString])
             saved = true
+            onSaved()
             message = "Sent to \(p.name)."
         } catch { message = error.localizedDescription }
     }
