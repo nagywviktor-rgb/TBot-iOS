@@ -59,7 +59,7 @@ struct Home: View {
     @State private var settings = false
     @State private var query = ""
     @State private var matches = [Title]()
-    @State private var searching = false
+    @State private var searchPresented = false
     @State private var likedOnly = false
     @State private var selected: Title?
     @State private var sources: Title?
@@ -67,16 +67,37 @@ struct Home: View {
     @State private var displayedTerm = ""
     @Environment(\.dynamicTypeSize) private var typeSize
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private var phase: TitleSearchPhase {
+        TitleSearchPhase(active:searchPresented || editing,term:term,displayedTerm:displayedTerm)
+    }
     private var titles: [Title] { likedOnly ? library.likes : library.feed }
 
     var body: some View {
         NavigationStack {
             // Keep the toolbar and its search field mounted when the content changes.
-            ZStack(alignment:.top) {
-                if term.isEmpty { grid } else { results }
+            ZStack {
+                // Leave Home mounted at its scroll position, out of sight and out of reach.
+                grid.opacity(phase == .home ? 1 : 0)
+                    .allowsHitTesting(phase == .home)
+                    .accessibilityHidden(phase != .home)
+                    .animation(nil,value:phase)
+                switch phase {
+                case .home, .blank:
+                    EmptyView()
+                case .loading:
+                    ProgressView {
+                        Text("Searching…").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .progressViewStyle(.circular)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.center)
+                    .transition(.identity)
+                case .results:
+                    results.transition(.identity)
+                }
             }
             .frame(maxWidth:.infinity,maxHeight:.infinity)
-            .searchable(text:$query,prompt:"Search titles")
+            .background(Color(uiColor:.systemBackground))
+            .searchable(text:$query,isPresented:$searchPresented,prompt:"Search titles")
             .searchFocused($editing)
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar(.visible,for:.bottomBar)
@@ -84,6 +105,7 @@ struct Home: View {
                 ToolbarItem(placement:.topBarLeading) {
                     Button(likedOnly ? "Home" : "Likes",systemImage:likedOnly ? "house" : "heart") {
                         editing = false
+                        searchPresented = false
                         query = ""
                         likedOnly.toggle()
                     }
@@ -106,7 +128,13 @@ struct Home: View {
             .task(id:term) { [text = term] in await search(text) }
         }
     }
-    private var screenTitle: String { term.isEmpty ? (likedOnly ? "Likes" : "TBot") : "Search" }
+    private var screenTitle: String {
+        switch phase {
+        case .home: return likedOnly ? "Likes" : "TBot"
+        case .blank: return ""
+        case .loading, .results: return "Search"
+        }
+    }
     private var grid: some View {
         ScrollView {
             LazyVGrid(columns:[GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15,alignment:.topLeading)],alignment:.leading,spacing:22) {
@@ -153,8 +181,7 @@ struct Home: View {
     }
     private var results: some View {
         List {
-            if searching { ProgressView("Finding titles…") }
-            if !searching && matches.isEmpty { Text("No matching titles").foregroundStyle(.secondary) }
+            if matches.isEmpty { Text("No matching titles").foregroundStyle(.secondary) }
             ForEach(matches) { t in
                 titleButton(t) {
                     HStack(spacing:12) {
@@ -203,17 +230,17 @@ struct Home: View {
     }
     private func search(_ text:String) async {
         guard !Task.isCancelled, term == text else { return }
-        guard searching || text != displayedTerm else { return }
-        displayedTerm = ""
-        matches = []
-        searching = !text.isEmpty
-        guard !text.isEmpty else { return }
+        guard text != displayedTerm else { return }
+        guard !text.isEmpty else {
+            displayedTerm = ""
+            matches = []
+            return
+        }
         do { try await Task.sleep(for:.milliseconds(300)) } catch { return }
         let rows = await Catalog.matches(text)
         guard !Task.isCancelled, term == text else { return }
-        displayedTerm = text
         matches = rows
-        searching = false
+        displayedTerm = text
     }
 }
 

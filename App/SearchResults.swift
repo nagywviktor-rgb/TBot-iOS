@@ -13,6 +13,18 @@ extension Dictionary where Key == String, Value == Any {
     }
 }
 
+enum TitleSearchPhase: Equatable {
+    case home, blank, loading, results
+
+    init(active:Bool, term:String, displayedTerm:String) {
+        if term.isEmpty {
+            self = active ? .blank : .home
+        } else {
+            self = term == displayedTerm ? .results : .loading
+        }
+    }
+}
+
 struct Release: Identifiable {
     let id: String
     let name: String

@@ -3,6 +3,14 @@ import Foundation
 @main
 struct PresentationTests {
     static func main() {
+        precondition(TitleSearchPhase(active:false,term:"",displayedTerm:"") == .home)
+        precondition(TitleSearchPhase(active:true,term:"",displayedTerm:"") == .blank)
+        precondition(TitleSearchPhase(active:true,term:"S",displayedTerm:"") == .loading)
+        precondition(TitleSearchPhase(active:true,term:"Sh",displayedTerm:"S") == .loading)
+        precondition(TitleSearchPhase(active:false,term:"Sh",displayedTerm:"Sh") == .results)
+        precondition(TitleSearchPhase(active:true,term:"",displayedTerm:"Sh") == .blank)
+        precondition(TitleSearchPhase(active:false,term:"",displayedTerm:"Sh") == .home)
+
         var rows = [Object]()
         for n in 1...25 {
             rows.append(["id":"\(n)", "title":"Example \(n)", "less_certain":n.isMultiple(of:2)])
