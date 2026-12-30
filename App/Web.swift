@@ -406,7 +406,7 @@ struct SeedVerificationView: UIViewRepresentable {
         // Leave room for the bridge to report a challenge before its 22s / 16s deadlines.
         let budget = slowListing ? 21 : (seedSearch ? 15 : 11)
         var request = URLRequest(url:url,timeoutInterval:slowListing ? 18 : (seedSearch ? 14 : 10))
-        if seedSearch { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        if seedSearch || mode == "torrentela" { request.cachePolicy = .reloadIgnoringLocalCacheData }
         view.load(request)
         Task { [weak self] in
             try? await Task.sleep(for:.seconds(budget))
@@ -525,7 +525,7 @@ struct SeedVerificationView: UIViewRepresentable {
         navigationFailed(error)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if seedSearch { finish("",failure:NSURLErrorNetworkConnectionLost) }
+        if seedSearch || mode == "torrentela" { finish("",failure:NSURLErrorNetworkConnectionLost) }
     }
     private func navigationFailed(_ error:Error) {
         let code = (error as NSError).code

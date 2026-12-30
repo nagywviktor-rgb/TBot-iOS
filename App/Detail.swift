@@ -12,7 +12,6 @@ struct Detail: View {
     @State private var progress: CGFloat = 0
     @State private var startFrame: CGRect?
     @State private var drag = CGSize.zero
-    @GestureState private var dragging = false
     @State private var closing = false
     @State private var backdrop: Image?
     @State private var showStatus = false
@@ -40,18 +39,22 @@ struct Detail: View {
                     .onTapGesture { close() }
                 page
                     .frame(width:card.width,height:card.height)
+                    .background(Color(uiColor:.systemBackground))
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
                                          reduceMotion:reduceMotion,progress:progress))
                     .scaleEffect(1 - fraction * 0.32)
                     .offset(x:left + drag.width,y:top + drag.height)
-                    .simultaneousGesture(dismissGesture(card))
             }
             .frame(width:bounds.width,height:bounds.height,alignment:.topLeading)
+            .contentShape(Rectangle())
+            .gesture(DetailSwipe(width:card.width) { delta in
+                guard !closing, !reduceMotion else { return }
+                drag = CGSize(width:max(0,delta.x),height:delta.y * 0.2)
+            } finished: { dismiss in
+                if dismiss { close() } else { cancelDrag() }
+            })
         }
         .accessibilityAction(.escape) { close() }
-        .onChange(of:dragging) { _,active in
-            if !active && !closing && drag != .zero { cancelDrag() }
-        }
         .onAppear {
             guard progress == 0, !closing else { return }
             // Keyboard dismissal can move a search row while the card is opening.
@@ -60,25 +63,6 @@ struct Detail: View {
         }
         .tbotSheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
         .task(id:attempt) { await load() }
-    }
-
-    private func dismissGesture(_ card:CGRect) -> some Gesture {
-        DragGesture(minimumDistance:8,coordinateSpace:.global)
-            .updating($dragging) { _,active,_ in active = true }
-            .onChanged { value in
-                let delta = value.translation
-                guard !closing, !reduceMotion, value.startLocation.x < card.minX + 26,
-                      drag != .zero || delta.width > abs(delta.height) * 2 else { return }
-                drag = CGSize(width:max(0,delta.width),height:delta.height * 0.25)
-            }
-            .onEnded { value in
-                let delta = value.translation
-                guard value.startLocation.x < card.minX + 26, delta.width > abs(delta.height),
-                      delta.width > card.width * 0.26 ||
-                      (delta.width > 32 && value.predictedEndTranslation.width > card.width * 0.48)
-                else { cancelDrag(); return }
-                close()
-            }
     }
 
     private func cancelDrag() {
@@ -126,6 +110,7 @@ struct Detail: View {
                 if !cast.isEmpty { credits }
             }.padding(.bottom,20)
         }
+        .scrollClipDisabled() // The outer card owns the only crop, including during zoom.
         .scrollIndicators(.hidden)
         .safeAreaInset(edge:.bottom,spacing:0) { actions }
         .overlay(alignment:.top) {
@@ -137,7 +122,6 @@ struct Detail: View {
             .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
             .controlSize(.large).padding(12)
         }
-        .background(Color(uiColor:.systemBackground))
     }
 
     private var header: some View {
@@ -145,6 +129,7 @@ struct Detail: View {
                    transaction:Transaction(animation:reduceMotion ? nil : Motion.artwork)) { phase in
             if let image = phase.image {
                 image.resizable().scaledToFit()
+                    .scaleEffect(1.005) // Cover fractional pixels at the top and sides.
                     .transition(.opacity)
                     .onAppear { withAnimation(reduceMotion ? nil : Motion.artwork) { backdrop = image } }
             } else {
@@ -206,7 +191,7 @@ struct Detail: View {
                             AsyncImage(url:URL(string:artURL(person.str("profilePath"),size:"w185"))) { phase in
                                 if let image = phase.image { image.resizable().scaledToFill() }
                                 else { Image(systemName:"person.fill").font(.title).foregroundStyle(.secondary) }
-                            }.frame(width:74,height:74).background(.quaternary,in:Circle()).clipShape(Circle())
+                            }.frame(width:74,height:74).background(.quaternary).clippedSurface(Circle())
                             Text(person.str("name")).font(.caption.bold())
                             Text(person.str("character")).font(.caption2).foregroundStyle(.secondary)
                         }.multilineTextAlignment(.center).lineLimit(2).frame(width:92)

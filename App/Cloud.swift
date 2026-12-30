@@ -412,7 +412,7 @@ private struct PosterPicker: View {
                     HStack(spacing:12) {
                         AsyncImage(url:URL(string:title.poster)) { image in image.resizable().scaledToFill() }
                             placeholder: { Color.secondary.opacity(0.1) }
-                            .frame(width:58,height:87).clipShape(.rect(cornerRadius:8))
+                            .frame(width:58,height:87).clippedSurface(.rect(cornerRadius:8))
                         VStack(alignment:.leading,spacing:4) {
                             Text(title.name).font(.headline)
                             Text(title.caption).font(.subheadline).foregroundStyle(.secondary)
@@ -460,7 +460,7 @@ private struct CloudCard: View {
             } label: {
                 HStack(spacing:14) {
                     CloudThumbnail(file:artwork)
-                        .frame(width:76,height:112).background(.quaternary).clipShape(.rect(cornerRadius:12))
+                        .frame(width:76,height:112).background(.quaternary).clippedSurface(.rect(cornerRadius:12))
                     VStack(alignment:.leading,spacing:7) {
                         Text(file.displayName).font(.headline).lineLimit(3)
                         Text(group.bytes).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)

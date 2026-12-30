@@ -2,7 +2,16 @@ import Foundation
 
 @main
 struct PresentationTests {
-    static func main() {
+    @MainActor static func main() {
+        precondition(DetailSwipePolicy.starts(CGPoint(x:12,y:-5)))
+        precondition(!DetailSwipePolicy.starts(CGPoint(x:-20,y:0)))
+        precondition(!DetailSwipePolicy.starts(CGPoint(x:6,y:19)))
+        precondition(DetailSwipePolicy.completes(CGPoint(x:80,y:15),velocity:0,width:390))
+        precondition(DetailSwipePolicy.completes(CGPoint(x:25,y:2),velocity:600,width:390))
+        precondition(!DetailSwipePolicy.completes(CGPoint(x:15,y:1),velocity:700,width:390))
+        precondition(!DetailSwipePolicy.completes(CGPoint(x:120,y:8),velocity:-250,width:390))
+        precondition(!DetailSwipePolicy.completes(CGPoint(x:100,y:170),velocity:500,width:390))
+        checkDetailRendering()
         precondition(CloudControls().capacity == .checking)
         precondition(CloudCapacity(nil) == .unavailable)
         for (remaining,total) in [(20,10),(-1,10),(0,0)] {

@@ -47,7 +47,7 @@ private struct Art: View {
                     Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary)
                 }
             }
-        }.clipShape(.rect(cornerRadius:radius)).accessibilityLabel(title.name)
+        }.clippedSurface(.rect(cornerRadius:radius)).accessibilityLabel(title.name)
         .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { rect in
             origin.rect = rect
             origin.radius = radius
@@ -357,7 +357,6 @@ struct Home: View {
                     VStack(alignment:.leading,spacing:3) {
                         Art(title:t,origin:origin,radius:16)
                             .aspectRatio(2.0/3,contentMode:.fit)
-                            .overlay { RoundedRectangle(cornerRadius:16).stroke(.primary.opacity(0.08),lineWidth:1) }
                             .overlay(alignment:.topTrailing) {
                                 if library.liked(t) {
                                     Image(systemName:"heart.fill").foregroundStyle(.pink).padding(7).background(.thinMaterial,in:Circle()).padding(8)

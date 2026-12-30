@@ -295,9 +295,12 @@ impl HtmlGet {
     pub async fn get(&self, url: &str) -> CrawlResult<String> {
         let html = if self.torrentela && crate::web::uses_session("Torrentela") {
             cancellation(self.signal.as_ref())?;
-            let html = crate::web::render(url, 23_000, "torrentela")
-                .await
-                .map_err(CrawlError::new)?;
+            let html = crate::engine::search::task::guarded(self.signal.as_ref(), async {
+                crate::web::torrentela_page(url)
+                    .await
+                    .map_err(CrawlError::new)
+            })
+            .await?;
             cancellation(self.signal.as_ref())?;
             if super::runtime::is_challenge(&html) {
                 return Err(

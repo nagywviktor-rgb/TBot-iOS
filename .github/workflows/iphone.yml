@@ -39,7 +39,9 @@ jobs:
           xcrun --sdk iphoneos swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -import-objc-header App/Engine.h App/*.swift
       - name: Test presentation logic with offline fixtures
         run: |
-          MACOSX_DEPLOYMENT_TARGET=14.0 xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library App/SearchResults.swift App/CloudModels.swift App/MiniAccount.swift Tests/PresentationTests.swift -o "$RUNNER_TEMP/presentation-tests"
+          MACOSX_DEPLOYMENT_TARGET=14.0 xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library \
+            App/SearchResults.swift App/CloudModels.swift App/MiniAccount.swift App/DetailSwipe.swift App/DetailTransition.swift \
+            Tests/PresentationTests.swift Tests/DetailRendering.swift -o "$RUNNER_TEMP/presentation-tests"
           "$RUNNER_TEMP/presentation-tests"
       - uses: actions/cache/restore@v4
         id: cargo

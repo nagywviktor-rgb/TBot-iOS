@@ -295,7 +295,7 @@ pub async fn parse_torrentela_page(html: &str, url: &str) -> CrawlResult<Page> {
         }
         return Ok(page);
     }
-    blocking(move || {
+    let page = blocking(move || {
         let (mut page, meta) = parse_sync(&html, &url)?;
         for (item, (seeds, leeches)) in page.items.iter_mut().zip(meta) {
             let value = shared::call_blocking(
@@ -307,7 +307,10 @@ pub async fn parse_torrentela_page(html: &str, url: &str) -> CrawlResult<Page> {
         }
         Ok(page)
     })
-    .await
+    .await?;
+    // A parsed listing is progress even before filtering or saving any rows.
+    crate::engine::search::task::note_fetch_progress();
+    Ok(page)
 }
 
 fn attach_activity(item: &mut Row, value: Value) {
@@ -353,7 +356,7 @@ fn first_page<'a>(
             Err(err) => {
                 cancellation(opts.signal.as_ref())?;
 
-                if !crate::re!(r"^HTTP (?:400|404|422)$|^unrecognized Torrentela search layout$")
+                if !crate::re!(r"^(?:Website returned )?HTTP (?:400|404|422)$|^unrecognized Torrentela search layout$")
                     .is_match(&err.message)
                 {
                     return Err(err);

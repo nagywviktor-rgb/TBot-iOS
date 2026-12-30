@@ -1,5 +1,13 @@
 import SwiftUI
 
+extension View {
+    // Apply antialiasing once to the finished image. Clipping the backing and
+    // artwork independently lets the backing color leak through curved edges.
+    func clippedSurface<S: Shape>(_ shape: S) -> some View {
+        compositingGroup().clipShape(shape)
+    }
+}
+
 // Kept by the selected cell and its card, including while the keyboard dismisses.
 final class PosterOrigin {
     var rect = CGRect.zero
@@ -31,7 +39,7 @@ struct PosterZoom: ViewModifier, Animatable {
 
     static func animation(opening:Bool) -> Animation {
         opening ? .timingCurve(0.32,0,0.22,1,duration:0.25)
-                : .timingCurve(0.78,0,0.68,1,duration:0.25)
+                : .timingCurve(0.32,0,0.28,1,duration:0.25)
     }
 
     private func ramp(_ start:CGFloat,_ end:CGFloat) -> CGFloat {
@@ -41,7 +49,7 @@ struct PosterZoom: ViewModifier, Animatable {
 
     func body(content:Content) -> some View {
         if reduceMotion || source.isEmpty || destination.isEmpty {
-            content.clipShape(.rect(cornerRadius:34)).shadow(radius:16,y:8).opacity(progress)
+            content.clippedSurface(.rect(cornerRadius:34)).shadow(radius:16,y:8).opacity(progress)
         } else {
             // Scale the fixed, fully laid-out page. Only the crop changes aspect ratio.
             let initial = max(source.width / destination.width,source.height / destination.height)
@@ -55,22 +63,23 @@ struct PosterZoom: ViewModifier, Animatable {
             let outline = CardOutline(size:visible,radius:radius)
             let blend = ramp(0.22,0.77)
             content
-                .opacity(ramp(0.28,0.82))
+                .opacity(origin.image == nil ? ramp(0.28,0.82) : 1)
                 .overlay {
                     if let image = origin.image, blend < 1 {
+                        // Keep the poster's layout fixed and slightly overscan the
+                        // moving mask. Only the poster needs the soft zoom blur.
+                        let fill = max(visible.width / width,visible.height / height)
                         image.resizable().scaledToFill()
-                            .frame(width:visible.width,height:visible.height)
-                            .clipped().opacity(1 - blend).accessibilityHidden(true)
+                            .frame(width:width,height:height)
+                            .clipped()
+                            .blur(radius:5 * 4 * blend * (1 - blend),opaque:true)
+                            .scaleEffect(fill * 1.01)
+                            .opacity(1 - blend)
+                            .accessibilityHidden(true)
                     }
                 }
-                .background(Color(uiColor:.systemBackground))
-                .blur(radius:5 * 4 * blend * (1 - blend))
-                .clipShape(outline)
-                .background {
-                    outline.fill(.black.opacity(0.8))
-                        .shadow(color:.black.opacity(0.55),radius:18,y:9)
-                        .opacity(ramp(0,0.7))
-                }
+                .clippedSurface(outline)
+                .shadow(color:.black.opacity(0.44 * ramp(0,0.7)),radius:18,y:9)
                 .scaleEffect(scale)
                 .offset(x:(source.midX - destination.midX) * (1 - progress),
                         y:(source.midY - destination.midY) * (1 - progress))
@@ -85,13 +94,13 @@ struct DetailBackground: View {
     @State private var drifting = false
 
     var body: some View {
-        Color(uiColor:.systemBackground)
+        Rectangle().fill(.background)
             .overlay {
                 if let image {
                     image.resizable()
+                        .blur(radius:64,opaque:true)
                         .scaleEffect(1.25)
                         .offset(x:drifting ? 28 : -28,y:drifting ? -18 : 18)
-                        .blur(radius:64,opaque:true)
                         .overlay(.black.opacity(0.32))
                 }
             }
