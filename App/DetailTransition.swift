@@ -3,8 +3,10 @@ import SwiftUI
 extension View {
     // Apply antialiasing once to the finished image. Clipping the backing and
     // artwork independently lets the backing color leak through curved edges.
-    func clippedSurface<S: Shape>(_ shape: S) -> some View {
-        compositingGroup().clipShape(shape)
+    func clippedSurface<S: InsettableShape>(_ shape: S) -> some View {
+        // Fractional transforms also antialias the rectangular layer bounds.
+        // Keep those pixels outside the mask on all four sides.
+        compositingGroup().clipShape(shape.inset(by:1))
     }
 }
 
@@ -15,14 +17,21 @@ final class PosterOrigin {
     var image: Image?
 }
 
-private struct CardOutline: Shape {
+private struct CardOutline: InsettableShape {
     let size: CGSize
     let radius: CGFloat
+    private(set) var insetAmount: CGFloat = 0
+
+    func inset(by amount: CGFloat) -> CardOutline {
+        var copy = self
+        copy.insetAmount += amount
+        return copy
+    }
 
     func path(in rect:CGRect) -> Path {
         let bounds = CGRect(x:rect.midX - size.width / 2,y:rect.midY - size.height / 2,
                             width:size.width,height:size.height)
-        return RoundedRectangle(cornerRadius:radius,style:.continuous).path(in:bounds)
+        return RoundedRectangle(cornerRadius:radius,style:.continuous).inset(by:insetAmount).path(in:bounds)
     }
 }
 
