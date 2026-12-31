@@ -4,15 +4,32 @@ import SwiftUI
 // controls and scroll layout out of the gesture's frame-by-frame updates.
 private struct DetailDragLayer: ViewModifier {
     @Binding var drag: CGSize
+    let axis: DetailSwipeAxis
     let width: CGFloat
+    let height: CGFloat
     let background: Bool
 
     @ViewBuilder func body(content:Content) -> some View {
-        let fraction = min(1,drag.width / width)
-        if background {
-            content.opacity(1 - fraction * 0.85)
-        } else {
-            content.scaleEffect(1 - fraction * 0.32).offset(drag)
+        switch axis {
+        case .horizontal:
+            let fraction = min(1,max(0,drag.width) / max(1,width))
+            if background {
+                content.opacity(1 - fraction * 0.85)
+            } else {
+                content.scaleEffect(1 - fraction * 0.32).offset(drag)
+            }
+        case .vertical:
+            let pull = max(0,drag.height)
+            let damped = pull / (1 + pull / max(1,height * 1.4))
+            let scale = max(0.76,1 - damped / max(1,height * 1.15))
+            let fraction = min(1,damped / max(1,height * 0.42))
+            if background {
+                content.opacity(1 - fraction * 0.85)
+            } else {
+                content
+                    .scaleEffect(scale)
+                    .offset(x:drag.width * 0.18,y:damped * 0.62)
+            }
         }
     }
 }
@@ -33,6 +50,7 @@ struct Detail: View {
     @State private var dismissal: CGFloat = 0
     @State private var startFrame: CGRect?
     @State private var drag = CGSize.zero
+    @State private var dragAxis: DetailSwipeAxis = .horizontal
     @State private var closing = false
     @State private var fullyOpen = false
     @State private var backdrop: Image?
@@ -56,7 +74,7 @@ struct Detail: View {
             ZStack(alignment:.topLeading) {
                 DetailBackground(poster:origin.image,backdrop:backdrop,active:visible && !showStatus && !closing)
                     .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal))
-                    .modifier(DetailDragLayer(drag:$drag,width:card.width,background:true))
+                    .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:true))
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
                 page
@@ -66,14 +84,20 @@ struct Detail: View {
                                          reduceMotion:reduceMotion,progress:progress,dismissal:dismissal,
                                          glassBottom:glassBottom,glassTop:glassTop,
                                          canvas:Color(uiColor:.systemBackground)))
-                    .modifier(DetailDragLayer(drag:$drag,width:card.width,background:false))
+                    .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:false))
                     .offset(x:left,y:top)
             }
             .frame(width:bounds.width,height:bounds.height,alignment:.topLeading)
             .contentShape(Rectangle())
-            .gesture(DetailSwipe(width:card.width) { delta in
+            .gesture(DetailSwipe(width:card.width,height:card.height) { axis, delta in
                 guard !closing, !reduceMotion else { return }
-                drag = CGSize(width:max(0,delta.x),height:delta.y * 0.2)
+                dragAxis = axis
+                switch axis {
+                case .horizontal:
+                    drag = CGSize(width:max(0,delta.x),height:delta.y * 0.2)
+                case .vertical:
+                    drag = CGSize(width:delta.x,height:max(0,delta.y))
+                }
             } finished: { dismiss in
                 if dismiss { close() } else { cancelDrag() }
             })
@@ -95,7 +119,9 @@ struct Detail: View {
 
     private func cancelDrag() {
         guard !closing, drag != .zero else { return }
-        withAnimation(reduceMotion ? nil : .spring(duration:0.3,bounce:0.14)) { drag = .zero }
+        let animation: Animation? = reduceMotion ? nil
+            : (dragAxis == .vertical ? .spring(duration:0.38,bounce:0.16) : .spring(duration:0.3,bounce:0.14))
+        withAnimation(animation) { drag = .zero }
     }
 
     private func close() {
