@@ -65,6 +65,9 @@ pub(super) fn foreground_request(endpoint: &str, query: &Map<String, Value>) -> 
 }
 
 fn tmdb_request(engine: Shared, queue: Arc<Semaphore>, background: Arc<Semaphore>) -> RequestFn {
+    // The service lives inside the engine. Do not retain the engine via
+    // its metadata request closure, even when a cache watcher is active.
+    let engine = Arc::downgrade(&engine);
     Arc::new(move |endpoint: String, query: Map<String, Value>| {
         let engine = engine.clone();
         let queue = queue.clone();
@@ -84,6 +87,9 @@ fn tmdb_request(engine: Shared, queue: Arc<Semaphore>, background: Arc<Semaphore
                 .acquire_owned()
                 .await
                 .map_err(|_| Failure::new(503, "TBot is closing."))?;
+            let engine = engine
+                .upgrade()
+                .ok_or_else(|| Failure::new(503, "TBot is closing."))?;
             let token = credentials::tmdb_read_token(&engine);
             if token.is_empty() {
                 return Err(Failure::new(
@@ -91,38 +97,45 @@ fn tmdb_request(engine: Shared, queue: Arc<Semaphore>, background: Arc<Semaphore
                     "Connect TMDB in Settings to browse Discovery.",
                 ));
             }
-            #[cfg(any())]
-            if let Some(request) = super::tests::metadata_override(&engine) {
-                return request(endpoint, query).await;
-            }
-            tmdb::fetch(&engine, &endpoint, &query, &token, Duration::from_secs(10))
-                .await
-                .map_err(|error| match error {
-                    FetchError::Status(401) => {
-                        Failure::new(401, "TMDB rejected the saved token. Update it in Settings.")
-                    }
-                    FetchError::Status(404) => Failure::new(
-                        404,
-                        format!(
-                            "This {} is no longer available on TMDB.",
-                            if endpoint.starts_with("/person/") {
-                                "actor"
-                            } else {
-                                "title"
-                            }
-                        ),
+            tmdb::fetch(
+                &engine,
+                super::super::breaker::Scope::Discovery,
+                &endpoint,
+                &query,
+                &token,
+                Duration::from_secs(10),
+            )
+            .await
+            .map_err(|error| match error {
+                FetchError::Status(401) => {
+                    Failure::new(401, "TMDB rejected the saved token. Update it in Settings.")
+                }
+                FetchError::Status(404) => Failure::new(
+                    404,
+                    format!(
+                        "This {} is no longer available on TMDB.",
+                        if endpoint.starts_with("/person/") {
+                            "actor"
+                        } else {
+                            "title"
+                        }
                     ),
-                    _ => Failure::new(
-                        503,
-                        "TMDB could not be reached. Check your connection or proxy and retry.",
-                    ),
-                })
+                ),
+                _ => Failure::new(
+                    503,
+                    "TMDB could not be reached. Check your connection or proxy and retry.",
+                ),
+            })
         }
         .boxed()
     })
 }
 
 pub(super) fn state(engine: &Shared) -> Arc<Discovery> {
+    if let Some(state) = engine.existing_ext::<Discovery>() {
+        return state;
+    }
+    // Subscribe before entering ext(), which holds the extension map lock.
     let mut changes = credentials::subscribe(engine);
     engine.ext(|| {
         let metadata_queue = Arc::new(Semaphore::new(4));
@@ -137,15 +150,19 @@ pub(super) fn state(engine: &Shared) -> Arc<Discovery> {
         );
         let service = Service::with_watch_file(service, engine.paths.data.join("likes-watch.json"));
 
-        let watcher = service.clone();
+        let watcher = Arc::downgrade(&service);
         tokio::spawn(async move {
             loop {
                 match changes.recv().await {
-                    Ok(id) if id == "tmdb" => watcher.clear(),
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => watcher.clear(),
+                    Ok(id) if id == "tmdb" => {}
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(_) => break,
                 }
+                let Some(watcher) = watcher.upgrade() else {
+                    break;
+                };
+                watcher.clear();
             }
         });
         Discovery {
@@ -165,6 +182,7 @@ pub fn service(engine: &Shared) -> Arc<Service> {
     state(engine).service.clone()
 }
 
+#[cfg(test)]
 pub async fn shutdown(engine: &Shared) {
     if let Some(discovery) = engine.existing_ext::<Discovery>() {
         discovery.disk.flush(Duration::from_secs(2)).await;
@@ -389,10 +407,6 @@ pub(super) fn accept_image(
 
 pub(super) async fn fetch_image(engine: &Shared, url: &str) -> Result<(Bytes, String), ()> {
     let parsed = url::Url::parse(url).map_err(|_| ())?;
-    #[cfg(any())]
-    if let Some(request) = super::tests::image_override(engine) {
-        return request(parsed.to_string()).await;
-    }
 
     let client = engine
         .net
@@ -566,4 +580,54 @@ pub fn routes() -> Router<Shared> {
             axum::routing::put(like).delete(unlike),
         )
         .route("/api/discovery/image", get(image))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fixture;
+
+    #[tokio::test]
+    async fn legacy_likes_preserve_valid_choices_and_never_break_the_feed() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let router=axum::Router::new().fallback(|| async {
+            axum::Json(json!({"page":1,"total_pages":1,"results":[{"id":17,"media_type":"movie","title":"Example","release_date":"2003-01-01","poster_path":"/sample.jpg","backdrop_path":"/sample.jpg","vote_average":7.2}]}))
+        });
+        let server = tokio::spawn(async move { axum::serve(server, router).await.unwrap() });
+        for (contents, expected) in [
+            (None, 1),
+            (Some("{"), 1),
+            (
+                Some(r#"{"version":1,"likes":[{"mediaType":"movie","id":17}]}"#),
+                0,
+            ),
+        ] {
+            let engine = fixture::engine().await;
+            let path = engine.paths.data.join("discovery.json");
+            if let Some(raw) = contents {
+                std::fs::write(&path, raw).unwrap();
+            }
+            engine
+                .config
+                .set("TMDB_READ_TOKEN", "local-legacy-likes-test");
+            engine
+                .config
+                .set("TBOT_TEST_TMDB_URL", &format!("http://{address}"));
+            engine.start();
+            let (status, reply) =
+                fixture::call(&engine, "/api/discovery/feed?media=movie&page=1", None).await;
+            assert_eq!(status, 200, "{reply}");
+            assert_eq!(
+                reply["items"].as_array().unwrap().len(),
+                expected,
+                "{reply}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), contents);
+            let weak = Arc::downgrade(&engine);
+            fixture::close(engine).await;
+            assert!(weak.upgrade().is_none(), "discovery retained the engine");
+        }
+        server.abort();
+    }
 }

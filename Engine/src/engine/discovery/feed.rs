@@ -455,7 +455,9 @@ impl Service {
     }
 
     fn without_likes(&self, items: Vec<Title>, media: &str) -> Result<Vec<Title>, Failure> {
-        let liked = self.store.keys()?;
+        // The iPhone keeps current Likes separately. A damaged legacy file
+        // must not turn a valid discovery response into a server error.
+        let liked = self.store.keys().unwrap_or_default();
         Ok(items
             .into_iter()
             .filter(|t| {

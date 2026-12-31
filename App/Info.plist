@@ -8,11 +8,12 @@
 <key>CFBundleExecutable</key><string>TBot</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleShortVersionString</key><string>1.1.15</string>
-<key>CFBundleVersion</key><string>29</string>
+<key>CFBundleShortVersionString</key><string>1.1.16</string>
+<key>CFBundleVersion</key><string>30</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 <key>MinimumOSVersion</key><string>26.0</string>
+<key>CADisableMinimumFrameDurationOnPhone</key><true/>
 <key>LSRequiresIPhoneOS</key><true/>
 <key>UIDeviceFamily</key><array><integer>1</integer></array>
 <key>UILaunchScreen</key><dict/>

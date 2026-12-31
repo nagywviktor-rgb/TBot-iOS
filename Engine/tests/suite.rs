@@ -49,10 +49,14 @@ fn saved_credentials_are_visible_and_validated() {
         let mut changed = entry.clone();
         changed["values"][field] = replacement.into();
         assert!(invoke(route, &changed.to_string())["error"].is_string());
+        changed["values"]["password"] = sentinel.clone().into();
+        assert!(invoke(route, &changed.to_string())["error"].is_string());
     }
     assert!(invoke(route, "").to_string().contains(&sentinel));
     entry["values"]["host"] = "http://example.invalid:5244".into();
     entry["values"]["password"] = sentinel.clone().into();
+    assert!(invoke(route, &entry.to_string())["error"].is_string());
+    entry["confirmPassword"] = true.into();
     let http = invoke(route, &entry.to_string());
     assert_eq!(http["value"]["source"]["configured"], true);
     assert!(http.to_string().contains(&sentinel));

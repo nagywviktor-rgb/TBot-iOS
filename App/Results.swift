@@ -15,57 +15,89 @@ private extension SourceState {
     }
 }
 
-private struct SourceProgressRow: View {
+private struct SourceStatusHeader: View {
+    enum Phase { case searching, completion, status }
+
     let sources: [String]
     let snapshot: SourceSnapshot
-    let complete: Bool
-    private var finished: Set<String> { snapshot.finishedSources(in:sources) }
-    private var checked: Int { snapshot.checkedCount(in:sources) }
-    private var success: Bool { checked == sources.count }
-    private var summary: String {
-        if success { return "Search complete" }
-        return sources.count == 1 ? "Check incomplete" : "\(checked) of \(sources.count) sources checked"
-    }
-    private var tint: Color {
-        success ? .green : (sources.contains { snapshot.status[$0]?.state == .failed || snapshot.status[$0]?.state == .timedOut } ? .red : .orange)
-    }
-    private func segment(_ source:String) -> Color {
-        guard let report = snapshot.status[source] else { return .clear }
-        if !report.finished { return report.state == .queued ? .clear : .blue }
-        if report.checked { return .green }
-        return report.state.appearance.color
-    }
+    let phase: Phase
+    let retrying: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    var body: some View {
-        let layout = typeSize.isAccessibilitySize
+    private var issues: Int { sources.count - snapshot.checkedCount(in:sources) }
+    private var summary: String {
+        if issues == 0 { return "Search complete" }
+        return issues == 1 ? "1 source needs attention" : "\(issues) sources need attention"
+    }
+    private var tint: Color { issues == 0 ? .green : .orange }
+    private var results: String {
+        let count = snapshot.groups.total
+        return count == 1 ? "1 result" : "\(count.formatted()) results"
+    }
+    private func segment(_ source:String) -> Color {
+        guard let report = snapshot.status[source] else { return .clear }
+        if !report.finished {
+            if source == retrying { return .blue }
+            return phase == .searching && report.state != .queued ? .blue : .clear
+        }
+        if report.checked { return .green }
+        return report.state.appearance.color
+    }
+
+    // Reserve both layouts so the progress bar and first result stay anchored.
+    private func heading(finished:Int) -> some View {
+        let complete = phase != .searching
+        let layout = typeSize >= .xxLarge
             ? AnyLayout(VStackLayout(alignment:.leading,spacing:6))
             : AnyLayout(HStackLayout(spacing:8))
-        VStack(alignment:.leading,spacing:12) {
+        return ZStack(alignment:.leading) {
             layout {
                 ZStack(alignment:.leading) {
                     Text("Searching…").font(.title3.bold())
                         .opacity(complete ? 0 : 1)
-                    Label(summary,systemImage:success ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    Label(summary,systemImage:issues == 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(tint)
                         .padding(.horizontal,11).padding(.vertical,7)
                         .background(tint.opacity(0.13),in:Capsule())
-                        .scaleEffect(complete || reduceMotion ? 1 : 0.88,anchor:.leading)
+                        .scaleEffect(complete || reduceMotion ? 1 : 0.94,anchor:.leading)
                         .opacity(complete ? 1 : 0)
                 }
                 .frame(maxWidth:.infinity,alignment:.leading)
-                if !complete || success {
-                    HStack(alignment:.firstTextBaseline,spacing:4) {
-                        Text("\(finished.count)").font(.title2.bold())
-                            .foregroundStyle(complete ? Color.green : .blue)
-                            .contentTransition(.numericText())
-                        Text("/ \(sources.count)").font(.headline)
-                            .foregroundStyle(complete ? Color.green : .secondary)
-                    }.monospacedDigit().fixedSize()
-                }
+                HStack(alignment:.firstTextBaseline,spacing:4) {
+                    Text("\(finished)").font(.title2.bold())
+                        .foregroundStyle(complete ? tint : .blue)
+                        .contentTransition(.numericText())
+                    Text("/ \(sources.count)").font(.headline)
+                        .foregroundStyle(complete ? tint : .secondary)
+                }.monospacedDigit().fixedSize()
             }
+            .opacity(phase == .status ? 0 : 1)
+            .blur(radius:phase == .status && !reduceMotion ? 3 : 0)
+
+            layout {
+                Text("Source Status").font(.title3.bold())
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                HStack(spacing:6) {
+                    Text(results).font(.subheadline)
+                    Image(systemName:"chevron.down").font(.footnote.bold())
+                        .rotationEffect(.degrees(snapshot.expanded ? 180 : 0))
+                }.foregroundStyle(.secondary)
+            }
+            .opacity(phase == .status ? 1 : 0)
+            .blur(radius:phase == .status || reduceMotion ? 0 : 3)
+            .offset(y:phase == .status || reduceMotion ? 0 : 5)
+        }
+        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+        .minimumScaleFactor(0.8)
+        .animation(reduceMotion ? nil : Motion.disclosure,value:phase)
+    }
+
+    var body: some View {
+        let finished = snapshot.finishedSources(in:sources)
+        return VStack(alignment:.leading,spacing:12) {
+            heading(finished:finished.count)
             HStack(spacing:4) {
                 ForEach(sources,id:\.self) { source in
                     let filled = finished.contains(source)
@@ -73,29 +105,30 @@ private struct SourceProgressRow: View {
                         .overlay {
                             Capsule().fill(segment(source).gradient)
                                 .scaleEffect(x:filled ? 1 : 0.32,y:1,anchor:.leading)
-                                .animation(reduceMotion ? nil : Motion.disclosure,value:filled)
                         }
                 }
             }
             .frame(height:10)
             .overlay {
-                if !reduceMotion && finished.count < sources.count {
+                if !reduceMotion && (phase == .searching || retrying != nil) && finished.count < sources.count {
                     SourceSweep()
                         .mask {
                             HStack(spacing:4) {
                                 ForEach(sources,id:\.self) { source in
-                                    Capsule().opacity(finished.contains(source) ? 0 : 1)
+                                    let active = retrying == nil || retrying == source
+                                    Capsule().opacity(active && !finished.contains(source) ? 1 : 0)
                                 }
                             }
                         }
                 }
             }
         }
-        .animation(reduceMotion ? nil : Motion.success.delay(complete ? 0.25 : 0),value:complete)
-        .animation(reduceMotion ? nil : Motion.disclosure,value:finished.count)
+        .animation(reduceMotion ? nil : Motion.disclosure,value:finished)
         .accessibilityElement(children:.ignore)
-        .accessibilityLabel(complete ? summary : "Searching")
-        .accessibilityValue("\(finished.count) of \(sources.count) sources finished")
+        .accessibilityLabel(phase == .status ? "Source Status" : (phase == .completion ? summary : "Searching"))
+        .accessibilityValue(phase == .status
+            ? "\(results), \(retrying == nil ? summary : "Retrying"), \(snapshot.expanded ? "expanded" : "collapsed")"
+            : "\(finished.count) of \(sources.count) sources finished")
     }
 }
 
@@ -130,11 +163,15 @@ private struct ReleaseRow: View {
             ? AnyLayout(VStackLayout(alignment:.leading,spacing:8))
             : AnyLayout(HStackLayout(alignment:.center,spacing:12))
         layout {
-            Text("\(size)\(divider)\(name)")
-                .lineSpacing(2)
-                .fixedSize(horizontal:false,vertical:true)
-                .frame(maxWidth:.infinity,alignment:.leading)
-                .accessibilityLabel(Text(verbatim:release.formattedSize + ", " + release.name))
+            VStack(alignment:.leading,spacing:4) {
+                Text("\(size)\(divider)\(name)")
+                    .lineSpacing(2)
+                    .fixedSize(horizontal:false,vertical:true)
+                    .accessibilityLabel(Text(verbatim:release.formattedSize + ", " + release.name))
+                if !release.uncertainty.isEmpty {
+                    Text(release.uncertainty).font(.caption).foregroundStyle(.secondary)
+                }
+            }.frame(maxWidth:.infinity,alignment:.leading)
             Button(action:open) {
                 Group {
                     if saved {
@@ -173,20 +210,26 @@ private struct ReleaseSection: View {
     let savedIDs: Set<String>
     @Binding var page: ReleasePage
     @Binding var selected: Release?
+    let hasNext: Bool
+    let loading: Bool
+    let requestPage: () -> Void
 
     var body: some View {
         Section {
             ForEach(rows.prefix(page.limit)) { row in
                 ReleaseRow(release:row,saved:savedIDs.contains(row.id)) { selected = row }
             }
-            if rows.count > page.limit || page.limit > ReleasePage.step {
+            if rows.count > page.limit || hasNext || page.limit > ReleasePage.step {
                 HStack {
-                    if rows.count > page.limit {
-                        Button("Show More",systemImage:"chevron.down") { page.extend() }
+                    if rows.count > page.limit || hasNext {
+                        Button("Show More",systemImage:"chevron.down") {
+                            if rows.count > page.limit { page.extend() }
+                            else { requestPage() }
+                        }.disabled(loading)
                     }
                     if page.limit > ReleasePage.step {
                         Spacer()
-                        Button("Show Less",systemImage:"chevron.up") { page.collapse() }
+                        Button("Show Less",systemImage:"chevron.up") { page.collapse() }.disabled(loading)
                     }
                 }.buttonStyle(.borderless).font(.subheadline)
             }
@@ -215,32 +258,80 @@ private enum Recovery: Identifiable {
     }
 }
 
+private extension ReleaseGroups {
+    static func load(_ query:[String:String], retaining previous:ReleaseGroups? = nil) async throws -> ReleaseGroups {
+        let data = try await Engine.call("/api/torrents",query)
+        try Task.checkCancellation()
+        guard !data.str("version").isEmpty else { throw Failure("This search has expired.") }
+        var groups = ReleaseGroups(window:data,query:query)
+        if let previous { groups.includePrevious(previous) }
+        return groups
+    }
+
+    func extended(_ bucket:ReleaseBucket) async throws -> ReleaseGroups {
+        var result = self
+        let current = bucket == .recommended ? recommended.count : uncertain.count
+        var restarted = false
+        while let cursor = result.next[bucket] {
+            try Task.checkCancellation()
+            var request = result.query
+            request["cursor"] = cursor
+            let data = try await Engine.call("/api/torrents",request)
+            try Task.checkCancellation()
+            if data["stale"] as? Bool == true, !restarted {
+                // A cached sheet can outlive its Rust window. Reopen from the catalog
+                // and replay only the requested group, keeping already visible ids.
+                restarted = true
+                var fresh = query
+                fresh["liveOnly"] = nil
+                fresh["limit"] = "200"
+                result = try await Self.load(fresh,retaining:self)
+            } else {
+                guard data.str("version") == result.version,
+                      let page = data[bucket.rawValue] as? Object, page.str("next") != cursor
+                else { throw Failure("The result list changed. Try again.") }
+                result.append(data,to:bucket)
+            }
+            if (bucket == .recommended ? result.recommended.count : result.uncertain.count) > current { break }
+        }
+        return result
+    }
+}
+
 struct Results: View {
     @Environment(Library.self) var library
     let title: Title
-    let key:SourceKey
+    @State private var key:SourceKey
     @State private var searchID:String?
     @State private var snapshot:SourceSnapshot
     @State private var showCompletion = false
+    @State private var expandedSource: String?
     @State private var awayFromTop = false
     @State private var reading: ReleaseGroups?
+    @State private var paging: ReleaseBucket?
+    @State private var pageError = ""
     @State private var newCount = 0
     private var visibleGroups: ReleaseGroups { reading ?? snapshot.groups }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selected: Release?
     @State private var browser = SeedReader()
     @State private var recovery: Recovery?
+    @State private var hasMiniLogin = false
     @State private var pendingRetry: String?
+    @State private var limeFallback = false
     @State private var retrySource: String?
     private var running:Bool { searchID != nil }
     private var activeSources:[String] { retrySource.map { [$0] } ?? key.sources }
-    private var resultCount:Int { snapshot.groups.recommended.count + snapshot.groups.uncertain.count }
+    private var phase: SourceStatusHeader.Phase {
+        if running && retrySource == nil { return .searching }
+        return showCompletion ? .completion : .status
+    }
 
     @MainActor init(title:Title, library:Library) {
         self.title = title
         let key = library.sourceKey(for:title)
-        self.key = key
-        let cached = library.searches[key]
+        _key = State(initialValue:key)
+        let cached = library.cachedSearch(for:key)
         _snapshot = State(initialValue:cached ?? SourceSnapshot())
         _searchID = State(initialValue:cached == nil ? UUID().uuidString : nil)
     }
@@ -253,12 +344,12 @@ struct Results: View {
                         awayFromTop = away
                         if !away { resumeUpdates() }
                     }
-                    .overlay(alignment:.top) {
+                    .safeAreaInset(edge:.top,spacing:0) {
                         if reading != nil {
                             Button {
                                 withAnimation(reduceMotion ? nil : Motion.disclosure) {
                                     resumeUpdates()
-                                    proxy.scrollTo(running || showCompletion ? "sourceProgress" : "sourceStatus",anchor:.top)
+                                    proxy.scrollTo("sourceStatus",anchor:.top)
                                 }
                             } label: {
                                 Label(newCount == 0 ? "Updated results" : (newCount == 1 ? "1 new result" : "\(newCount) new results"),
@@ -266,7 +357,7 @@ struct Results: View {
                                     .font(.subheadline.bold())
                             }
                             .buttonStyle(.glassProminent)
-                            .padding(.top,8)
+                            .padding(.vertical,6)
                             .transition(.opacity)
                         }
                     }
@@ -277,17 +368,20 @@ struct Results: View {
                 ToolbarItem(placement:.topBarTrailing) {
                     Button("Search Again") {
                         retrySource = nil
+                        expandedSource = nil
                         resumeUpdates()
-                        snapshot = SourceSnapshot()
+                        paging = nil
+                        pageError = ""
+                        snapshot.refresh()
                         showCompletion = false
                         searchID = UUID().uuidString
                     }.disabled(running)
                 }
             }
             .tbotSheet(item:$selected) { release in
-                SaveRelease(release:release,title:title) {
-                    snapshot.savedIDs.insert(release.id)
-                    if !running { library.searches[key] = snapshot }
+                SaveRelease(release:release,title:title) { provider,session in
+                    guard !release.sources.contains("AList") || key.privateVersion == library.privateVersion else { return }
+                    library.receipts.record(release,for:key,provider:provider,session:session)
                 }
             }
             .tbotSheet(item:$recovery,onDismiss:resumeRetry) { item in
@@ -295,12 +389,20 @@ struct Results: View {
                 case .mini4k:
                     MiniLogin(onSaved:{ pendingRetry = MiniSession.source })
                 case .website(let site):
-                    VerificationSheet(site:site,term:title.name) {
+                    VerificationSheet(site:site,term:title.name,lime:browser.lime) { pageAvailable in
+                        limeFallback = !pageAvailable
                         pendingRetry = site.rawValue
                         recovery = nil
                     }
                 case .account(let source,let accountID):
                     SourceAccountSheet(accountID:accountID) { saved in
+                        if accountID == "alist" {
+                            paging = nil
+                            snapshot.removePrivateResults()
+                            resumeUpdates()
+                            selected = nil
+                            key = library.sourceKey(for:title)
+                        }
                         if saved { pendingRetry = source }
                     }
                 }
@@ -308,71 +410,144 @@ struct Results: View {
             .task(id:searchID) {
                 if let searchID { await run(searchID) }
             }
-            .task(id:showCompletion && !awayFromTop) {
-                guard showCompletion && !awayFromTop else { return }
-                do { try await Task.sleep(for:.seconds(2.8)) } catch { return }
-                withAnimation(reduceMotion ? nil : Motion.disclosure) { showCompletion = false }
+            .task(id:paging) {
+                guard let bucket = paging else { return }
+                let prior = visibleGroups
+                let account = key
+                defer { if !Task.isCancelled && paging == bucket { paging = nil } }
+                do {
+                    let groups = try await prior.extended(bucket)
+                    guard !Task.isCancelled, account == key, prior.version == visibleGroups.version else { return }
+                    if reading != nil { reading = groups } else { snapshot.groups = groups }
+                    if bucket == .recommended { snapshot.recommendedPage.extend() }
+                    else { snapshot.uncertainPage.extend() }
+                    pageError = ""
+                } catch {
+                    if !Task.isCancelled && account == key { pageError = "Couldn’t load the next page. Tap Show More to retry." }
+                }
+            }
+            .task(id:showCompletion) {
+                guard showCompletion else { return }
+                do { try await Task.sleep(for:.milliseconds(1200)) } catch { return }
+                showCompletion = false
             }
             .task { await browser.serve() }
             .onDisappear {
                 if let id = searchID {
                     Task { _ = try? await Engine.call("/api/live-search/cancel",post:["searchId":id]) }
                 } else {
-                    library.searches[key] = snapshot
+                    library.storeSearch(snapshot,for:key)
                 }
             }
         }.presentationDetents([.large]).presentationDragIndicator(.visible)
     }
 
-    private var resultList: some View {
-        List {
-            if (running || showCompletion) && !activeSources.isEmpty {
-                SourceProgressRow(sources:activeSources,snapshot:snapshot,complete:showCompletion)
-                    .listRowInsets(EdgeInsets(top:14,leading:16,bottom:18,trailing:16))
-                    .id("sourceProgress")
+    private var sourceCard: some View {
+        VStack(spacing:0) {
+            Button {
+                withAnimation(reduceMotion ? nil : Motion.disclosure) {
+                    snapshot.expanded.toggle()
+                    expandedSource = nil
+                }
+            } label: {
+                SourceStatusHeader(sources:key.sources,snapshot:snapshot,phase:phase,
+                                   retrying:running ? retrySource : nil)
+                    .padding(.top,16).padding(.bottom,18)
+                    .contentShape(Rectangle())
             }
-            if !snapshot.status.isEmpty {
-                DisclosureGroup(isExpanded:$snapshot.expanded) {
-                    ForEach(snapshot.status.keys.sorted(),id:\.self) { key in
-                        if let report = snapshot.status[key] {
-                            VStack(alignment:.leading,spacing:4) {
-                                LabeledContent(key) {
-                                    HStack(spacing:5) {
-                                        Image(systemName:report.state.appearance.symbol)
-                                        Text(report.state.rawValue)
-                                    }.foregroundStyle(report.state.appearance.color)
-                                }.font(.subheadline)
-                                if key == SourceSite.seed.rawValue, !running,
-                                   [.failed,.partial,.timedOut].contains(report.state), let reason = browser.seedIssue {
-                                    Text(reason).font(.footnote).foregroundStyle(.secondary)
-                                } else if !report.detail.isEmpty {
-                                    Text(report.detail).font(.footnote).foregroundStyle(.secondary)
-                                }
-                                if !running { SessionHint(source:key) }
-                                if !running && [.failed,.partial,.timedOut,.skipped,.stopped].contains(report.state) {
-                                    recoveryButtons(key)
-                                }
-                            }
-                        }
+            .buttonStyle(.plain)
+            .disabled(phase != .status)
+
+            if limeFallback && retrySource == SourceSite.lime.rawValue && running {
+                Text("Couldn’t read the open page. Retrying LimeTorrents over the network…")
+                    .font(.footnote).foregroundStyle(.secondary).padding(.bottom,10)
+            }
+            if snapshot.expanded {
+                ForEach(key.sources,id:\.self) { source in
+                    Divider()
+                    sourceRow(source)
+                }
+            }
+        }
+    }
+
+    private func sourceRow(_ source:String) -> some View {
+        let report = snapshot.status[source]
+        let retrying = running && retrySource == source && report?.finished != true
+        let state = report.flatMap { $0.finished ? $0.state : nil } ?? (retrying ? .retrying : .stopped)
+        let expanded = expandedSource == source
+        return VStack(alignment:.leading,spacing:0) {
+            Button {
+                withAnimation(reduceMotion ? nil : Motion.disclosure) {
+                    expandedSource = expanded ? nil : source
+                }
+            } label: {
+                HStack(spacing:9) {
+                    if retrying {
+                        ProgressView().controlSize(.small).frame(width:20)
+                    } else {
+                        Image(systemName:state.appearance.symbol)
+                            .foregroundStyle(state.appearance.color).frame(width:20)
                     }
-                } label: {
-                    HStack {
-                        Text("Source Status")
-                        Spacer()
-                        if resultCount > 0 {
-                            Text(resultCount == 1 ? "1 result" : "\(resultCount) results")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
+                    Text(source).font(.subheadline.weight(.medium)).multilineTextAlignment(.leading)
+                    Spacer(minLength:0)
+                    Text(state.rawValue).font(.footnote.weight(.medium))
+                        .foregroundStyle(state.appearance.color).multilineTextAlignment(.trailing)
+                    Image(systemName:"chevron.right").font(.caption2.bold()).foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+                .frame(minHeight:44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(source), \(state.rawValue)")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            if expanded {
+                VStack(alignment:.leading,spacing:5) {
+                    if retrying {
+                        Text("Checking this source again…")
+                    } else if report?.storageFailure != true, source == SourceSite.seed.rawValue,
+                              [.failed,.partial,.timedOut].contains(state), let reason = browser.seedIssue {
+                        Text(reason)
+                    } else if let detail = report?.detail, !detail.isEmpty {
+                        Text(detail)
+                    } else if state == .complete {
+                        Text("Search completed for \(title.name).")
+                    } else if state == .empty {
+                        Text("No matches for \(title.name).")
+                    } else {
+                        Text("This source didn’t finish.")
+                    }
+                    if !retrying && report?.storageFailure != true { SessionHint(source:source) }
+                    if !running && [.failed,.partial,.timedOut,.skipped,.stopped,.limited].contains(state) {
+                        recoveryButtons(source)
                     }
                 }
-                .id("sourceStatus")
+                .font(.footnote).foregroundStyle(.secondary)
+                .padding(.leading,29).padding(.bottom,12)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    private var resultList: some View {
+        List {
+            if !key.sources.isEmpty {
+                sourceCard
+                    .listRowInsets(EdgeInsets(top:0,leading:16,bottom:0,trailing:16))
+                    .id("sourceStatus")
             }
             if !snapshot.error.isEmpty { Text(snapshot.error).foregroundStyle(.secondary) }
+            if !pageError.isEmpty { Text(pageError).foregroundStyle(.secondary) }
+            if visibleGroups.limited { Text("Only part of the library was searched. Try a more specific title.").foregroundStyle(.secondary) }
             if !visibleGroups.recommended.isEmpty {
-                ReleaseSection(heading:"Recommended",rows:visibleGroups.recommended,savedIDs:snapshot.savedIDs,page:$snapshot.recommendedPage,selected:$selected)
+                ReleaseSection(heading:"Recommended",rows:visibleGroups.recommended,savedIDs:library.receipts.ids(for:key),
+                               page:$snapshot.recommendedPage,selected:$selected,hasNext:visibleGroups.next[.recommended] != nil,
+                               loading:paging != nil) { paging = .recommended }
             }
             if !visibleGroups.uncertain.isEmpty {
-                ReleaseSection(heading:"Less Certain",rows:visibleGroups.uncertain,savedIDs:snapshot.savedIDs,page:$snapshot.uncertainPage,selected:$selected)
+                ReleaseSection(heading:"Less Certain",rows:visibleGroups.uncertain,savedIDs:library.receipts.ids(for:key),
+                               page:$snapshot.uncertainPage,selected:$selected,hasNext:visibleGroups.next[.uncertain] != nil,
+                               loading:paging != nil) { paging = .uncertain }
             }
             if !running && reading == nil && snapshot.isEmpty && snapshot.error.isEmpty {
                 Text(snapshot.hasResponse ? "No matching releases. Try a shorter title." : "No results available. Check Source Status.")
@@ -384,7 +559,7 @@ struct Results: View {
             if running, let page = browser.activeCheck {
                 VStack(spacing:6) {
                     Text("Verifying SeedHub…").font(.subheadline.weight(.semibold))
-                    Text("Search continues automatically when the site is ready.")
+                    Text("Complete the check within 90 seconds. Search will resume automatically.")
                         .font(.footnote).foregroundStyle(.secondary)
                     SeedVerificationView(page:page).id(ObjectIdentifier(page))
                         .frame(maxWidth:.infinity).frame(height:260)
@@ -396,13 +571,13 @@ struct Results: View {
 
     // Cache the latest response immediately, but keep the rows being read in place.
     private func publish(_ groups:ReleaseGroups) {
+        guard groups != snapshot.groups else { return }
         if awayFromTop && !snapshot.isEmpty && reading == nil &&
-            (groups.recommended.map(\.id) != snapshot.groups.recommended.map(\.id) ||
-             groups.uncertain.map(\.id) != snapshot.groups.uncertain.map(\.id)) {
+            (groups.recommended != snapshot.groups.recommended || groups.uncertain != snapshot.groups.uncertain) {
             reading = snapshot.groups
         }
         snapshot.groups = groups
-        if let reading { newCount = groups.ids.subtracting(reading.ids).count }
+        if let reading { newCount = max(0,groups.total - reading.total) }
     }
 
     private func resumeUpdates() {
@@ -412,48 +587,69 @@ struct Results: View {
 
     private func recoveryButtons(_ source:String) -> some View {
         HStack(spacing:16) {
-            if source == MiniSession.source {
-                Button(MiniSession.hasLogin && !MiniSession.needsAttention ? "Manage Sign-In" : "Sign In to Mini4K") { recovery = .mini4k }
+            if snapshot.status[source]?.storageFailure == true {
+                EmptyView()
+            } else if source == MiniSession.source {
+                Button(hasMiniLogin && !MiniSession.needsAttention ? "Manage Sign-In" : "Sign In to Mini4K") { recovery = .mini4k }
+                    .task { hasMiniLogin = await MiniSession.hasLogin() }
             } else if let site = SourceSite(rawValue:source) {
                 Button("Open Website") { recovery = .website(site) }
             } else if let accountID = Recovery.accountID(source) {
                 Button("Edit Account") { recovery = .account(source,accountID) }
             }
-            Button("Retry") { retry(source) }.accessibilityLabel("Retry \(source)")
-        }.buttonStyle(.borderless).font(.subheadline).padding(.vertical,5)
+            Spacer(minLength:0)
+            if let date = snapshot.status[source]?.retryAfter {
+                TimelineView(.explicit([Date(), date])) { _ in
+                    retryButton(source).disabled(Date() < date)
+                }
+            } else {
+                retryButton(source)
+            }
+        }.buttonStyle(.borderless).foregroundStyle(Color.accentColor).font(.subheadline).padding(.vertical,5)
     }
+    private func retryButton(_ source:String) -> some View {
+        Button("Retry",systemImage:"arrow.clockwise") { retry(source) }
+            .buttonStyle(.bordered).buttonBorderShape(.capsule)
+            .accessibilityLabel("Retry \(source)")
+    }
+
     private func resumeRetry() {
         if let pendingRetry { retry(pendingRetry) }
         pendingRetry = nil
     }
     private func retry(_ source:String) {
         guard !running, key.sources.contains(source) else { return }
+        if pendingRetry != source { limeFallback = false }
         retrySource = source
         snapshot.status[source] = SourceReport(["status":"queued"])
         snapshot.error = ""
         showCompletion = false
         searchID = UUID().uuidString
     }
-    func update(_ id:String) async {
-        guard let value = try? await Engine.call("/api/live-search/status",["searchId":id]),!Task.isCancelled, id == searchID else { return }
-        if let src = value["sources"] as? [String:Object] { snapshot.updateReports(src,retry:retrySource) }
+    func update(_ id:String) async -> Int? {
+        guard let value = try? await Engine.call("/api/live-search/status",["searchId":id,"compact":"1"]),
+              !Task.isCancelled, id == searchID, !value.str("resultsRevision").isEmpty else { return nil }
+        if let src = value["sources"] as? [String:Object] {
+            var updated = snapshot
+            updated.updateReports(src,retry:retrySource)
+            if updated.status != snapshot.status { snapshot.status = updated.status }
+        }
+        return Int(value.str("resultsRevision"))
     }
+
     func run(_ id: String) async {
         let enabled = activeSources
+        let previous = snapshot.groups
         defer {
             if !Task.isCancelled && id == searchID {
                 browser.endSeedSearch()
-                if let retrySource, let report = snapshot.status[retrySource],
-                   [.queued,.searching,.retrying].contains(report.state) {
-                    snapshot.status[retrySource] = SourceReport(["status":"failed"])
+                for source in enabled where snapshot.status[source]?.finished != true {
+                    snapshot.status[source] = SourceReport(["status":"failed"])
                 }
-                if snapshot.isEmpty && (!snapshot.error.isEmpty || !snapshot.hasResponse),
-                   let previous = library.searches[key], !previous.isEmpty {
-                    publish(previous.groups)
-                    snapshot.error = "Refresh failed. Showing your previous results."
-                }
-                library.searches[key] = snapshot
-                showCompletion = snapshot.canShowCompletion(for:enabled)
+                snapshot.updated = Date()
+                library.storeSearch(snapshot,for:key)
+                showCompletion = retrySource == nil && snapshot.canShowCompletion(for:enabled)
+                retrySource = nil
                 searchID = nil
             }
         }
@@ -470,48 +666,77 @@ struct Results: View {
         var term = title.name
         if !title.series && !title.year.isEmpty { term += " (" + title.year + ")" }
         var params = ["query":term,"searchId":id,"category":"All","sources":enabled.joined(separator:",")]
+        if let retrySource, let prior = snapshot.searchIDs[retrySource] { params["retryOf"] = prior }
+        for source in enabled { snapshot.searchIDs[source] = id }
         if title.id != "query" {
             var pick: Object = ["title":title.name,"mediaType":title.series ? "tv" : "movie","year":title.year]
             if let n = title.tmdbID { pick["id"] = n }
+            if let n = key.seasonCount { pick["seasonCount"] = n }
             params["pick"] = pick.json
         }
         var lookup = params
         let all = key.sources.joined(separator:",")
-        lookup.merge(["source":all,"sources":all,"order":"DESC","sortBy":"size_bytes","limit":"1000","enrich":"0","allCached":"1"]) { _,n in n }
+        lookup.merge(["source":all,"sources":all,"order":"DESC","sortBy":"size_bytes","limit":"40","enrich":"0","grouped":"1"]) { _,n in n }
+        let liveRequest = lookup.merging(["liveOnly":"1"]) { _,n in n }
         let monitor = Task {
-            var ticks = 0
+            var lastRevision = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(1)) } catch { return }
-                await update(id)
-                ticks += 1
-                if retrySource == nil, ticks % 3 == 0, let data = try? await Engine.call("/api/torrents",lookup),
-                   !Task.isCancelled, running, id == searchID {
-                    publish(ReleaseGroups(data.rows("items"),seasonLimit:title.series ? title.seasons.max() : nil))
-                }
+                guard let revision = await update(id), revision != lastRevision, !Task.isCancelled,
+                      let groups = try? await ReleaseGroups.load(liveRequest,retaining:previous),
+                      !Task.isCancelled, id == searchID else { continue }
+                lastRevision = revision
+                publish(groups)
             }
         }
         defer { monitor.cancel() }
-        do { try await Engine.call("/api/live-search",params) }
-        catch { snapshot.error = "Couldn’t load results. Try Search Again." }
+        do {
+            let answer = try await Engine.call("/api/live-search",params)
+            guard !Task.isCancelled, id == searchID else { return }
+            if answer.str("code") == "query_too_short" {
+                snapshot.error = "Select a title or enter at least two characters."
+                return
+            }
+        }
+        catch {
+            guard !Task.isCancelled, id == searchID else { return }
+            snapshot.error = "Couldn’t finish the search. Try Search Again."
+        }
         monitor.cancel()
         guard !Task.isCancelled, id == searchID else { return }
-        await update(id)
-        if let retrySource, let report = snapshot.status[retrySource],
-           ![.complete,.partial].contains(report.state) { return }
+        _ = await update(id)
+        guard !Task.isCancelled, id == searchID else { return }
+        let empty = snapshot.emptySources
+        var retained = previous
+        retained.removeSources(empty)
+        // An incomplete provider must not erase another provider’s rows or receipts.
+        // Only an explicit, terminal empty response retires that provider's cached rows.
+        lookup["emptySources"] = empty.sorted().joined(separator:",")
+        let failed = enabled.contains { snapshot.status[$0]?.checked != true }
+        if !retained.ids.isEmpty && failed && !enabled.contains(where:{ snapshot.status[$0]?.state == .complete }) {
+            snapshot.error = "Some sources couldn’t refresh. Showing previous results where available."
+        }
         do {
-            let data = try await Engine.call("/api/torrents",lookup)
+            let groups = try await ReleaseGroups.load(lookup,retaining:failed || retrySource != nil ? retained : nil)
             guard !Task.isCancelled, id == searchID else { return }
-            var groups = ReleaseGroups(data.rows("items"),seasonLimit:title.series ? title.seasons.max() : nil)
-            if retrySource != nil { groups.includePrevious(snapshot.groups) }
             publish(groups)
-        } catch { snapshot.error = "Couldn’t load results. Try Search Again." }
+        } catch {
+            guard !Task.isCancelled, id == searchID else { return }
+            var fallback = snapshot.groups
+            fallback.removeSources(empty)
+            fallback.includePrevious(retained)
+            if !empty.isEmpty { fallback.invalidateWindow() }
+            publish(fallback)
+            snapshot.error = "Couldn’t load all results. Try Search Again."
+        }
     }
 }
 
 struct SaveRelease: View {
+    @Environment(Library.self) private var library
     let release: Release
     let title: Title
-    let onSaved: () -> Void
+    let onSaved: (Provider,String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -520,6 +745,8 @@ struct SaveRelease: View {
     @State private var busy = false
     @State private var saved = false
     @State private var destination: Provider?
+    @State private var operations: [String:String] = [:]
+    @State private var duplicate = false
     var body: some View {
         NavigationStack {
             List {
@@ -532,7 +759,7 @@ struct SaveRelease: View {
                             Section("Save to Cloud") {
                                 ForEach(Provider.allCases) { p in
                                     if destination == p && saved {
-                                        Label("Sent to \(p.name)",systemImage:"checkmark.circle.fill")
+                                        Label(duplicate ? "Already in \(p.name)" : "Sent to \(p.name)",systemImage:"checkmark.circle.fill")
                                             .foregroundStyle(.green).fontWeight(.semibold)
                                             .transition(.opacity)
                                     } else {
@@ -560,11 +787,14 @@ struct SaveRelease: View {
                     var result = release.link
                     if result.isEmpty || result.hasPrefix("/") || result.lowercased().hasPrefix("pending:") {
                         let response = try await Engine.call("/api/torrents/\(release.id)/resolve-magnet",post:[:])
+                        guard !Task.isCancelled else { return }
                         result = (response["torrent"] as? Object)?.str("magnet_link") ?? ""
                     }
                     guard !result.isEmpty else { throw Failure("No resolved link was returned.") }
                     link = result
-                } catch { message = error.localizedDescription }
+                } catch {
+                    if !Task.isCancelled { message = error.localizedDescription }
+                }
             }
         }.presentationDetents([.medium,.large])
         .interactiveDismissDisabled(destination != nil && busy)
@@ -583,10 +813,18 @@ struct SaveRelease: View {
         busy = true
         defer { busy = false }
         do {
+            let before = library.receipts.session(for:p)
             let auth = try await Engine.call(p.base+"auth-status")
             let session = auth.str("session")
             guard !session.isEmpty else { throw Failure("Sign in to Cloud first.") }
-            var body:Object = ["cloudSession":session,"magnet":link,"title":release.name,"operationId":UUID().uuidString]
+            guard before == library.receipts.session(for:p) || library.receipts.session(for:p) == session else {
+                throw Failure("The Cloud account changed. Check the account and try again.")
+            }
+            library.receipts.activate(p,session:session)
+            let key = p.rawValue + ":" + session
+            let operation = operations[key] ?? UUID().uuidString
+            operations[key] = operation
+            var body:Object = ["cloudSession":session,"magnet":link,"title":release.name,"operationId":operation]
             if let id = title.tmdbID, id > 0 {
                 var identity:Object = ["title":title.name,"mediaType":title.media,"tmdbId":id]
                 if let year = Int(title.year) { identity["year"] = year }
@@ -597,9 +835,22 @@ struct SaveRelease: View {
             } else if title.id == "query" {
                 body["searchQuery"] = title.name
             }
-            try await Engine.call(p.base+"offline-add",post:body)
+            let receipt = try await Engine.call(p.base+"offline-add",post:body)
+            guard library.receipts.session(for:p) == session else {
+                throw Failure("The Cloud account changed. Check Cloud before trying again.")
+            }
+            switch CloudReceipt(receipt,session:session,operation:operation) {
+            case .confirmed: duplicate = false
+            case .duplicate: duplicate = true
+            case .pending: throw Failure("Save pending. Check Cloud for confirmation.")
+            case .unknown: throw Failure("Save unconfirmed. Check Cloud before trying again.")
+            case .rejected:
+                operations[key] = nil
+                let reason = receipt.str("error")
+                throw Failure(reason.isEmpty ? "Cloud rejected this save." : reason)
+            }
             withAnimation(reduceMotion ? nil : Motion.success) { saved = true }
-            onSaved()
+            onSaved(p,session)
         } catch {
             destination = nil
             message = error.localizedDescription

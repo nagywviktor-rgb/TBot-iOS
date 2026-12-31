@@ -4,12 +4,11 @@ mod resolve;
 use crate::engine::credentials;
 use crate::engine::search::crawl_utils::{guess_category, parse_bugu_size};
 use crate::engine::search::http::waf;
-use crate::engine::search::library::write::save_torrents;
+use crate::engine::search::library::write::{note_partial, save_torrents};
 use crate::engine::search::sources::runtime::watch_credentials;
 use crate::engine::search::task::{current_signal, with_signal, CrawlError, CrawlResult};
 use crate::engine::search::util::{
-    encode_uri_component, format_bytes, iso_now, js_string, number, parse_int, sha1_hex,
-    str_or_empty, truthy, truthy_opt, Row,
+    encode_uri_component, format_bytes, js_string, number, sha1_hex, str_or_empty, truthy_opt, Row,
 };
 use crate::engine::search::Log;
 use crate::engine::Shared;
@@ -17,7 +16,7 @@ use crate::re;
 use futures::future::{BoxFuture, Shared as SharedFuture};
 use parking_lot::Mutex;
 use request::{alist_request, AuthError};
-pub use resolve::{get_raw_url, resolve_magnet, MISSING_FILE_CODE};
+pub use resolve::resolve_magnet;
 
 use resolve::resolve_pending_sizes_in_background;
 use serde_json::{json, Value};
@@ -57,6 +56,7 @@ const SEED_ROOT: &str = "/种子库";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Account {
+    scope: String,
     host: String,
     username: String,
     password: String,
@@ -64,7 +64,7 @@ struct Account {
 
 impl Account {
     fn current(engine: &Shared) -> Self {
-        let values = credentials::snapshot(engine, "alist");
+        let (values, scope) = credentials::alist_snapshot(engine);
         let field = |key: &str| {
             values
                 .get(key)
@@ -73,6 +73,7 @@ impl Account {
                 .to_string()
         };
         Self {
+            scope,
             host: field("host"),
             username: field("username"),
             password: field("password"),
@@ -109,7 +110,15 @@ struct State {
 }
 
 struct ResolutionWork {
+    priority: AtomicBool,
+    cancel: crate::engine::search::task::Signal,
     result: SharedFuture<BoxFuture<'static, CrawlResult<Resolved>>>,
+}
+
+impl Drop for ResolutionWork {
+    fn drop(&mut self) {
+        self.cancel.abort(CrawlError::cancelled());
+    }
 }
 
 struct ResolutionGuard {
@@ -219,6 +228,15 @@ fn invalidate_account(state: &State) {
     state.local_revision.fetch_add(1, Ordering::SeqCst);
     *state.token.lock() = None;
     *state.last_auth_error.lock() = None;
+    let active: Vec<_> = state
+        .resolving
+        .lock()
+        .values()
+        .filter_map(|(_, work)| work.upgrade())
+        .collect();
+    for work in active {
+        work.cancel.abort(changed());
+    }
 }
 
 fn capture_owner(engine: &Shared, state: &State) -> RequestOwner {
@@ -276,12 +294,67 @@ fn is_torrent_name(item: &Value) -> bool {
         .is_some_and(|n| re!(r"(?i)\.torrent$").is_match(n))
 }
 
+tokio::task_local! {
+    static EXPECTED_SCOPE:String;
+}
+
+pub(super) fn check_scope(actual: &str) -> CrawlResult<()> {
+    if !actual.is_empty()
+        && EXPECTED_SCOPE
+            .try_with(|scope| scope == actual)
+            .unwrap_or(false)
+    {
+        Ok(())
+    } else {
+        Err(changed())
+    }
+}
+
+pub(crate) fn visible(row: &Row, scope: &str) -> bool {
+    let path = str_or_empty(row.get("alist_path"));
+    let link = str_or_empty(row.get("magnet_link"));
+    let source = str_or_empty(row.get("source"));
+    // SeedHub also uses the legacy path column to deduplicate a pending seed.
+    let public_seed = path
+        .strip_prefix("seedhub:")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+        && source.split(',').any(|s| s.trim() == "SeedHub");
+    if (path.is_empty() || public_seed)
+        && !link.to_ascii_lowercase().starts_with("pending:alist:")
+        && !link.starts_with('/')
+    {
+        return !source
+            .split(',')
+            .any(|s| s.trim().eq_ignore_ascii_case("AList"));
+    }
+    source == "AList"
+        && scoped_path(&path, scope).is_ok()
+        && link == format!("pending:alist:{path}")
+}
+
+fn scoped_path<'a>(key: &'a str, scope: &str) -> CrawlResult<&'a str> {
+    if scope.is_empty() {
+        return Err(changed());
+    }
+    key.strip_prefix(scope)
+        .and_then(|v| v.strip_prefix(':'))
+        .filter(|v| !v.is_empty())
+        .ok_or_else(changed)
+}
+
 pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<usize> {
     if let Some(err) = waf::cooldown_error("AList", &**log) {
         return Err(err);
     }
     log(&format!("Querying AList search API for \"{keyword}\"..."));
-    match search_inner(engine, keyword, log).await {
+    let scope = credentials::alist_scope(engine);
+    if scope.is_empty() {
+        return Err(CrawlError::new(NOT_CONFIGURED));
+    }
+    match EXPECTED_SCOPE
+        .scope(scope, search_inner(engine, keyword, log))
+        .await
+    {
         Ok(saved) => Ok(saved),
         Err(err) => {
             waf::check_waf_response("AList", &err.message, &**log);
@@ -292,24 +365,91 @@ pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<us
     }
 }
 
+const PAGE_SIZE: usize = 500;
+#[derive(Default)]
+struct Progress {
+    total: Option<usize>,
+    returned: usize,
+    paths: HashSet<(String, String)>,
+}
+impl Progress {
+    fn accept(&mut self, total: Option<usize>, items: &[Value]) -> CrawlResult<bool> {
+        if items.len() > PAGE_SIZE {
+            return Err(CrawlError::new(
+                "AList page exceeded the requested row count.",
+            ));
+        }
+        if self.total.is_some() && self.total != total {
+            note_partial("AList reported inconsistent totals.");
+        }
+        self.total = total.or(self.total);
+        let before = self.paths.len();
+        let mut invalid = false;
+        for item in items {
+            if let (Some(parent), Some(name)) = (
+                item.get("parent").and_then(Value::as_str),
+                item.get("name").and_then(Value::as_str),
+            ) {
+                if !name.is_empty() && !name.contains('/') && parent.len() + name.len() <= 4096 {
+                    self.paths.insert((parent.to_owned(), name.to_owned()));
+                    continue;
+                }
+            }
+            invalid = true;
+        }
+        if invalid {
+            note_partial("AList returned incomplete file records.");
+        }
+        if !items.is_empty() && self.paths.len() == before {
+            return Err(CrawlError::new(
+                "AList repeated a page or returned no valid file paths.",
+            ));
+        }
+        self.returned += items.len();
+        let short = items.len() < PAGE_SIZE;
+        let done = short || self.total.is_some_and(|n| self.returned >= n);
+        if done && self.total.is_some_and(|n| n != self.paths.len()) {
+            note_partial("The AList listing ended before its total could be verified.");
+        }
+        Ok(done)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SearchBudget {
+    pages: usize,
+    bytes: usize,
+    paths: HashSet<String>,
+}
+
 async fn search_variant(
     engine: &Shared,
     keyword: &str,
     kw: &str,
     log: &Log,
-) -> CrawlResult<Vec<Value>> {
+    started: &RequestOwner,
+    budget: &Mutex<SearchBudget>,
+    committed: &std::sync::atomic::AtomicUsize,
+) -> CrawlResult<()> {
+    let mut progress = Progress::default();
+    let mut page = 1usize;
+    let per_page = PAGE_SIZE;
+    let shared = state(engine);
     if kw != keyword {
-        log(&format!(
-            "AList search: Also trying keyword variant \"{kw}\"..."
-        ));
+        log("AList: searching an alternate title.");
     }
-    let mut items = Vec::new();
-    let mut page: i64 = 1;
-
-    let per_page: i64 = 500;
-    let mut total_files: i64 = 0;
     let url = format!("{}/api/fs/search", host(engine));
     loop {
+        crate::engine::search::task::throw_if_cancelled()?;
+        ensure_owner(engine, &shared, started)?;
+        {
+            let mut counts = budget.lock();
+            if counts.pages >= 16 || counts.bytes >= 24 * 1024 * 1024 || page > 10 {
+                note_partial("AList page limit reached.");
+                break;
+            }
+            counts.pages += 1;
+        }
         let response = alist_request(
             engine,
             &url,
@@ -317,7 +457,9 @@ async fn search_variant(
             5_000,
         )
         .await?;
-        let mut body = response.data();
+        budget.lock().bytes += response.body.len();
+        let (mut body, response) =
+            super::runtime::blocking(move || Ok((response.data(), response))).await?;
         if !body.is_object() {
             let raw = response.text();
             let blocked = waf::check_waf_response("AList", &raw, &**log)
@@ -369,57 +511,65 @@ async fn search_variant(
             err.data = Some(Box::new(body));
             return Err(err);
         };
-        let total = data
-            .get("total")
-            .filter(|t| truthy(t))
-            .map(|t| js_string(Some(t)));
-
-        let content = match data.get_mut("content") {
-            Some(Value::Null) => break,
-            Some(content) => content.take(),
-            None => {
-                let mut err =
-                    CrawlError::new("AList returned an invalid search response (missing content).")
-                        .code("TBOT_INVALID_SOURCE_BODY");
-                err.status = Some(response.status);
-                err.has_response = true;
-                return Err(err);
-            }
+        let total = match data.get("total") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                js_string(Some(value))
+                    .parse::<usize>()
+                    .map_err(|_| CrawlError::new("Invalid AList total."))?,
+            ),
         };
-        let Value::Array(content) = content else {
-            return Err(CrawlError::new(
-                "response.data.data.content is not iterable",
-            ));
+        let content = match data.get_mut("content").map(Value::take) {
+            Some(Value::Array(items)) => items,
+            Some(Value::Null) if total == Some(0) => Vec::new(),
+            _ => return Err(CrawlError::new("Invalid AList listing content.").code("TBOT_LAYOUT")),
         };
-        if content.is_empty() {
-            break;
-        }
-
-        if page == 1 {
-            if let Some(total) = total {
-                total_files = parse_int(&total).unwrap_or(0);
-                log(&format!(
-                    "AList search: Total matching files for \"{kw}\": {total_files}"
-                ));
+        let done = progress.accept(total, &content)?;
+        let mut rows = Vec::new();
+        {
+            let mut counts = budget.lock();
+            for item in content
+                .iter()
+                .filter(|it| !truthy_opt(it.get("is_dir")) && is_torrent_name(it))
+            {
+                let (Some(parent), Some(name)) = (
+                    item.get("parent").and_then(Value::as_str),
+                    item.get("name").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if parent.len() + name.len() > 4096 || name.contains('/') {
+                    continue;
+                }
+                let key = format!("{parent}/{name}");
+                if counts.paths.insert(key) {
+                    rows.push(pending_row(item, &started.account.scope));
+                }
             }
         }
-
-        let returned = content.len() as i64;
-        items.extend(
-            content
-                .into_iter()
-                .filter(|it| !truthy_opt(it.get("is_dir")) && is_torrent_name(it)),
-        );
-
-        if total_files > 0 && page * per_page >= total_files {
-            break;
+        if !rows.is_empty() {
+            ensure_owner(engine, &shared, started)?;
+            let stubs: Vec<Row> = rows
+                .iter()
+                .filter(|row| needs_size(row))
+                .take(12)
+                .cloned()
+                .collect();
+            let saved = save_torrents(engine, rows)
+                .await
+                .map_err(|e| CrawlError::new(e).code("TBOT_STORAGE"))?;
+            ensure_owner(engine, &shared, started)?;
+            committed.fetch_add(saved, Ordering::Relaxed);
+            if !stubs.is_empty() {
+                spawn_size_checks(engine, stubs, log);
+            }
         }
-        if returned < per_page {
+        if done {
             break;
         }
         page += 1;
     }
-    Ok(items)
+    Ok(())
 }
 
 fn keyword_variants(keyword: &str) -> Vec<String> {
@@ -443,77 +593,38 @@ fn keyword_variants(keyword: &str) -> Vec<String> {
 async fn search_inner(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<usize> {
     let shared_state = state(engine);
     let started = capture_owner(engine, &shared_state);
+    check_scope(&started.account.scope)?;
     let variants = keyword_variants(keyword);
+    let ctx = crate::engine::search::library::write::current_context();
+    let budget = ctx
+        .map(|ctx| ctx.checkpoints.lock().alist.clone())
+        .unwrap_or_default();
+    let committed = std::sync::atomic::AtomicUsize::new(0);
     let batches = futures::future::join_all(
         variants
             .iter()
-            .map(|kw| search_variant(engine, keyword, kw, log)),
+            .map(|kw| search_variant(engine, keyword, kw, log, &started, &budget, &committed)),
     )
     .await;
-
-    let mut seen_paths: HashSet<String> = HashSet::new();
-    let mut all_items: Vec<Value> = Vec::new();
-    let mut errors: Vec<CrawlError> = Vec::new();
-    for batch in batches {
-        match batch {
-            Err(err) => {
-                if err.code_is("ALIST_CREDENTIALS_CHANGED") {
-                    return Err(err);
-                }
-                errors.push(err);
-            }
-            Ok(items) => {
-                for it in items {
-                    let key = format!(
-                        "{}/{}",
-                        js_concat(it.get("parent")),
-                        js_concat(it.get("name"))
-                    );
-                    if seen_paths.insert(key) {
-                        all_items.push(it);
-                    }
-                }
-            }
+    ensure_owner(engine, &shared_state, &started)?;
+    let mut failures = batches.into_iter().filter_map(Result::err);
+    if let Some(err) = failures.next() {
+        note_partial("Some AList pages failed. Previously verified files were kept.");
+        if let Some(limit) = failures.find(crate::engine::search::scheduler::is_rate_limit_error) {
+            return Err(limit);
+        }
+        if budget.lock().paths.is_empty()
+            || err.code_is("TBOT_STORAGE")
+            || crate::engine::search::scheduler::is_rate_limit_error(&err)
+        {
+            return Err(err);
         }
     }
-    ensure_owner(engine, &shared_state, &started)?;
-    if all_items.is_empty() {
-        if let Some(first) = errors.first() {
-            return Err(first.clone());
-        }
-    }
-    for err in &errors {
-        log(&format!(
-            "AList search: keyword variant failed: {}",
-            err.message
-        ));
-    }
-
-    if all_items.is_empty() {
-        log("AList search: No matching torrent files found.");
-        return Ok(0);
-    }
-
-    log(&format!(
-        "AList search: Found {} torrents total. Saving with pending status...",
-        all_items.len()
-    ));
-
-    let rows: Vec<Row> = all_items.iter().map(pending_row).collect();
-
-    let stubs: Vec<Row> = rows.iter().filter(|row| needs_size(row)).cloned().collect();
-    ensure_owner(engine, &shared_state, &started)?;
-    let saved = save_torrents(engine, rows).await.map_err(CrawlError::new)?;
-    log(&format!(
-        "AList search: Saved {saved} torrents to database."
-    ));
-    if ensure_owner(engine, &shared_state, &started).is_ok() {
-        spawn_size_checks(engine, stubs, log);
-    }
+    let saved = committed.load(Ordering::Relaxed);
     Ok(saved)
 }
 
-fn pending_row(item: &Value) -> Row {
+fn pending_row(item: &Value, scope: &str) -> Row {
     let name = str_or_empty(item.get("name"));
     let title = re!(r"(?i)\.torrent$").replace(&name, "").into_owned();
     let parent = str_or_empty(item.get("parent"));
@@ -536,6 +647,7 @@ fn pending_row(item: &Value) -> Row {
     } else {
         "Movies"
     };
+    let clean_path = format!("{scope}:{clean_path}");
     let pending_magnet = format!("pending:alist:{clean_path}");
     let hash = sha1_hex(&pending_magnet);
 
@@ -570,7 +682,7 @@ fn pending_row(item: &Value) -> Row {
     row.insert("leechers".into(), json!(0));
     row.insert("category".into(), json!(category));
     row.insert("source".into(), json!("AList"));
-    row.insert("published_date".into(), json!(iso_now()));
+    row.insert("published_date".into(), Value::Null);
     row
 }
 
@@ -598,4 +710,84 @@ fn spawn_size_checks(engine: &Shared, stubs: Vec<Row>, log: &Log) {
 fn needs_size(row: &Row) -> bool {
     let size = number(row.get("size_bytes"));
     size.is_nan() || size <= 1024.0 * 1024.0
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::engine::fixture;
+    #[test]
+    fn progress_stops_on_a_repeat_and_detects_short_totals() {
+        let mut pages = Progress::default();
+        let batch = (0..PAGE_SIZE)
+            .map(|n| json!({"name":format!("{n}.torrent"),"parent":"/dir"}))
+            .collect::<Vec<_>>();
+        assert!(!pages.accept(Some(1000), &batch).unwrap());
+        assert!(pages.accept(Some(1000), &batch).is_err());
+        assert!(pages.accept(Some(1000), &[]).unwrap());
+        assert_eq!(pages.paths.len(), PAGE_SIZE);
+        assert!(Progress::default()
+            .accept(None, &[json!({"invalid":1})])
+            .is_err());
+    }
+    #[tokio::test]
+    async fn clear_and_relogin_hide_private_titles_and_ids() {
+        let engine = fixture::engine().await;
+        let mut events = credentials::subscribe(&engine);
+        let values =
+            json!({"host":"https://example.invalid/","username":"one","password":"fixture"});
+        credentials::save(&engine, "alist", &values).await.unwrap();
+        assert_eq!(events.try_recv().unwrap(), "alist");
+        credentials::save(&engine, "alist", &json!({"username":"one"}))
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_err());
+        assert_eq!(credentials::value(&engine, "alist", "password"), "fixture");
+        let scope = credentials::alist_scope(&engine);
+        let test = json!({"name":"Example Movie 2025 1080p.torrent","parent":"/Root","size":5020400000i64});
+        let private = pending_row(&test, &scope);
+        assert_eq!(
+            save_torrents(&engine, vec![private.clone()]).await.unwrap(),
+            1
+        );
+        let path = "/api/torrents?source=AList&query=Example%20Movie&enrich=0";
+        let (status, result) = fixture::call(&engine, path, None).await;
+        assert_eq!(status, 200);
+        let rows = result["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{result}");
+        let resolve = format!("/api/torrents/{}/resolve-magnet", rows[0]["id"]);
+        let old = json!({"name":"Example Movie 2025 720p.torrent","parent":"/Root"});
+        let mut unowned = pending_row(&old, "legacy");
+        unowned.insert("alist_path".into(), json!("/Root/old.torrent"));
+        save_torrents(&engine, vec![unowned]).await.unwrap();
+        engine.db.run("INSERT INTO torrents(title,clean_title,source,alist_path,magnet_link,info_hash,category) VALUES('Example Movie 2025 2160p','Example Movie','SeedHub','seedhub:137','magnet:?xt=urn:btih:1111111111111111111111111111111111111111','1111111111111111111111111111111111111111','Movies')",vec![]).await.unwrap();
+        for incoming in [
+            json!({"username":"two","password":"second"}),
+            json!({}),
+            values,
+        ] {
+            credentials::save(&engine, "alist", &incoming)
+                .await
+                .unwrap();
+            assert_eq!(events.try_recv().unwrap(), "alist");
+            assert!(events.try_recv().is_err());
+            let now = credentials::alist_scope(&engine);
+            assert_ne!(scope, now);
+            assert_ne!(private["info_hash"], pending_row(&test, &now)["info_hash"]);
+            assert_eq!(
+                fixture::call(&engine, path, None).await.1["items"],
+                json!([])
+            );
+            assert_eq!(
+                fixture::call(&engine, &resolve, Some(json!({}))).await.0,
+                404
+            );
+            let public = fixture::call(&engine, &path.replace("AList", "All"), None)
+                .await
+                .1;
+            assert_eq!(public["items"].as_array().unwrap().len(), 1);
+            assert_eq!(public["items"][0]["source"], "SeedHub");
+        }
+        fixture::close(engine).await;
+    }
 }

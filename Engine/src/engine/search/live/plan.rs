@@ -3,7 +3,7 @@ use super::SearchObj;
 use crate::engine::search::library::{search::source_key, translate};
 use crate::engine::search::sources;
 use crate::engine::search::task::{CrawlError, CrawlResult};
-use crate::engine::search::util::{has_cjk, js_string, squash, truthy};
+use crate::engine::search::util::{has_cjk, squash, truthy};
 use crate::engine::search::{Log, ReportFn};
 use crate::engine::Shared;
 use futures::FutureExt;
@@ -53,6 +53,7 @@ impl Keywords {
         for_translation: &str,
         cjk_input: bool,
         translation: Option<&str>,
+        selected: bool,
     ) -> Self {
         let untranslated = if for_translation.is_empty() {
             query.trim()
@@ -69,9 +70,10 @@ impl Keywords {
         let english_source_query = strip_ascii_colons(&strip_source_search_year(&english_query));
         let chinese_source_query = strip_ascii_colons(&strip_source_search_year(&chinese_query));
         let mut fetch: Vec<String> = Vec::new();
+        let minimum = if selected { 1 } else { 2 };
         for keyword in [&english_source_query, &chinese_source_query] {
             let cleaned = squash(keyword);
-            if cleaned.chars().count() >= 2
+            if cleaned.chars().count() >= minimum
                 && !fetch
                     .iter()
                     .any(|k| k.to_lowercase() == cleaned.to_lowercase())
@@ -79,7 +81,7 @@ impl Keywords {
                 fetch.push(cleaned);
             }
         }
-        let long_enough = |s: &str| s.trim().chars().count() >= 2;
+        let long_enough = |s: &str| s.trim().chars().count() >= minimum;
         let english = if has_cjk(&english_source_query) || !long_enough(&english_source_query) {
             vec![]
         } else {
@@ -214,7 +216,7 @@ pub(super) fn plan_tasks(
                         &e,
                         &kw,
                         &log,
-                        Some(merge_coverage(obj, "Knaben")),
+                        Some(merge_coverage(obj, "Knaben", &kw)),
                     )
                     .await
                 },
@@ -263,7 +265,7 @@ pub(super) fn plan_tasks(
                             &e,
                             kw,
                             &log,
-                            Some(merge_coverage(obj.clone(), "BitSearch API")),
+                            Some(merge_coverage(obj.clone(), "BitSearch API", kw)),
                         )
                         .await?;
                     }
@@ -290,7 +292,7 @@ pub(super) fn plan_tasks(
                     &category,
                     &listing,
                     &log,
-                    Some(merge_coverage(obj, "BT4G")),
+                    Some(merge_coverage(obj, "BT4G", &title)),
                 )
                 .await
             },
@@ -307,7 +309,7 @@ pub(super) fn plan_tasks(
                         &e,
                         &kw,
                         &log,
-                        Some(merge_coverage(obj, "LimeTorrents")),
+                        Some(merge_coverage(obj, "LimeTorrents", &kw)),
                     )
                     .await
                 },
@@ -320,14 +322,19 @@ pub(super) fn plan_tasks(
             continue;
         }
 
-        let usable = !sources::additional::search_keywords(&keywords.english, identity).is_empty()
+        let catalog_terms = if name == "WatchSoMuch" && keywords.english.is_empty() {
+            &keywords.chinese
+        } else {
+            &keywords.english
+        };
+        let usable = !sources::additional::search_keywords(catalog_terms, identity).is_empty()
             || (name == "WatchSoMuch"
                 && identity.and_then(|i| i.get("imdbId")).is_some_and(truthy));
         if !usable {
             continue;
         }
         let input = (
-            keywords.english.clone(),
+            catalog_terms.clone(),
             listing_filter.clone(),
             category.to_string(),
             obj.clone(),
@@ -342,7 +349,7 @@ pub(super) fn plan_tasks(
                     category,
                     defer_details: ["WatchSoMuch", "Torrentela"].contains(&name),
                     signal: obj.as_ref().map(|o| o.abort.clone()),
-                    report: Some(replace_coverage(obj, name)),
+                    report: Some(merge_coverage(obj, name, "all")),
                 };
                 sources::additional::search_source(&e, name, &kws, &log, options).await
             },
@@ -372,7 +379,7 @@ pub(super) fn plan_tasks(
                         &log,
                         seen,
                         Some(listing),
-                        Some(merge_coverage(obj, "SeedHub")),
+                        Some(merge_coverage(obj, "SeedHub", &kw)),
                     )
                     .await
                 },
@@ -384,8 +391,16 @@ pub(super) fn plan_tasks(
             tasks.push(task(
                 "Torrent Claw (VIP)",
                 engine,
-                keyword.clone(),
-                |e, kw, log| async move { sources::torrentclaw::search(&e, &kw, &log).await },
+                (keyword.clone(), obj.clone()),
+                |e, (kw, obj), log| async move {
+                    sources::torrentclaw::search(
+                        &e,
+                        &kw,
+                        &log,
+                        Some(merge_coverage(obj, "Torrent Claw (VIP)", &kw)),
+                    )
+                    .await
+                },
             ));
         }
     }
@@ -398,46 +413,85 @@ pub(super) fn note_mini4k_sign_in(obj: &SearchObj) {
     }
 }
 
-fn merge_coverage(obj: Option<Arc<SearchObj>>, source: &'static str) -> ReportFn {
-    Arc::new(move |coverage: Value| {
+// Each adapter reports cumulative progress for one keyword. Replace that
+// keyword's latest snapshot, then add across keywords once, including retries.
+fn merge_coverage(obj: Option<Arc<SearchObj>>, source: &'static str, query: &str) -> ReportFn {
+    let key = query.to_lowercase();
+    Arc::new(move |coverage| {
         let Some(obj) = &obj else { return };
         let mut state = obj.state.lock();
-        let Some(src) = state.sources.get_mut(source) else {
+        if state.is_finished || state.is_cancelled {
             return;
-        };
-        let partial = src.get("partial").map(truthy).unwrap_or(false)
-            || coverage.get("partial").map(truthy).unwrap_or(false);
-        src.insert("partial".into(), json!(partial));
-        let mut reasons: Vec<String> = Vec::new();
-        for r in [
-            src.get("coverage").and_then(|c| c.get("reason")),
-            coverage.get("reason"),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let r = js_string(Some(r));
-            if truthy(&json!(r)) && !reasons.contains(&r) {
-                reasons.push(r);
-            }
         }
-        let mut merged = coverage.as_object().cloned().unwrap_or_default();
-        merged.insert("partial".into(), json!(partial));
-        merged.insert("reason".into(), json!(reasons.join("; ")));
-        src.insert("coverage".into(), Value::Object(merged));
+        if let Some(src) = state.sources.get_mut(source) {
+            record_coverage(src, &key, coverage);
+        }
     })
 }
 
-fn replace_coverage(obj: Option<Arc<SearchObj>>, name: &'static str) -> ReportFn {
-    Arc::new(move |coverage: Value| {
-        let Some(obj) = &obj else { return };
-        let mut state = obj.state.lock();
-        if let Some(src) = state.sources.get_mut(name) {
-            src.insert(
-                "partial".into(),
-                json!(coverage.get("partial") == Some(&json!(true))),
-            );
-            src.insert("coverage".into(), coverage);
+fn record_coverage(src: &mut serde_json::Map<String, Value>, key: &str, coverage: Value) {
+    let mut reports = src
+        .remove("coverage")
+        .and_then(|mut c| c.get_mut("queries").map(Value::take))
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut merged = coverage.as_object().cloned().unwrap_or_default();
+    reports.insert(key.to_string(), coverage);
+    for field in [
+        "pagesFetched",
+        "pagesRequested",
+        "pagesFailed",
+        "detailsFetched",
+        "detailsRequested",
+        "results",
+        "rows",
+    ] {
+        let mut counts = reports
+            .values()
+            .filter_map(|r| r.get(field)?.as_u64())
+            .peekable();
+        if counts.peek().is_some() {
+            merged.insert(field.into(), json!(counts.fold(0u64, u64::saturating_add)));
         }
-    })
+    }
+    let partial = reports
+        .values()
+        .any(|v| v.get("partial").is_some_and(truthy));
+    let mut reasons = Vec::new();
+    for reason in reports
+        .values()
+        .filter_map(|v| v.get("reason")?.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    }
+    merged.insert("reason".into(), json!(reasons.join("; ")));
+    merged.insert("partial".into(), json!(partial));
+    merged.insert("queries".into(), Value::Object(reports));
+    src.insert("partial".into(), json!(partial));
+    src.insert("coverage".into(), Value::Object(merged));
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn retries_replace_only_their_own_query() {
+        let mut src = serde_json::Map::new();
+        for (q, n) in [("one", 1), ("two", 2), ("two", 3)] {
+            record_coverage(
+                &mut src,
+                q,
+                json!({"pagesRequested":3,"pagesFetched":n,"partial":n<3}),
+            );
+        }
+        assert_eq!(src["coverage"]["pagesRequested"], 6);
+        assert_eq!(src["coverage"]["pagesFetched"], 4);
+        assert_eq!(src["partial"], true);
+    }
 }

@@ -18,6 +18,7 @@ import SwiftUI
                 }
             }
             .environment(library)
+            .background(SceneFrameRate().allowsHitTesting(false).accessibilityHidden(true))
             .preferredColorScheme(appearance == "System" ? nil : (appearance == "Light" ? .light : .dark))
             .task { if !library.ready { await library.boot() } }
         }
@@ -35,17 +36,22 @@ private struct Art: View {
     let title: Title
     let origin: PosterOrigin
     let radius: CGFloat
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         Rectangle().fill(.quaternary).overlay {
-            AsyncImage(url:URL(string:title.image)) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFill()
-                        .modifier(ArtworkReveal())
-                        .onAppear { origin.image = image }
-                } else {
-                    Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary)
-                }
+            GeometryReader { bounds in
+                let longest = max(bounds.size.width,bounds.size.height)
+                let budget = ArtworkSize.pixels(edge:longest,scale:displayScale)
+                Artwork(url:URL(string:title.image),pixels:budget) { phase in
+                    if let image = phase.image {
+                        image.resizable().scaledToFill()
+                            .modifier(ArtworkReveal())
+                            .onAppear { origin.image = image }
+                    } else {
+                        Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary)
+                    }
+                }.frame(width:bounds.size.width,height:bounds.size.height)
             }
         }.clippedSurface(.rect(cornerRadius:radius)).accessibilityLabel(title.name)
         .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { rect in
@@ -87,13 +93,22 @@ struct Home: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var sources: Title?
     @FocusState private var editing: Bool
-    @State private var displayedTerm = ""
+    private struct SuggestionRequest: Equatable {
+        let term:String
+        let version:UInt
+    }
+    @State private var displayed:SuggestionRequest?
+    @State private var suggestionsNotice = ""
     @State private var nearEnd = false
-    @State private var spinnerTerm = ""
+    @State private var feedPosition = ScrollPosition(idType:String.self)
+    @State private var likesPosition = ScrollPosition(idType:String.self)
+    @State private var spinner:SuggestionRequest?
     @Environment(\.dynamicTypeSize) private var typeSize
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private var suggestionRequest:SuggestionRequest { SuggestionRequest(term:term,version:library.checks.version) }
     private var phase: TitleSearchPhase {
-        TitleSearchPhase(active:searchPresented || (editing && !showingCloud),term:term,displayedTerm:displayedTerm)
+        let current = displayed?.version == library.checks.version ? displayed?.term : nil
+        return TitleSearchPhase(active:searchPresented || (editing && !showingCloud),term:term,displayedTerm:current ?? "")
     }
     private var titles: [Title] { likedOnly ? library.likes : library.feed }
     private var automaticPage: Int? {
@@ -117,6 +132,7 @@ struct Home: View {
                 .overlay {
                     if let detail {
                         Detail(title:detail.title,origin:detail.origin,safeArea:proxy.safeAreaInsets,
+                               visible:!showingCloud && sources == nil,
                                dismiss:{ self.detail = nil },showSources:{ sources = $0 },showCloud:openCloud)
                             .id(detail.title.id)
                             .ignoresSafeArea()
@@ -142,12 +158,8 @@ struct Home: View {
     private var compact: Bool { showingCloud ? cloud.compact : homeCompact }
 
     private func beginSearch() {
-        if compact {
-            withAnimation(reduceMotion ? nil : Motion.browse(compact:false)) {
-                if showingCloud { cloud.compact = false }
-                else { homeCompact = false }
-            }
-        }
+        if showingCloud { cloud.compact = false }
+        else { homeCompact = false }
         if !showingCloud { searchPresented = true }
         editing = true
     }
@@ -256,7 +268,7 @@ struct Home: View {
                 case .blank:
                     recentSearches.transition(.opacity)
                 case .loading:
-                    if spinnerTerm == term {
+                    if spinner == suggestionRequest {
                         ProgressView("Searching…")
                             .transition(.opacity)
                     }
@@ -268,37 +280,34 @@ struct Home: View {
             .frame(maxWidth:.infinity,maxHeight:.infinity)
             .background(Color(uiColor:.systemBackground))
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
-            .toolbar(homeCompact ? .hidden : .visible,for:.navigationBar)
-            .toolbar {
-                if phase == .home && !likedOnly {
-                    ToolbarItem(placement:.principal) {
-                        TBotWordmark().fill(.primary).frame(width:65,height:20)
-                            .accessibilityLabel("TBot").accessibilityAddTraits(.isHeader)
-                    }
-                }
-                ToolbarItem(placement:.topBarLeading) {
+            .toolbar(.hidden,for:.navigationBar)
+            .safeAreaInset(edge:.top,spacing:0) {
+                BrowseHeader(compact:homeCompact) {
                     Button(likedOnly ? "Home" : "Likes",systemImage:likedOnly ? "house" : "heart") {
                         editing = false
                         searchPresented = false
                         query = ""
                         likedOnly.toggle()
                     }
-                }
-                ToolbarItem(placement:.topBarTrailing) {
+                } heading: {
+                    if phase == .home && !likedOnly {
+                        TBotWordmark().fill(.primary).frame(width:65,height:20).accessibilityLabel("TBot")
+                    } else { Text(screenTitle) }
+                } trailing: {
                     Button("Settings",systemImage:"gearshape") { editing = false; settings = true }
                 }
             }
             .navigationDestination(isPresented:$showingCloud) {
-                Cloud(provider:$provider,controls:cloud,editing:editing)
+                Cloud(provider:$provider,controls:cloud,editing:editing,goBack:{ showingCloud = false })
             }
-            .tbotSheet(isPresented:$settings,onDismiss:{ Task { await library.reload() } }) { SettingsScreen() }
+            .tbotSheet(isPresented:$settings) { SettingsScreen() }
             .sensoryFeedback(.selection,trigger:likedOnly)
-            .task(id:term) { [text = term] in await search(text) }
-            .task(id:term) { [text = term] in
-                spinnerTerm = ""
-                guard !text.isEmpty else { return }
+            .task(id:suggestionRequest) { [request = suggestionRequest] in await search(request) }
+            .task(id:suggestionRequest) { [request = suggestionRequest] in
+                spinner = nil
+                guard !request.term.isEmpty else { return }
                 do { try await Task.sleep(for:.milliseconds(480)) } catch { return }
-                if term == text && phase == .loading { spinnerTerm = text }
+                if request == suggestionRequest && phase == .loading { spinner = request }
             }
         }
     }
@@ -315,7 +324,14 @@ struct Home: View {
             if waiting {
                 CatalogSkeleton(columns:columns)
             } else {
-                posterGrid(columns:columns)
+                if !likedOnly && !library.feedWarning.isEmpty && !titles.isEmpty {
+                    HStack {
+                        Text(library.feedWarning).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Retry") { Task { await library.reload() } }.disabled(library.loading)
+                    }.font(.subheadline).padding(.horizontal,16)
+                }
+                posterGrid(columns:columns).scrollTargetLayout()
             }
             if !likedOnly && !titles.isEmpty {
                 if library.loading { ProgressView().padding() }
@@ -335,6 +351,7 @@ struct Home: View {
             if page == automaticPage { await library.reload(page:page) }
         }
         .modifier(BrowseControls(compact:$homeCompact,enabled:phase == .home && !likedOnly))
+        .scrollPosition(likedOnly ? $likesPosition : $feedPosition)
         .id(likedOnly)
         .scrollDismissesKeyboard(.immediately)
         .overlay {
@@ -401,7 +418,9 @@ struct Home: View {
     }
     private var results: some View {
         List {
-            if matches.isEmpty { Text("No matching titles").foregroundStyle(.secondary) }
+            if !suggestionsNotice.isEmpty {
+                Text(suggestionsNotice).foregroundStyle(.secondary)
+            } else if matches.isEmpty { Text("No matching titles").foregroundStyle(.secondary) }
             ForEach(matches) { t in
                 titleButton(t) { origin in
                     HStack(spacing:12) {
@@ -417,9 +436,14 @@ struct Home: View {
                 }
                 .swipeActions { Button(library.liked(t) ? "Unlike" : "Like",systemImage:"heart") { library.toggle(t) }.tint(.pink) }
             }
-            Button { direct() } label: {
-                let action = library.sourceAction(for:Title(id:"query",name:term))
-                Label("\(action) for “\(term)”",systemImage:"magnifyingglass")
+            if term.count < 2 {
+                Text("Select a title above or enter at least two characters to search sources.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Button { direct() } label: {
+                    let action = library.sourceAction(for:Title(id:"query",name:term))
+                    Label("\(action) for “\(term)”",systemImage:"magnifyingglass")
+                }
             }
         }
         .listStyle(.plain)
@@ -464,23 +488,23 @@ struct Home: View {
         showingCloud = true
     }
     private func direct() {
-        guard !term.isEmpty else { return }
+        guard term.count >= 2 else { return }
         library.remember(term)
         editing = false
         sources = Title(id:"query",name:term)
     }
-    private func search(_ text:String) async {
-        guard !Task.isCancelled, term == text else { return }
-        guard text != displayedTerm else { return }
-        guard !text.isEmpty else {
-            displayedTerm = ""
+    private func search(_ request:SuggestionRequest) async {
+        guard !Task.isCancelled, suggestionRequest == request, displayed != request else { return }
+        guard !request.term.isEmpty else {
+            displayed = nil
             matches = []
             return
         }
         do { try await Task.sleep(for:.milliseconds(300)) } catch { return }
-        let rows = await Catalog.matches(text)
-        guard !Task.isCancelled, term == text else { return }
-        matches = rows
-        displayedTerm = text
+        let response = await Catalog.matches(request.term)
+        guard !Task.isCancelled, suggestionRequest == request else { return }
+        suggestionsNotice = response.notice
+        matches = response.rows
+        displayed = request
     }
 }

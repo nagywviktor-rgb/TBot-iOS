@@ -115,9 +115,6 @@ impl State {
             self.remove_task(&hash);
         }
     }
-    pub fn needs_polling(&self) -> bool {
-        self.needs_polling_for(None)
-    }
     pub fn needs_polling_for(&self, owner: Option<&String>) -> bool {
         self.offline_tasks.values().any(|t| {
             owner.is_none_or(|o| &t.owner == o)
@@ -255,7 +252,7 @@ impl Cloud {
             && !matches!(e.response, Some(401 | 403))
     }
 
-    fn normalize_folder_name<'a>(name: &'a str) -> &'a str {
+    fn normalize_folder_name(name: &str) -> &str {
         if name == LEGACY_YUN_DOWNLOADS_FOLDER {
             YUN_DOWNLOADS_FOLDER
         } else {
@@ -772,38 +769,7 @@ impl Cloud {
         .await?;
         self.key(ctx, cookie)?;
         let list = Arc::new(list);
-        let newly_done = {
-            let mut state = self.state.lock();
-            let prior: HashSet<_> = state
-                .task_list_cache
-                .1
-                .as_ref()
-                .filter(|_| state.task_list_cache.2.as_ref() == Some(&account))
-                .into_iter()
-                .flat_map(|tasks| tasks.iter())
-                .filter(|task| remote_done(task) && !remote_failed(task))
-                .map(task_hash)
-                .collect();
-            let done = list
-                .iter()
-                .filter(|task| remote_done(task) && !remote_failed(task))
-                .map(task_hash)
-                .filter(|hash| !hash.is_empty() && !prior.contains(hash))
-                .collect();
-            state.task_list_cache = (self.now(), Some(list.clone()), Some(account.clone()));
-            done
-        };
-        if let Some(engine) = self.engine.upgrade() {
-            let completed_ctx = Ctx {
-                owner: Some(account),
-            };
-            if crate::engine::subtitles::downloads_completed(&engine, &completed_ctx, &newly_done)
-                .await
-                .is_err()
-            {
-                crate::log::log("[Subtitles] Could not wake completed downloads; scheduled retries remain active.");
-            }
-        }
+        self.state.lock().task_list_cache = (self.now(), Some(list.clone()), Some(account));
         Ok(list)
     }
 
@@ -894,7 +860,20 @@ impl Cloud {
         if Some(&tracked.owner) != current.as_ref() {
             return None;
         }
-        tracked.percent = tracked.percent.max(parse_percent(task));
+        let failed = remote_failed(task);
+        let done = remote_done(task);
+        if (tracked.done, tracked.failed) != (done, failed) {
+            tracked.finished_at = 0;
+            tracked.root_id = None;
+            tracked.cloud_ready = false;
+            tracked.cloud_missing = false;
+            tracked.cloud_error.clear();
+            tracked.task_file_id = None;
+            tracked.delete_file_id = None;
+        }
+        tracked.percent = parse_percent(task);
+        tracked.done = done;
+        tracked.failed = failed;
         let delete_id = delete_id(task);
         if !delete_id.is_empty() {
             tracked.delete_file_id = Some(delete_id);
@@ -903,17 +882,14 @@ impl Cloud {
         if !file_id.is_empty() {
             tracked.task_file_id = Some(file_id);
         }
-        if remote_failed(task) {
-            tracked.failed = true;
-            tracked.done = false;
-            tracked.status = "failed".into();
-        } else if remote_done(task) {
-            tracked.done = true;
-            tracked.failed = false;
-            tracked.status = "done".into();
+        tracked.status = if failed {
+            "failed"
+        } else if done {
+            "done"
         } else {
-            tracked.status = "downloading".into();
+            "downloading"
         }
+        .into();
         if jsv::truthy(task.get("name")) {
             tracked.name = task["name"].clone();
         }
@@ -1118,33 +1094,6 @@ pub(crate) fn match_item_by_name(rows: &[Item], name: &str) -> Result<Option<Ite
     Ok(matches.first().map(|i| (*i).clone()))
 }
 
-pub fn base32_btih_to_hex(value: &str) -> Option<String> {
-    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let text = value.trim().trim_end_matches('=').to_uppercase();
-    if text.len() != 32
-        || !text
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
-    {
-        return None;
-    }
-    let (mut bits, mut buffer, mut bytes) = (0u32, 0u64, Vec::new());
-    for c in text.chars() {
-        let n = ALPHABET.find(c)? as u64;
-        buffer = ((buffer << 5) | n) & 0xffff_ffff;
-        bits += 5;
-        if bits >= 8 {
-            bytes.push(((buffer >> (bits - 8)) & 0xff) as u8);
-            bits -= 8;
-        }
-    }
-    (bytes.len() == 20).then(|| hex::encode(bytes))
-}
-
-fn is_hex40(v: &str) -> bool {
-    v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn is_hex32(v: &str) -> bool {
     v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1159,9 +1108,6 @@ pub fn ed2k_identity(link: &str) -> Option<String> {
 pub fn normalize_offline_hash(raw: Option<&Value>) -> Option<String> {
     let value = jsv::string_if_truthy(raw);
     let value = value.trim();
-    if is_hex40(value) {
-        return Some(value.to_lowercase());
-    }
     if let Some(hex) = value
         .get(..5)
         .filter(|p| p.eq_ignore_ascii_case("ed2k:"))
@@ -1170,7 +1116,9 @@ pub fn normalize_offline_hash(raw: Option<&Value>) -> Option<String> {
     {
         return Some(format!("ed2k:{}", hex.to_lowercase()));
     }
-    base32_btih_to_hex(value)
+    let bare = value.trim_end_matches('=');
+    let value = if bare.len() == 32 { bare } else { value };
+    tbot_native_shared::resources::identity::normalize_btih(value)
 }
 
 pub fn offline_task_identity(raw: Option<&Value>) -> Option<String> {
@@ -1298,41 +1246,37 @@ pub fn parse_percent(task: &Value) -> f64 {
         .map(|k| task.get(*k))
         .find(|v| !matches!(v, None | Some(Value::Null)))
         .flatten();
-    let text = jsv::string_or_empty(raw).replace('%', "");
-    let n = parse_float(&text);
-    if !n.is_finite() {
-        return 0.0;
-    }
-    super::bitrate::js_round(n).clamp(0.0, 100.0)
+    let text = jsv::string_or_empty(raw);
+    let text = text.trim();
+    text.strip_suffix('%')
+        .unwrap_or(text)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|p| p.is_finite() && (0.0..=100.0).contains(p))
+        .unwrap_or(0.0)
 }
 
-pub fn parse_float(text: &str) -> f64 {
-    static FLOAT: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"^[+-]?(Infinity|[0-9]+\.?[0-9]*([eE][+-]?[0-9]+)?|\.[0-9]+([eE][+-]?[0-9]+)?)")
-            .unwrap()
-    });
-    let t = text.trim_start();
-    match FLOAT.find(t) {
-        Some(m) if m.as_str().ends_with("Infinity") => {
-            if m.as_str().starts_with('-') {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            }
-        }
-        Some(m) => m.as_str().parse().unwrap_or(f64::NAN),
-        None => f64::NAN,
-    }
+fn status_code(task: &Value) -> Option<i64> {
+    let status = task.get("status")?;
+    status
+        .as_i64()
+        .or_else(|| status.as_str()?.trim().parse().ok())
 }
 
 pub fn remote_done(task: &Value) -> bool {
-    jsv::parse_int(task.get("status")) == Some(2)
-        || parse_percent(task) >= 100.0
-        || task.get("done") == Some(&Value::Bool(true))
+    // A progress field describes bytes. Even 100% can precede server-side finalization.
+    if remote_failed(task) || task.get("done") == Some(&Value::Bool(false)) {
+        return false;
+    }
+    match task.get("status") {
+        None | Some(Value::Null) => task.get("done") == Some(&Value::Bool(true)),
+        _ => status_code(task) == Some(2),
+    }
 }
 
 pub fn remote_failed(task: &Value) -> bool {
-    jsv::parse_int(task.get("status")) == Some(-1) || task.get("failed") == Some(&Value::Bool(true))
+    status_code(task) == Some(-1) || task.get("failed") == Some(&Value::Bool(true))
 }
 
 pub fn find_task_by_hash<'a>(list: &'a [Value], hash: &str) -> Option<&'a Value> {
@@ -1353,22 +1297,6 @@ pub fn received_id(data: &Value) -> String {
         }
     }
     String::new()
-}
-
-pub fn decode_uri_component(s: &str) -> Result<String, CloudError> {
-    let bytes = s.as_bytes();
-    let hex = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_hexdigit);
-    if bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'%' && !(hex(i + 1) && hex(i + 2)))
-    {
-        return Err(CloudError::plain("URI malformed"));
-    }
-    percent_encoding::percent_decode_str(s)
-        .decode_utf8()
-        .map(|c| c.into_owned())
-        .map_err(|_| CloudError::plain("URI malformed"))
 }
 
 static TITLE_UNSAFE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"[/\\:|*?"<>]"#).unwrap());
@@ -1393,9 +1321,6 @@ pub struct Normalized {
     pub hash: String,
 }
 
-static XT: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)((?:^|[?&])xt=urn:btih:)([^&]+)").unwrap());
-static DN: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)((?:^|[?&])dn=)([^&]+)").unwrap());
-
 const TRACKERS: [&str; 7] = [
     "udp://tracker.opentrackr.org:1337/announce",
     "udp://tracker.coppersurfer.tk:6969/announce",
@@ -1417,45 +1342,54 @@ pub fn normalize_magnet(
             None => Err("eD2k link is missing its file hash."),
         });
     }
-    if !text.starts_with("magnet:") {
-        return Ok(Err(
-            "Link is not a supported 115 offline-download link yet.",
-        ));
+    if !text
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("magnet:?"))
+    {
+        return Ok(Err("This type of download link is not supported."));
     }
-    let Some(m) = XT.captures(&text) else {
+    let Some(ids) = tbot_native_shared::resources::identity::magnet_hashes(&text) else {
+        return Ok(Err(
+            "Magnet link has a missing, invalid or conflicting hash.",
+        ));
+    };
+    let Some(hex) = ids.btih else {
         return Ok(Err("Magnet link is missing a BTIH hash."));
     };
-    let raw_hash = decode_uri_component(&m[2])?.trim().to_string();
-    let hex = if is_hex40(&raw_hash) {
-        Some(raw_hash.to_lowercase())
-    } else {
-        base32_btih_to_hex(&raw_hash)
-    };
-    let Some(hex) = hex else {
-        return Ok(Err("Magnet link has an invalid BTIH hash."));
-    };
-    let mut magnet = XT
-        .replacen(&text, 1, |c: &regex::Captures| format!("{}{}", &c[1], hex))
-        .into_owned();
-
-    if let Some(dn) = DN.captures(&magnet) {
-        let raw_dn = decode_uri_component(&dn[2])?.trim().to_string();
-        let cleaned = clean_title_for_magnet(&raw_dn);
-        if !cleaned.is_empty() {
-            magnet = DN
-                .replacen(&magnet, 1, |c: &regex::Captures| {
-                    format!("{}{}", &c[1], encode_uri_component(&cleaned))
-                })
-                .into_owned();
-        }
-    } else if jsv::truthy(title) {
-        let cleaned = clean_title_for_magnet(&jsv::string(title));
-        if !cleaned.is_empty() {
-            magnet.push_str(&format!("&dn={}", encode_uri_component(&cleaned)));
-        }
+    let mut magnet = format!("magnet:?xt=urn:btih:{hex}");
+    if let Some(v2) = ids.btmh {
+        magnet.push_str(&format!("&xt=urn:btmh:{v2}"));
     }
-
-    if !magnet.contains("&tr=") {
+    // Send exactly the identity we will use to match the receipt. Preserve
+    // tracker parameters verbatim, including any escaping in signed URLs.
+    let mut name = String::new();
+    let mut has_tracker = false;
+    let query = text[8..].split('#').next().unwrap_or_default();
+    for field in query.split('&').filter(|s| !s.is_empty()) {
+        let (key, value) = field.split_once('=').unwrap_or((field, ""));
+        let key = percent_encoding::percent_decode_str(key).decode_utf8_lossy();
+        if key.eq_ignore_ascii_case("xt") {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("dn") {
+            if name.is_empty() {
+                let decoded = crate::engine::search::util::decode_uri_component(value)
+                    .ok_or_else(|| CloudError::plain("URI malformed"))?;
+                name = clean_title_for_magnet(&decoded);
+            }
+            continue;
+        }
+        has_tracker |= key.eq_ignore_ascii_case("tr") && !value.is_empty();
+        magnet.push('&');
+        magnet.push_str(field);
+    }
+    if name.is_empty() && jsv::truthy(title) {
+        name = clean_title_for_magnet(&jsv::string(title));
+    }
+    if !name.is_empty() {
+        magnet.push_str(&format!("&dn={}", encode_uri_component(&name)));
+    }
+    if !has_tracker {
         for tr in TRACKERS {
             magnet.push_str(&format!("&tr={}", encode_uri_component(tr)));
         }

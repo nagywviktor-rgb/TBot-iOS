@@ -283,49 +283,121 @@ pub fn movie_year(s: &str, w: &str, opts: &Value) -> bool {
 pub fn known_seasons(opts: &Value) -> Vec<Value> {
     arr(&evidence::identity(opts)["seasons"]).iter().filter(|s|num(&text(&s["number"]))>0.&&test(r"^\d{4}$",&text(&s["year"]),false)).map(|s|json!({"number":num(&text(&s["number"])),"year":num(&text(&s["year"])),"name":text(&s["name"])})).collect()
 }
-pub fn stated_season(s: &str) -> f64 {
-    let s = s.nfkc().collect::<String>();
-    let r = rx(
-        r"(?:^|[^a-z0-9])s(\d{1,2})(?:[.\s-]*e\d{1,4}(?:v\d+)?(?:e\d{1,4})*)?(?=$|[^a-z0-9])|\bseason[.\s_-]*(\d{1,2})\b|第\s*([0-9]{1,2}|[一二三四五六七八九十])\s*季|(?:^|[^0-9])(\d{1,2})x\d{2,3}(?=$|[^0-9])",
-        true,
-    );
-    let mut found: Vec<f64> = vec![];
-    for c in r.captures_iter(&s) {
-        let c = c.expect("season");
-        let raw = [1, 2, 3, 4]
-            .iter()
-            .filter_map(|&i| c.get(i))
-            .next()
-            .map(|m| m.as_str())
-            .unwrap_or("");
-        let parsed = num(raw);
-        let n = if parsed != 0. && !parsed.is_nan() {
-            parsed
-        } else {
-            let v = c.get(3).map(|m| m.as_str()).unwrap_or("");
-            ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"]
-                .iter()
-                .position(|&x| x == v)
-                .map(|n| (n + 1) as f64)
-                .unwrap_or(f64::NAN)
-        };
-        if !found.iter().any(|v| *v == n || (v.is_nan() && n.is_nan())) {
-            found.push(n)
+// The Cloud filename parser uses the same 0…999 grammar. Reject malformed
+// compounds instead of guessing from the first or last numeral.
+fn ordinal(value: &str) -> Option<u16> {
+    if value.is_empty() {
+        return None;
+    }
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse().ok().filter(|n| *n <= 999);
+    }
+    fn digit(s: &str) -> Option<u16> {
+        match s {
+            "零" | "〇" => Some(0),
+            "一" => Some(1),
+            "二" | "两" | "兩" => Some(2),
+            "三" => Some(3),
+            "四" => Some(4),
+            "五" => Some(5),
+            "六" => Some(6),
+            "七" => Some(7),
+            "八" => Some(8),
+            "九" => Some(9),
+            _ => None,
         }
     }
+    fn small(s: &str, implicit: bool) -> Option<u16> {
+        match s.split_once('十') {
+            None => digit(s),
+            Some((a, b)) => {
+                let tens = if implicit && a.is_empty() {
+                    1
+                } else {
+                    digit(a).filter(|n| *n != 0)?
+                };
+                let ones = if b.is_empty() {
+                    0
+                } else {
+                    digit(b).filter(|n| *n != 0)?
+                };
+                Some(tens * 10 + ones)
+            }
+        }
+    }
+    let Some((a, b)) = value.split_once('百') else {
+        return small(value, true);
+    };
+    let hundreds = 100 * digit(a).filter(|v| *v > 0)?;
+    if b.is_empty() {
+        return Some(hundreds);
+    }
+    if let Some(ones) = b.strip_prefix(['零', '〇']) {
+        return Some(hundreds + digit(ones).filter(|n| *n > 0)?);
+    }
+    Some(hundreds + small(b, false).filter(|n| *n >= 10)?)
+}
+
+pub fn stated_season(s: &str) -> f64 {
+    let s = s.nfkc().collect::<String>();
     if test(
-        r"\bs\d{1,2}\s*[-~]\s*s?\d{1,2}\b|\bseasons\b|[0-9一二三四五六七八九十]\s*[-~到至]\s*[0-9一二三四五六七八九十]+\s*季",
+        r"(?:^|[^a-z0-9])s(?:eason)?[._\s]*\d{1,3}\s*[-–—~+&至到]\s*s?\d{1,3}(?!\d|p|bit|fps|k)|\bseasons\b|[0-9零〇一二两兩三四五六七八九十百](?:\s*季)?\s*[-–—~+&到至、]\s*第?[0-9零〇一二两兩三四五六七八九十百]+\s*季",
         &s,
         true,
     ) {
         return 0.;
     }
-    if found.len() == 1 {
-        found[0]
-    } else {
-        0.
+    let pattern = rx(
+        r"(?:^|[^a-z0-9])s([0-9]{1,3})(?:[.\s_-]*e\d{1,4}(?:v\d+)?(?:e\d{1,4})*)?(?=$|[^a-z0-9])|(?:^|[^a-z0-9])season[.\s_-]*([0-9]{1,3})(?=$|[^a-z0-9])|第\s*([0-9零〇一二两兩三四五六七八九十百]+)\s*季|(?:^|[^0-9])([0-9]{1,2})x\d{2,3}(?=$|[^0-9])",
+        true,
+    );
+    let mut found = None;
+    for capture in pattern.captures_iter(&s) {
+        let Ok(capture) = capture else { return 0. };
+        let Some(n) = (1..=4)
+            .find_map(|i| capture.get(i))
+            .and_then(|m| ordinal(m.as_str()))
+        else {
+            return 0.;
+        };
+        if found.is_some_and(|other| other != n) {
+            return 0.;
+        }
+        found = Some(n);
     }
+    f64::from(found.unwrap_or_default())
 }
+
+pub(super) fn season_conflict(title: &str, opts: &Value) -> bool {
+    let pick = evidence::identity(opts);
+    if pick["mediaType"] != "tv"
+        || pick["seasonCountTrusted"] == false
+        || !truthy(&pick["title"])
+        || !(truthy(&pick["id"]) || truthy(&pick["imdbId"]))
+    {
+        return false;
+    }
+    let Some(count) = pick["seasonCount"]
+        .as_u64()
+        .filter(|n| (1..=999).contains(n))
+    else {
+        return false;
+    };
+    let n = stated_season(title);
+    if n <= count as f64 {
+        return false;
+    }
+    // Concrete scheduled/alternate seasons override a summary count.
+    !arr(&pick["seasons"])
+        .iter()
+        .any(|s| num(&text(&s["number"])) == n)
+        && !test(
+            r"\b(?:specials?|ovas?|oads?|cour|part|split|absolute|upcoming|preview|trailer)\b|特别篇|特別篇|番外|预告|預告",
+            title,
+            true,
+        )
+}
+
 fn episode_name_years(s: &str) -> String {
     let Some(m) = rx(
         r"(?:^|[^a-z0-9])(?:s\d{1,2}[.\s_-]*e\d{1,4}|\d{1,2}x\d{2,3})(?=$|[^a-z0-9])",
@@ -644,6 +716,22 @@ fn numbered(s: &str, opts: &Value) -> bool {
         if p.is_empty() || !test("[a-z]", &p.join(""), false) {
             continue;
         }
+        // A one-character edit in a title can change the film (e.g. II to III).
+        // A conflicting part number outranks spelling recovery, even in the same year.
+        if p.len() >= 2 {
+            let last = p.len() - 1;
+            if let Some(selected @ 2..=10) = super::variants::number(&p[last]) {
+                for window in words.windows(p.len()) {
+                    if window[..last] == p[..last]
+                        && super::variants::number(&window[last])
+                            .is_some_and(|n| n != selected && n <= 10)
+                        && !prepared.known.contains(&window.join(" "))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
         for i in 0..words.len().saturating_sub(p.len()) {
             if words[i..i + p.len()] != p[..] {
                 continue;
@@ -675,16 +763,13 @@ fn numbered(s: &str, opts: &Value) -> bool {
             .is_some_and(|n| !parts.contains(&n))
     })
 }
-fn chapter(s: &str) -> f64 {
-    cap(r"\bchapters?[.\s_-]*(ii|iii|iv|v|[1-9]\d?)\b", s, true)
-        .map(|c| match c[1].to_lowercase().as_str() {
-            "ii" => 2.,
-            "iii" => 3.,
-            "iv" => 4.,
-            "v" => 5.,
-            n => num(n),
-        })
-        .unwrap_or(0.)
+fn labeled_part(s: &str) -> Option<u8> {
+    let marker = cap(
+        r"(?:^|[^a-z0-9])(?:chapters?|part)[.\s_-]+([a-z]+|[1-9]\d?)(?=$|[^a-z0-9])",
+        s,
+        true,
+    )?;
+    super::variants::number(&marker[1])
 }
 pub fn sequel(s: &str, opts: &Value) -> bool {
     if numbered(s, opts) {
@@ -698,12 +783,12 @@ pub fn sequel(s: &str, opts: &Value) -> bool {
     } else {
         text(&opts["query"])
     };
-    if chapter(s) >= 2. && chapter(s) != chapter(&name) {
-        return true;
-    }
-    let part = r"\bpart[.\s_-]*(?:[2-9]|two|ii|iii|iv)\b";
-    if test(part, s, true) && !test(part, &name, true) {
-        return true;
+    if let Some(candidate) = labeled_part(s) {
+        match labeled_part(&name) {
+            Some(selected) if candidate != selected => return true,
+            None if candidate > 1 => return true,
+            _ => {}
+        }
     }
     let ed = r"\b(?:reloaded|revolutions|resurrections)\b";
     test(ed, s, true) && !test(ed, &name, true)

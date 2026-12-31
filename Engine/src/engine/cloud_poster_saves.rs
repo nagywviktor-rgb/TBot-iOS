@@ -2,6 +2,53 @@ use super::*;
 use crate::engine::subtitles::Identity;
 use serde_json::json;
 
+// The expression indexes use exactly the same Unicode normalization as the
+// matcher. Unowned legacy filename hints are never consulted by a new account.
+pub(super) fn prepare(c: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags as Flags;
+    let flags = Flags::SQLITE_UTF8 | Flags::SQLITE_DETERMINISTIC | Flags::SQLITE_INNOCUOUS;
+    c.create_scalar_function("release_key", 1, flags, |args| {
+        Ok(release_key(&args.get::<String>(0)?))
+    })?;
+    c.create_scalar_function("title_key", 1, flags, |args| {
+        let value = serde_json::from_str::<Value>(&args.get::<String>(0)?).unwrap_or_default();
+        Ok(release_key(value["title"].as_str().unwrap_or_default()))
+    })?;
+    let tx = c.unchecked_transaction()?;
+    let has_age: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('saves') WHERE name='recorded_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_age {
+        tx.execute_batch(
+            "ALTER TABLE saves ADD COLUMN recorded_at INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE saves ADD COLUMN settled_at INTEGER;
+            UPDATE saves SET recorded_at=unixepoch();",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS saves_hash ON saves(account,lower(hash));
+        CREATE INDEX IF NOT EXISTS saves_release ON saves(account,release_key(name));
+        CREATE INDEX IF NOT EXISTS items_release ON items(account,release_key(name));
+        CREATE INDEX IF NOT EXISTS saves_title ON saves(account,title_key(identity));
+        CREATE INDEX IF NOT EXISTS selected_title ON selections(account,title_key(identity));
+        CREATE INDEX IF NOT EXISTS posters_title ON posters(title_key(metadata));
+        CREATE INDEX IF NOT EXISTS saves_age ON saves(account,settled_at,recorded_at);",
+    )?;
+    tx.commit()
+}
+
+/// One acknowledged save, attached to the provider account that submitted it.
+pub(crate) struct SavedRelease<'a> {
+    pub id: &'a str,
+    pub hash: &'a str,
+    pub parent: &'a str,
+    pub name: &'a str,
+    pub before_ids: Vec<String>,
+    pub identity: Option<&'a Value>,
+}
+
 pub(crate) struct Chosen {
     pub identity: Identity,
     pub poster: Option<String>,
@@ -39,17 +86,60 @@ pub(crate) struct Pending {
     pub name: String,
     pub before_ids: Vec<String>,
 }
+fn prune_hints(tx: &Connection, owner: &str) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM saves WHERE account=?1 AND settled_at IS NOT NULL AND
+        (settled_at < unixepoch()-90*86400 OR rowid IN
+        (SELECT rowid FROM saves WHERE account=?1 AND settled_at IS NOT NULL ORDER BY settled_at DESC,recorded_at DESC,rowid DESC LIMIT -1 OFFSET 4096))",[owner])?;
+    Ok(())
+}
+
 impl Cache {
-    pub async fn remember(
+    // Called only for a complete task snapshot. Missing jobs get a grace
+    // period. The receipt for a still-running job never expires by age.
+    pub async fn reconcile_saves(
+        &self,
+        owner: &str,
+        tasks: HashMap<String, bool>,
+        observed: i64,
+    ) -> Result<(), String> {
+        let owner = owner.to_owned();
+        self.run(move|c| {
+            let tx=c.transaction()?;
+            {
+                let mut select=tx.prepare("SELECT rowid,lower(hash),recorded_at,settled_at FROM saves WHERE account=?1 AND recorded_at<?2")?;
+            let changes = select.query_map(params![owner,observed], |r| Ok((
+                r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<i64>>(3)?
+            )))?.filter_map(|row| {
+                let (id,hash,at,prior)=match row {Ok(v)=>v,Err(e)=>return Some(Err(e))};
+                let settled=tasks.get(&hash).copied().unwrap_or_else(||prior.is_some() || observed.saturating_sub(at)>30*86400);
+                (settled!=prior.is_some()).then_some(Ok((id,settled.then_some(observed))))
+            }).collect::<rusqlite::Result<Vec<_>>>()?;
+            // The age index may also be used by the SELECT. Finish reading it
+            // before moving rows between the active and settled sets.
+            let mut update=tx.prepare("UPDATE saves SET settled_at=?1 WHERE rowid=?2")?;
+            for (id,at) in changes { update.execute(params![at,id])?; }
+        }
+        prune_hints(&tx,&owner)?;
+            tx.commit()
+        }).await
+    }
+
+    pub(crate) async fn remember(
         &self,
         account: &str,
-        id: &str,
-        hash: &str,
-        parent: &str,
-        name: &str,
-        before_ids: Vec<String>,
-        identity: Option<&Value>,
+        receipt: SavedRelease<'_>,
     ) -> Result<(), String> {
+        let SavedRelease {
+            id,
+            hash,
+            parent,
+            name,
+            before_ids,
+            identity,
+        } = receipt;
+        if account.is_empty() || id.is_empty() {
+            return Err("Missing poster owner or receipt.".into());
+        }
         let poster = poster_path(identity);
         let identity = Identity::from_value(identity);
         if identity.tmdb_id.is_none() || identity.title.is_empty() {
@@ -62,29 +152,22 @@ impl Cache {
         let (account, id, hash, parent, name) = (
             account.to_owned(),
             id.to_owned(),
-            hash.to_owned(),
+            hash.to_ascii_lowercase(),
             parent.to_owned(),
             name.to_owned(),
         );
         self.run(move |c| {
             let tx = c.transaction()?;
-            let count: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM saves WHERE account=?1",
-                [&account],
-                |r| r.get(0),
-            )?;
-            if count >= 4096 {
-                return Err(rusqlite::Error::InvalidQuery);
-            }
-
+            // Replace the same job before considering eviction. The cache
+            // budget only applies to settled hints, never to an active job.
             if !hash.is_empty() {
                 tx.execute(
-                    "DELETE FROM saves WHERE account=?1 AND hash=?2",
+                    "DELETE FROM saves WHERE account=?1 AND lower(hash)=?2",
                     params![account, hash],
                 )?;
             }
             tx.execute(
-                "INSERT OR IGNORE INTO saves VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO saves(id,account,hash,parent,name,before_ids,identity,recorded_at) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch()) ON CONFLICT(account,id) DO UPDATE SET hash=excluded.hash,parent=excluded.parent,name=excluded.name,before_ids=excluded.before_ids,identity=excluded.identity,recorded_at=excluded.recorded_at,settled_at=NULL",
                 params![
                     id,
                     account,
@@ -95,6 +178,8 @@ impl Cache {
                     stored.to_string()
                 ],
             )?;
+            tx.execute("DELETE FROM named WHERE name=?1",[format!("{account}:{}", release_key(&name))])?;
+            prune_hints(&tx,&account)?;
             tx.commit()
         })
         .await
@@ -158,9 +243,6 @@ impl Cache {
             tx.commit()
         }).await
     }
-    pub async fn selection(&self, lease: &Lease) -> Result<Option<Identity>, String> {
-        Ok(self.chosen(lease).await?.map(|chosen| chosen.identity))
-    }
     pub async fn chosen(&self, lease: &Lease) -> Result<Option<Chosen>, String> {
         let lease = lease.clone();
         self.run(move |c|{
@@ -219,12 +301,6 @@ pub(crate) fn release_key(name: &str) -> String {
         crate::re!(r"\.(?:mkv|mp4|avi|m4v|mov|ts|m2ts|wmv|webm|mpg|mpeg|iso)$").replace(&lower, "");
     stem.chars().filter(|c| c.is_alphanumeric()).collect()
 }
-fn same_release(a: &str, b: &str) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    a == b || (a.chars().count().min(b.chars().count()) >= 24 && (a.contains(b) || b.contains(a)))
-}
 fn single(found: Vec<Known>) -> Option<Known> {
     let keys: HashSet<String> = found.iter().filter_map(Known::key).collect();
     if keys.len() != 1 {
@@ -243,30 +319,46 @@ fn single(found: Vec<Known>) -> Option<Known> {
 impl Cache {
     pub async fn known_release(
         &self,
+        owner: &str,
         hash: Option<String>,
         name: &str,
     ) -> Result<Option<Known>, String> {
-        let (hash, key) = (
-            hash.map(|hash| hash.to_ascii_lowercase()),
-            release_key(name),
-        );
-        self.run(move |c|{
-            if let Some(hash)=&hash {
-                let rows:Vec<String>=c.prepare("SELECT identity FROM saves WHERE lower(hash)=?1")?.query_map([hash],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
-                if let Some(found)=single(rows.iter().filter_map(|raw|Chosen::read(raw)).map(Known::Chosen).collect()) { return Ok(Some(found)); }
-            }
-            if key.chars().count()<6 { return Ok(None); }
+        let owner = owner.to_owned();
+        let key = release_key(name);
+        self.run(move|c|{
             let mut found=Vec::new();
-            let saves:Vec<(String,String)>=c.prepare("SELECT name,identity FROM saves")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
-            for (other,raw) in saves {
-                if same_release(&release_key(&other),&key) { if let Some(chosen)=Chosen::read(&raw) { found.push(Known::Chosen(chosen)); } }
+            if let Some(hash)=hash.filter(|h|!h.is_empty()){
+                let mut stmt=c.prepare_cached("SELECT identity FROM saves WHERE account=?1 AND lower(hash)=?2")?;
+                for raw in stmt.query_map(params![owner,hash.to_ascii_lowercase()],|r|r.get::<_,String>(0))? {
+                    if let Some(chosen)=Chosen::read(&raw?){found.push(Known::Chosen(chosen));}
+                }
+                if !found.is_empty(){return Ok(single(found));}
             }
-            let items:Vec<(String,Option<String>,Option<String>)>=c.prepare("SELECT i.name,s.identity,i.poster FROM items i LEFT JOIN selections s ON s.account=i.account AND s.item=i.item AND s.revision=i.revision")?
-                .query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
-            for (other,raw,poster) in items {
-                if !same_release(&release_key(&other),&key) { continue; }
-                if let Some(chosen)=raw.as_deref().and_then(Chosen::read) { found.push(Known::Chosen(chosen)); }
-                else if let Some(poster)=poster.filter(|poster|crate::re!(r"^(?:movie|tv)/[1-9][0-9]{0,9}$").is_match(poster)) { found.push(Known::Pinned(poster)); }
+            if key.chars().count()<6 {return Ok(None);}
+            // Only release names of 24+ characters qualify for containment.
+            // Keep all plausible candidates so conflicting titles stay ambiguous.
+            for fuzzy in [false,true] {
+                if fuzzy && key.chars().count()<24 {break;}
+                for (table,column,projection) in [
+                    ("saves s","s.name","s.identity,NULL"),
+                    ("items s LEFT JOIN selections a ON a.account=s.account AND a.item=s.item AND a.revision=s.revision",
+                     "s.name","a.identity,s.poster")
+                ] {
+                    let test=if fuzzy {
+                        format!("length(release_key({column}))>=24 AND release_key({column})!=?2 AND
+                         (instr(release_key({column}),?2)>0 OR instr(?2,release_key({column}))>0)")
+                    } else {format!("release_key({column})=?2")};
+                    let sql=format!("SELECT {projection} FROM {table} WHERE s.account=?1 AND {test}");
+                    let mut stmt=c.prepare_cached(&sql)?;
+                    let mut rows=stmt.query(params![owner,key])?;
+                    while let Some(row)=rows.next()? {
+                        if let Some(chosen)=row.get::<_,Option<String>>(0)?.as_deref().and_then(Chosen::read){
+                            found.push(Known::Chosen(chosen));
+                        } else if let Some(poster)=row.get::<_,Option<String>>(1)?.filter(|s|crate::re!(r"^(?:movie|tv)/[1-9][0-9]{0,9}$").is_match(s)) {
+                            found.push(Known::Pinned(poster));
+                        }
+                    }
+                }
             }
             Ok(single(found))
         }).await
@@ -277,11 +369,12 @@ impl Cache {
             .await?
             .map(|art| answer(art.metadata, key)))
     }
-    pub async fn named(&self, name: &str) -> Result<Option<Value>, String> {
+    pub async fn named(&self, owner: &str, name: &str) -> Result<Option<Value>, String> {
         let key = release_key(name);
         if key.is_empty() {
             return Ok(None);
         }
+        let key = format!("{owner}:{key}");
         let poster: Option<String> = self
             .run(move |c| {
                 c.query_row("SELECT poster FROM named WHERE name=?1", [key], |r| {
@@ -295,7 +388,12 @@ impl Cache {
             None => Ok(None),
         }
     }
-    pub async fn keep_named(&self, name: &str, art: Artwork) -> Result<Option<Value>, String> {
+    pub async fn keep_named(
+        &self,
+        owner: &str,
+        name: &str,
+        art: Artwork,
+    ) -> Result<Option<Value>, String> {
         let Some(key) = artwork_key(&art.metadata) else {
             return Ok(None);
         };
@@ -310,6 +408,7 @@ impl Cache {
         if name.is_empty() {
             return Ok(None);
         }
+        let name = format!("{owner}:{name}");
         let at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -326,9 +425,11 @@ impl Cache {
     }
     pub async fn known_title(
         &self,
+        owner: &str,
         titles: Vec<String>,
         years: Vec<String>,
     ) -> Result<Option<Known>, String> {
+        let owner = owner.to_owned();
         let titles: HashSet<String> = titles
             .iter()
             .map(|title| release_key(title))
@@ -348,35 +449,25 @@ impl Cache {
                 titles.contains(&title) && (years.is_empty() || years.contains(&year))
             };
             let mut found = Vec::new();
-            let mut identities: Vec<String> = c
-                .prepare("SELECT identity FROM saves")?
-                .query_map([], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            identities.extend(
-                c.prepare("SELECT identity FROM selections")?
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-            );
-            for raw in identities {
-                let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                if fits(&value) {
-                    if let Some(chosen) = Chosen::read(&raw) {
-                        found.push(Known::Chosen(chosen));
+            let mut identities=c.prepare_cached("SELECT identity FROM saves WHERE account=?1 AND title_key(identity)=?2
+                UNION ALL SELECT identity FROM selections WHERE account=?1 AND title_key(identity)=?2")?;
+            let mut posters=c.prepare_cached("SELECT key,metadata FROM posters p WHERE title_key(metadata)=?2 AND
+                (EXISTS (SELECT 1 FROM items i WHERE i.account=?1 AND i.poster=p.key) OR
+                 EXISTS (SELECT 1 FROM named n WHERE n.poster=p.key AND substr(n.name,1,length(?1)+1)=?1||':'))")?;
+            for title in &titles {
+                for raw in identities.query_map(params![owner,title],|r|r.get::<_,String>(0))? {
+                    let raw=raw?;
+                    if serde_json::from_str::<Value>(&raw).is_ok_and(|v| fits(&v)){
+                        if let Some(chosen)=Chosen::read(&raw) {found.push(Known::Chosen(chosen));}
                     }
                 }
-            }
-            let pinned: Vec<(String, String)> = c
-                .prepare("SELECT key,metadata FROM posters")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (key, raw) in pinned {
-                let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-                    continue;
-                };
-                if fits(&value) && artwork_key(&value).as_deref() == Some(key.as_str()) {
-                    found.push(Known::Pinned(key));
+                let mut rows=posters.query(params![owner,title])?;
+                while let Some(row)=rows.next()? {
+                    let key:String=row.get(0)?;
+                    let raw:String=row.get(1)?;
+                    if let Ok(value)=serde_json::from_str::<Value>(&raw) {
+                        if fits(&value) && artwork_key(&value).as_deref()==Some(key.as_str()) {found.push(Known::Pinned(key));}
+                    }
                 }
             }
             Ok(single(found))
@@ -388,12 +479,7 @@ impl Cache {
 pub(crate) async fn remember(
     cloud: &Arc<super::super::cloud::Cloud>,
     ctx: &super::super::cloud::Ctx,
-    id: &str,
-    hash: &str,
-    parent: &str,
-    name: &str,
-    before: Vec<String>,
-    identity: Option<&Value>,
+    receipt: SavedRelease<'_>,
 ) {
     let Some(engine) = cloud.engine.upgrade() else {
         return;
@@ -404,11 +490,7 @@ pub(crate) async fn remember(
     let Ok(owner) = super::super::subtitles::account(&auth) else {
         return;
     };
-    if cache(&engine)
-        .remember(&owner, id, hash, parent, name, before, identity)
-        .await
-        .is_err()
-    {
+    if cache(&engine).remember(&owner, receipt).await.is_err() {
         crate::log::log("[Cloud posters] The saved search identity could not be retained locally.");
     }
 }
@@ -497,4 +579,165 @@ pub(crate) fn typed_titles(typed: &str, release: &str) -> Vec<(String, String)> 
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fixture;
+
+    #[tokio::test]
+    async fn full_cache_accepts_replacements_and_preserves_running_and_private_receipts() {
+        let engine = fixture::engine().await;
+        let cache = cache(&engine);
+        cache.run(|c| c.execute_batch("WITH RECURSIVE n(i) AS(VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+            INSERT INTO saves (account,id,name,hash,parent,before_ids,identity,recorded_at,settled_at)
+            SELECT 'a','key'||i,'name',printf('%040x',i),'p','[]','{}',unixepoch()-4000,unixepoch()-3000 FROM n")).await.unwrap();
+        let hash = format!("{:040x}", 17);
+        let name = "An.Example.2000.1080p.BluRay.mkv";
+        let identity =
+            |id: u64| json!({"tmdbId":id,"title":"An Example","mediaType":"movie","year":2000});
+        cache
+            .remember(
+                "a",
+                SavedRelease {
+                    id: "replacement",
+                    hash: &hash,
+                    parent: "p",
+                    name,
+                    before_ids: vec![],
+                    identity: Some(&identity(123)),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cache.pending("a").await.unwrap().len(), 4096);
+        assert!(cache
+            .known_release("b", Some(hash.clone()), name)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cache
+            .known_title("b", vec!["An Example".into()], vec![])
+            .await
+            .unwrap()
+            .is_none());
+        cache
+            .remember(
+                "b",
+                SavedRelease {
+                    id: "other",
+                    hash: &hash,
+                    parent: "p",
+                    name,
+                    before_ids: vec![],
+                    identity: Some(&identity(456)),
+                },
+            )
+            .await
+            .unwrap();
+        for (owner, key) in [("a", "movie/123"), ("b", "movie/456")] {
+            assert_eq!(
+                cache
+                    .known_release(owner, None, name)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .key()
+                    .as_deref(),
+                Some(key)
+            );
+            assert_eq!(
+                cache
+                    .known_title(owner, vec!["An Example".into()], vec!["2000".into()])
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .key()
+                    .as_deref(),
+                Some(key)
+            );
+        }
+        let at = chrono::Utc::now().timestamp() + 2;
+        for i in 7000..7003 {
+            let id = format!("gy-{i}");
+            cache
+                .remember(
+                    "a",
+                    SavedRelease {
+                        id: &id,
+                        hash: &format!("{i:040x}"),
+                        parent: "p",
+                        name,
+                        before_ids: vec![],
+                        identity: Some(&identity(i)),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            cache
+                .known_release("a", None, name)
+                .await
+                .unwrap()
+                .is_none(),
+            "ambiguous filenames must not pick either title"
+        );
+        assert_eq!(
+            cache
+                .known_release("a", Some(hash.clone()), name)
+                .await
+                .unwrap()
+                .unwrap()
+                .key()
+                .as_deref(),
+            Some("movie/123")
+        );
+        let states = HashMap::from([
+            (hash.clone(), false),
+            (format!("{:040x}", 7000), true),
+            (format!("{:040x}", 7001), true),
+        ]);
+        cache
+            .reconcile_saves("a", states.clone(), at)
+            .await
+            .unwrap();
+        assert_eq!(cache.pending("a").await.unwrap().len(), 4096 + 2);
+        cache
+            .reconcile_saves("a", states, at + 32 * 86400)
+            .await
+            .unwrap();
+        assert_eq!(cache.pending("a").await.unwrap().len(), 4096 + 1);
+        assert!(cache.saved("a", &hash).await.unwrap().is_some());
+        let ticket = cache.begin("a").await.unwrap();
+        assert!(cache
+            .reconcile(
+                "a",
+                ticket,
+                vec![json!({"id":"file","parentCid":"p","name":name})],
+                vec![("downloads".into(), Some("p".into()))]
+            )
+            .await
+            .unwrap());
+        cache
+            .bind("a", ticket, "replacement", "file", name, "p")
+            .await
+            .unwrap();
+        let lease = cache.lease("a", "file", name).await.unwrap().unwrap();
+        assert_eq!(
+            cache
+                .chosen(&lease)
+                .await
+                .unwrap()
+                .unwrap()
+                .identity
+                .tmdb_id,
+            Some(123)
+        );
+        assert!(cache.saved("a", &hash).await.unwrap().is_none());
+        assert!(cache.saved("b", &hash).await.unwrap().is_some());
+        drop(cache);
+        fixture::close(engine).await;
+    }
 }

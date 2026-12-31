@@ -83,6 +83,7 @@ impl Cache {
                     CREATE TABLE IF NOT EXISTS named(name TEXT PRIMARY KEY,poster TEXT NOT NULL,at INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS named_poster ON named(poster);")
                     .map_err(|e|e.to_string())?;
+                saves::prepare(&connection).map_err(|e|e.to_string())?;
                 *slot = Some(connection);
             }
             work(slot.as_mut().unwrap()).map_err(|e|e.to_string())
@@ -201,15 +202,6 @@ impl Cache {
             .await
     }
 
-    pub async fn save_listing(
-        &self,
-        account: &str,
-        listing: &Value,
-        at: i64,
-    ) -> Result<(), String> {
-        let (account, body) = (account.to_owned(), listing.to_string());
-        self.run(move |c| c.execute("INSERT INTO listings VALUES(?1,?2,?3) ON CONFLICT(account) DO UPDATE SET body=excluded.body,at=excluded.at WHERE excluded.at>=listings.at",params![account,body,at]).map(|_|())).await
-    }
     pub async fn save_listing_for_ticket(
         &self,
         account: &str,
@@ -363,15 +355,9 @@ fn answer(mut value: Value, key: &str) -> Value {
 }
 
 pub(crate) async fn fetch(engine: &Shared, path: &str) -> Result<(Bytes, String), ()> {
-    #[cfg(any())]
-    let request = engine.ext(TestImages::default).0.lock().clone();
-    #[cfg(any())]
-    if let Some(request) = request {
-        return request(path.to_owned()).await;
-    }
     super::discovery::cloud_poster_bytes(engine, path).await
 }
 
 #[path = "cloud_poster_saves.rs"]
 mod saves;
-pub(crate) use saves::{remember as remember_save, save_identity, Chosen, Known};
+pub(crate) use saves::{remember as remember_save, save_identity, Chosen, Known, SavedRelease};

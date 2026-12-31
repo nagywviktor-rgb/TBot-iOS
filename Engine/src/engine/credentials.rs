@@ -72,6 +72,8 @@ fn env_key(id: &str, key: &str) -> &'static [&'static str] {
 
 #[derive(Default)]
 struct Store {
+    alist_generation: String,
+    guangya_generation: String,
     loaded: bool,
     load_error: Option<String>,
     saved: HashMap<String, Map<String, Value>>,
@@ -190,6 +192,8 @@ const UNREADABLE: &str =
 
 #[derive(Default)]
 struct Loaded {
+    alist_generation: Option<String>,
+    guangya_generation: String,
     saved: HashMap<String, Map<String, Value>>,
     preserved: Map<String, Value>,
     error: Option<String>,
@@ -219,7 +223,19 @@ fn load(path: &std::path::Path) -> Loaded {
             ..Loaded::default()
         };
     };
-    let mut loaded = Loaded::default();
+    let mut loaded = Loaded {
+        guangya_generation: data
+            .as_ref()
+            .and_then(|v| v["guangyaGeneration"].as_str())
+            .unwrap_or_default()
+            .to_owned(),
+        alist_generation: data
+            .as_ref()
+            .and_then(|v| v["alistGeneration"].as_str())
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned),
+        ..Loaded::default()
+    };
     for (id, values) in sources {
         match normalize(id, values) {
             Ok(values) => {
@@ -245,6 +261,8 @@ fn ensure_loaded(engine: &Shared) {
     let loaded = load(&file(engine));
     store.loaded = loaded.error.is_none();
     store.load_error = loaded.error;
+    store.guangya_generation = loaded.guangya_generation;
+    store.alist_generation = loaded.alist_generation.unwrap_or_else(generation);
     store.saved = loaded.saved;
     store.preserved = loaded.preserved;
 }
@@ -270,43 +288,87 @@ pub fn value(engine: &Shared, id: &str, key: &str) -> String {
     String::new()
 }
 
-pub fn snapshot(engine: &Shared, id: &str) -> Map<String, Value> {
-    let Some(source) = spec(id) else {
-        return Map::new();
-    };
-    let configured = |key: &str| {
-        env_key(id, key)
-            .iter()
-            .map(|name| engine.config.secret(name))
-            .find(|value| !value.is_empty())
-            .unwrap_or_default()
-    };
-    ensure_loaded(engine);
-    let accounts = accounts(engine);
-    let store = accounts.store.lock();
-    let saved = store.saved.get(id);
+fn generation() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+fn effective(
+    engine: &Shared,
+    source: &SourceSpec,
+    saved: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
     source
         .fields
         .iter()
         .map(|field| {
             let value = saved
-                .and_then(|values| values.get(field.key))
+                .and_then(|v| v.get(field.key))
                 .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| configured(field.key));
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    env_key(source.id, field.key)
+                        .iter()
+                        .map(|k| engine.config.secret(k))
+                        .find(|v| !v.is_empty())
+                        .unwrap_or_default()
+                });
             (field.key.to_string(), json!(value))
         })
         .collect()
 }
 
-pub fn tmdb_read_token(engine: &Shared) -> String {
-    value(engine, "tmdb", "readToken")
+pub fn snapshot(engine: &Shared, id: &str) -> Map<String, Value> {
+    let Some(source) = spec(id) else {
+        return Map::new();
+    };
+    ensure_loaded(engine);
+    let accounts = accounts(engine);
+    let store = accounts.store.lock();
+    effective(engine, source, store.saved.get(id))
 }
 
-pub fn alist_configured(engine: &Shared) -> bool {
-    ["host", "username", "password"]
+// The opaque key contains no password. Rotate it even when a previously used
+// account is added back after a clear. The key and credentials are one snapshot.
+pub fn alist_snapshot(engine: &Shared) -> (Map<String, Value>, String) {
+    use sha2::{Digest, Sha256};
+    ensure_loaded(engine);
+    let accounts = accounts(engine);
+    let store = accounts.store.lock();
+    let values = effective(engine, spec("alist").unwrap(), store.saved.get("alist"));
+    let scope = if ["host", "username", "password"]
         .iter()
-        .all(|k| !value(engine, "alist", k).is_empty())
+        .any(|k| values[*k] == "")
+    {
+        String::new()
+    } else {
+        hex::encode(Sha256::digest(
+            format!(
+                "{}\0{}\0{}",
+                values["host"], values["username"], store.alist_generation
+            )
+            .as_bytes(),
+        ))
+    };
+    (values, scope)
+}
+
+pub(super) fn guangya_client(engine: &Shared) -> (String, String) {
+    ensure_loaded(engine);
+    let accounts = accounts(engine);
+    let store = accounts.store.lock();
+    let values = effective(engine, spec("guangya").unwrap(), store.saved.get("guangya"));
+    (
+        values["clientID"].as_str().unwrap_or_default().to_owned(),
+        store.guangya_generation.clone(),
+    )
+}
+
+pub fn alist_scope(engine: &Shared) -> String {
+    alist_snapshot(engine).1
+}
+
+pub fn tmdb_read_token(engine: &Shared) -> String {
+    value(engine, "tmdb", "readToken")
 }
 
 pub fn subscribe(engine: &Shared) -> broadcast::Receiver<String> {
@@ -371,6 +433,15 @@ async fn validate(
 }
 
 pub async fn save(engine: &Shared, id: &str, raw: &Value) -> Result<Value, (StatusCode, String)> {
+    save_confirmed(engine, id, raw, false).await
+}
+
+async fn save_confirmed(
+    engine: &Shared,
+    id: &str,
+    raw: &Value,
+    reconfirmed: bool,
+) -> Result<Value, (StatusCode, String)> {
     let accounts = accounts(engine);
     let _guard = accounts.writes.lock().await;
     ensure_loaded(engine);
@@ -379,78 +450,114 @@ pub async fn save(engine: &Shared, id: &str, raw: &Value) -> Result<Value, (Stat
         return Err((StatusCode::INTERNAL_SERVER_ERROR, error));
     }
 
-    let mut supplied = raw.clone();
-    {
-        let spec = spec(id).ok_or_else(|| invalid("Unknown source."))?;
-        for field in spec.fields.iter().filter(|field| field.kind == "password") {
-            if supplied.get(field.key) != Some(&Value::Null) {
-                continue;
-            }
-            for key in ["host", "username", "email"] {
-                if spec.fields.iter().any(|f| f.key == key)
-                    && !value(engine, id, field.key).is_empty()
-                    && supplied.get(key).and_then(Value::as_str)
-                        != Some(value(engine, id, key).as_str())
-                {
-                    return Err(invalid(
-                        "Enter the password again for the new server or account.",
-                    ));
-                }
-            }
-            supplied[field.key] = json!(value(engine, id, field.key));
-        }
-    }
-    let clear = supplied.as_object().is_some_and(|o| o.is_empty()) && spec(id).is_some();
+    let source = spec(id).ok_or_else(|| invalid("Unknown source."))?;
+    let previous = snapshot(engine, id);
+    let raw = raw
+        .as_object()
+        .ok_or_else(|| invalid("Invalid credential fields."))?;
+    let clear = raw.is_empty();
     let values = if clear {
         Map::new()
     } else {
-        normalize(id, &supplied)?
+        let mut supplied = previous.clone();
+        for (k, v) in raw {
+            if v.is_null()
+                && source
+                    .fields
+                    .iter()
+                    .any(|field| field.key == k && field.kind == "password")
+            {
+                continue;
+            }
+            supplied.insert(k.clone(), v.clone());
+        }
+        let values = normalize(id, &Value::Object(supplied))?;
+        let changed_identity = ["host", "username", "email"]
+            .iter()
+            .any(|k| values.get(*k) != previous.get(*k));
+        if changed_identity
+            && previous
+                .get("password")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        {
+            let provided = raw.get("password").and_then(Value::as_str);
+            if provided.is_none()
+                || (id == "alist"
+                    && previous.get("password") == values.get("password")
+                    && !reconfirmed)
+            {
+                return Err(invalid(
+                    "Confirm the password again for the new server or account.",
+                ));
+            }
+        }
+        values
     };
-    let different = values
-        .iter()
-        .any(|(key, v)| v.as_str() != Some(value(engine, id, key).as_str()));
-    if different {
+    let next_values = effective(engine, source, (!clear).then_some(&values));
+    let different = previous != next_values;
+    if different && !clear {
         validate(engine, id, &values).await?;
     }
-    let mut next = accounts.store.lock().saved.clone();
-    next.insert(id.to_string(), values);
+    let (mut next, mut alist_generation, mut guangya_generation) = {
+        let store = accounts.store.lock();
+        (
+            store.saved.clone(),
+            store.alist_generation.clone(),
+            store.guangya_generation.clone(),
+        )
+    };
+    let replace_client = id == "guangya" && (different || clear);
+    if replace_client {
+        guangya_generation = generation();
+    }
+    if different && id == "alist" {
+        alist_generation = generation();
+    }
+    if clear {
+        next.remove(id);
+    } else {
+        next.insert(id.to_string(), values);
+    }
     let path = file(engine);
-    let temp = path.with_extension("json.tmp");
     let mut sources = accounts.store.lock().preserved.clone();
     sources.remove(id);
     sources.extend(
         next.iter()
             .map(|(k, v)| (k.clone(), Value::Object(v.clone()))),
     );
-    let content =
-        serde_json::to_string_pretty(&json!({ "version": 1, "sources": sources })).unwrap() + "\n";
-    let write_ok = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&temp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&temp, &path)
-    })();
-    if write_ok.is_err() {
-        let _ = std::fs::remove_file(&temp);
+    let content=serde_json::to_string_pretty(&json!({"version":1,"sources":sources,"alistGeneration":alist_generation,"guangyaGeneration":guangya_generation})).unwrap()+"\n";
+    if crate::paths::write_replacing_private(&path, &content).is_err() {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not save source credentials. Your previous settings are unchanged.".into(),
         ));
     }
-    {
+    let publish = || {
         let mut store = accounts.store.lock();
+        store.alist_generation = alist_generation;
+        store.guangya_generation = guangya_generation;
         store.saved = next;
         store.preserved.remove(id);
+    };
+    if replace_client {
+        super::guangya::guangya(engine).replace_client(publish);
+    } else {
+        publish();
     }
-    if different {
+    if different || replace_client {
+        if id == "tmdb" {
+            super::breaker::reset(engine);
+            super::search::library::translate::reset();
+            super::search::tmdb::reset();
+        }
+        if id == "alist" {
+            super::search::live::invalidate_private(engine);
+        }
+        if id == "mini4k" {
+            super::search::sources::mini4k::clear_session(engine)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        }
         let _ = accounts.changes.send(id.to_string());
     }
     Ok(describe(engine, spec(id).unwrap()))
@@ -477,7 +584,7 @@ async fn list(State(engine): State<Shared>) -> Response {
 async fn post(State(engine): State<Shared>, Json(body): Json<Value>) -> Response {
     let id = body.get("source").and_then(Value::as_str).unwrap_or("");
     let values = body.get("values").cloned().unwrap_or(Value::Null);
-    match save(&engine, id, &values).await {
+    match save_confirmed(&engine, id, &values, body["confirmPassword"] == true).await {
         Ok(source) => no_store(Json(json!({ "source": source }))),
         Err((status, message)) => no_store(json_error(status, &message)),
     }

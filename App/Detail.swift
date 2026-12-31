@@ -1,18 +1,38 @@
 import SwiftUI
 
+// Only these two transforms observe live drag samples. Keep the header, cast,
+// controls and scroll layout out of the gesture's frame-by-frame updates.
+private struct DetailDragLayer: ViewModifier {
+    @Binding var drag: CGSize
+    let width: CGFloat
+    let background: Bool
+
+    @ViewBuilder func body(content:Content) -> some View {
+        let fraction = min(1,drag.width / width)
+        if background {
+            content.opacity(1 - fraction * 0.85)
+        } else {
+            content.scaleEffect(1 - fraction * 0.32).offset(drag)
+        }
+    }
+}
+
 struct Detail: View {
     @State var title: Title
     let origin: PosterOrigin
     let safeArea: EdgeInsets
+    let visible: Bool
     let dismiss: () -> Void
     let showSources: (Title) -> Void
     let showCloud: () -> Void
     @Environment(Library.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var progress: CGFloat = 0
+    @State private var dismissal: CGFloat = 0
     @State private var startFrame: CGRect?
     @State private var drag = CGSize.zero
     @State private var closing = false
+    @State private var fullyOpen = false
     @State private var backdrop: Image?
     @State private var showStatus = false
     @State private var cast = [Object]()
@@ -31,19 +51,21 @@ struct Detail: View {
             let card = CGRect(x:bounds.minX + left,y:bounds.minY + top,
                               width:max(1,bounds.width - left - right),
                               height:max(1,bounds.height - top - bottom))
-            let fraction = min(1,drag.width / card.width)
             ZStack(alignment:.topLeading) {
-                DetailBackground(image:backdrop ?? origin.image)
-                    .opacity(progress * (1 - fraction * 0.85))
+                DetailBackground(poster:origin.image,backdrop:backdrop,active:visible && !showStatus && !closing)
+                    .opacity(progress)
+                    .animation(.easeInOut(duration:0.36),value:progress)
+                    .opacity(1 - dismissal)
+                    .modifier(DetailDragLayer(drag:$drag,width:card.width,background:true))
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
                 page
                     .frame(width:card.width,height:card.height)
                     .background(Color(uiColor:.systemBackground))
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
-                                         reduceMotion:reduceMotion,progress:progress))
-                    .scaleEffect(1 - fraction * 0.32)
-                    .offset(x:left + drag.width,y:top + drag.height)
+                                         reduceMotion:reduceMotion,progress:progress,dismissal:dismissal))
+                    .modifier(DetailDragLayer(drag:$drag,width:card.width,background:false))
+                    .offset(x:left,y:top)
             }
             .frame(width:bounds.width,height:bounds.height,alignment:.topLeading)
             .contentShape(Rectangle())
@@ -59,7 +81,11 @@ struct Detail: View {
             guard progress == 0, !closing else { return }
             // Keyboard dismissal can move a search row while the card is opening.
             startFrame = origin.rect
-            withAnimation(PosterZoom.animation(opening:true)) { progress = 1 }
+            withAnimation(PosterZoom.animation(opening:true),completionCriteria:.logicallyComplete) {
+                progress = 1
+            } completion: {
+                if !closing { fullyOpen = true }
+            }
         }
         .tbotSheet(isPresented:$showStatus) { ReleaseInfo(title:title) }
         .task(id:attempt) { await load() }
@@ -73,10 +99,13 @@ struct Detail: View {
     private func close() {
         guard !closing else { return }
         closing = true
-        startFrame = origin.rect
+        // While opening, keep the same starting frame even if the keyboard
+        // moved the row. Retarget the in-flight animation from where it is.
+        if fullyOpen && !origin.rect.isEmpty { startFrame = origin.rect }
         withAnimation(PosterZoom.animation(opening:false),completionCriteria:.logicallyComplete) {
             drag = .zero
-            progress = 0
+            if !fullyOpen { progress = 0 }
+            dismissal = 1
         } completion: {
             dismiss()
         }
@@ -86,28 +115,9 @@ struct Detail: View {
         ScrollView {
             VStack(spacing:15) {
                 header
-                VStack(spacing:10) {
-                    Text(title.name).font(.largeTitle.bold()).multilineTextAlignment(.center).textSelection(.enabled)
-                    Text([title.caption,title.genre,title.duration].filter { !$0.isEmpty }.joined(separator:" · "))
-                        .multilineTextAlignment(.center).font(.subheadline).foregroundStyle(.secondary)
-                    HStack {
-                        if let score = title.rating, score > 0 {
-                            Label(score.formatted(.number.precision(.fractionLength(1))),systemImage:"star.fill")
-                                .font(.subheadline.bold()).foregroundStyle(.orange)
-                        }
-                        Button { showStatus = true } label: {
-                            HStack(spacing:6) { ReleaseBadge(title:title); Image(systemName:"chevron.down").font(.caption2.bold()) }
-                        }.buttonStyle(.glass).accessibilityHint("Show release details")
-                    }
-                }.padding(.horizontal).padding(.top,-15)
-                if !title.overview.isEmpty {
-                    Text(title.overview).lineSpacing(4).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20)
-                }
-                if loading { ProgressView() }
-                if failed {
-                    Button("Retry Details",systemImage:"arrow.clockwise") { attempt += 1 }
-                }
-                if !cast.isEmpty { credits }
+                metadata
+                    .opacity(progress)
+                    .animation(reduceMotion ? nil : .easeInOut(duration:0.17).delay(0.12),value:progress)
             }.padding(.bottom,20)
         }
         .scrollClipDisabled() // The outer card owns the only crop, including during zoom.
@@ -124,21 +134,55 @@ struct Detail: View {
         }
     }
 
+    private var metadata: some View {
+        VStack(spacing:15) {
+            VStack(spacing:10) {
+                Text(title.name).font(.largeTitle.bold()).multilineTextAlignment(.center).textSelection(.enabled)
+                Text([title.caption,title.genre,title.duration].filter { !$0.isEmpty }.joined(separator:" · "))
+                    .multilineTextAlignment(.center).font(.subheadline).foregroundStyle(.secondary)
+                HStack {
+                    if let score = title.rating, score > 0 {
+                        Label(score.formatted(.number.precision(.fractionLength(1))),systemImage:"star.fill")
+                            .font(.subheadline.bold()).foregroundStyle(.orange)
+                    }
+                    Button { showStatus = true } label: {
+                        HStack(spacing:6) { ReleaseBadge(title:title); Image(systemName:"chevron.down").font(.caption2.bold()) }
+                    }.buttonStyle(.glass).accessibilityHint("Show release details")
+                }
+            }.padding(.horizontal).padding(.top,-15)
+            if !title.overview.isEmpty {
+                Text(title.overview).lineSpacing(4).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20)
+            }
+            if loading { ProgressView() }
+            if failed {
+                Button("Retry Details",systemImage:"arrow.clockwise") { attempt += 1 }
+            }
+            if !cast.isEmpty { credits }
+        }
+    }
+
     private var header: some View {
-        AsyncImage(url:title.artwork.isEmpty ? nil : URL(string:title.artwork),
-                   transaction:Transaction(animation:reduceMotion ? nil : Motion.artwork)) { phase in
+        Artwork(url:title.artwork.isEmpty ? nil : URL(string:title.artwork),pixels:1440,
+                animation:reduceMotion ? nil : PosterZoom.artworkFade) { phase in
             if let image = phase.image {
                 image.resizable().scaledToFit()
                     .scaleEffect(1.005) // Cover fractional pixels at the top and sides.
                     .transition(.opacity)
-                    .onAppear { withAnimation(reduceMotion ? nil : Motion.artwork) { backdrop = image } }
+                    .onAppear {
+                        guard !closing else { return }
+                        withAnimation(reduceMotion ? nil : PosterZoom.artworkFade) { backdrop = image }
+                    }
             } else {
                 Rectangle().fill(.quaternary).aspectRatio(16.0/9,contentMode:.fit)
                     .overlay {
                         if let poster = origin.image {
                             Color.clear
                                 .overlay { poster.resizable().scaledToFill().blur(radius:24) }
-                                .overlay { poster.resizable().scaledToFit() }
+                                .overlay {
+                                    if phase.error != nil || title.artwork.isEmpty {
+                                        poster.resizable().scaledToFit()
+                                    }
+                                }
                         } else {
                             Image(systemName:title.series ? "tv" : "film").foregroundStyle(.secondary)
                         }
@@ -148,8 +192,12 @@ struct Detail: View {
             }
         }
         .frame(maxWidth:.infinity)
-        .overlay {
-            LinearGradient(colors:[.clear,Color(uiColor:.systemBackground)],startPoint:UnitPoint(x:0.5,y:0.65),endPoint:.bottom)
+        // Fade the overscanned artwork itself to the card's single background.
+        // Leave the last pixels clear even at fractional zoom scales.
+        .clipped()
+        .mask {
+            LinearGradient(colors:[.black,.clear],startPoint:UnitPoint(x:0.5,y:0.65),
+                           endPoint:UnitPoint(x:0.5,y:0.98))
         }
         .accessibilityHidden(true)
     }
@@ -188,7 +236,7 @@ struct Detail: View {
                     ForEach(cast.indices,id:\.self) { i in
                         let person = cast[i]
                         VStack(spacing:5) {
-                            AsyncImage(url:URL(string:artURL(person.str("profilePath"),size:"w185"))) { phase in
+                            Artwork(url:URL(string:artURL(person.str("profilePath"),size:"w185")),pixels:240) { phase in
                                 if let image = phase.image { image.resizable().scaledToFill() }
                                 else { Image(systemName:"person.fill").font(.title).foregroundStyle(.secondary) }
                             }.frame(width:74,height:74).background(.quaternary).clippedSurface(Circle())
@@ -203,16 +251,20 @@ struct Detail: View {
     private func load() async {
         loading = true
         failed = false
-        defer { loading = false }
+        defer { if !closing { loading = false } }
         if let id = title.tmdbID,
            let data = try? await Engine.call("/api/discovery/title/\(title.media)/\(id)"),
            let full = Title.tmdb(data) {
+            guard !closing, !Task.isCancelled else { return }
+            library.rememberSeasons(full)
             title = full
             cast = data.rows("cast")
             return
         }
+        guard !closing, !Task.isCancelled else { return }
         if title.id.hasPrefix("tt"), let data = try? await Catalog.read("meta/\(title.kind)/\(title.id)"),
            let obj = data["meta"] as? Object,let full = Title.parse(obj) {
+            guard !closing, !Task.isCancelled else { return }
             title = full
             cast = (obj["cast"] as? [String] ?? []).map { ["name":$0] }
         } else { failed = true }

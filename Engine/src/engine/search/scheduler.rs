@@ -44,7 +44,8 @@ fn profile(source: &str) -> Profile {
         "BitSearch" => p(2, 350, 1, 1000),
         "BitSearch API" => p(1, 1500, 0, 1000),
         "BT4G" => p(1, 1000, 0, 1000),
-        "LimeTorrents" => p(4, 80, 1, 500),
+        // LimeTorrents retries each listing page locally, including page one.
+        "LimeTorrents" => p(2, 80, 0, 500),
 
         "Torrent Claw (VIP)" => p(4, 100, 1, 500),
         "SeedHub" => p(2, 400, 1, 1000),
@@ -85,11 +86,11 @@ pub fn is_rate_limit_error(err: &CrawlError) -> bool {
 pub fn is_timeout_error(err: &CrawlError) -> bool {
     crate::re!(r"(?i)ETIMEDOUT|ESOCKETTIMEDOUT|ECONNABORTED")
         .is_match(err.code.as_deref().unwrap_or(""))
-        || crate::re!(r"(?i)timeout of [0-9]+ms exceeded").is_match(&err.message)
+        || crate::re!(r"(?i)timeout of [0-9]+ms exceeded|timed\s+out").is_match(&err.message)
 }
 
 fn answers_silence_itself(source: &str) -> bool {
-    crate::re!(r"(?i)^(bitsearch|limetorrents$)").is_match(source)
+    crate::re!(r"(?i)^bitsearch").is_match(source)
 }
 
 pub fn is_retryable_error(err: &CrawlError) -> bool {
@@ -97,10 +98,15 @@ pub fn is_retryable_error(err: &CrawlError) -> bool {
     {
         return false;
     }
-    if is_rate_limit_error(err) || is_tls_handshake_error(err) {
+    if is_rate_limit_error(err)
+        || is_tls_handshake_error(err)
+        || err.code_is("TBOT_CANCELLED")
+        || err.code_is("TBOT_STORAGE")
+        || matches!(err.status, Some(400..=407 | 409..=499))
+    {
         return false;
     }
-    if (500..=599).contains(&err.status.unwrap_or(0)) {
+    if is_timeout_error(err) || matches!(err.status, Some(408 | 500..=599)) {
         return true;
     }
     crate::re!(r"(?i)ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNABORTED|ENOTFOUND|EAI_AGAIN")
@@ -108,7 +114,12 @@ pub fn is_retryable_error(err: &CrawlError) -> bool {
         || crate::re!(r"(?i)timeout|socket hang up|network error").is_match(&err.message)
 }
 
-pub fn parse_retry_until(err: &CrawlError) -> i64 {
+const MAX_LOCAL_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+fn parse_retry_until(err: &CrawlError) -> i64 {
+    server_retry_until(err).min(now_ms() + MAX_LOCAL_COOLDOWN_MS)
+}
+
+fn server_retry_until(err: &CrawlError) -> i64 {
     let now = now_ms();
     let data = err.data_object();
     let reset = data
@@ -208,9 +219,25 @@ struct SourceState {
     queue: VecDeque<Waiter>,
     next_available: i64,
     cooldown_until: i64,
+    retry_not_before: i64,
     cooldown_reason: String,
     cooldown_account_quota: bool,
     timer: bool,
+}
+
+impl SourceState {
+    fn blocked_until(&self) -> i64 {
+        self.cooldown_until.max(self.retry_not_before)
+    }
+}
+
+struct Queued<'a>(&'a Scheduler, &'a str, u64);
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.states.lock().get_mut(self.1) {
+            state.queue.retain(|w| w.id != self.2);
+        }
+    }
 }
 
 struct ActiveSlot {
@@ -274,7 +301,7 @@ impl Scheduler {
                 (
                     s.active,
                     s.queue.len(),
-                    s.cooldown_until,
+                    s.blocked_until(),
                     s.cooldown_reason.clone(),
                 )
             })
@@ -285,7 +312,7 @@ impl Scheduler {
             "queued": queued,
             "concurrency": profile.concurrency,
             "minDelayMs": profile.min_delay_ms,
-            "cooldownUntil": if cooldown_until != 0 { json!(iso(cooldown_until)) } else { Value::Null },
+            "cooldownUntil": if cooldown_until > now_ms() { json!(iso(cooldown_until)) } else { Value::Null },
             "cooldownReason": if reason.is_empty() { Value::Null } else { json!(reason) },
         })
     }
@@ -318,6 +345,7 @@ impl Scheduler {
             hook(self.snapshot(&source));
         }
         self.drain(&source);
+        let queued = Queued(self, &source, id);
         let mut receive = receive;
         let grant = match &hooks.signal {
             Some(signal) => {
@@ -325,16 +353,6 @@ impl Scheduler {
                     biased;
                     _ = signal.cancelled() => {
 
-                        let mut states = self.states.lock();
-                        if let Some(state) = states.get_mut(&source) {
-                            state.queue.retain(|w| w.id != id);
-                        }
-                        drop(states);
-
-                        receive.close();
-                        if let Ok(Grant::Start(slot)) = receive.try_recv() {
-                            drop(slot);
-                        }
                         return Err(signal.reason());
                     }
                     grant = &mut receive => grant,
@@ -342,6 +360,7 @@ impl Scheduler {
             }
             None => receive.await,
         };
+        drop(queued);
         match grant {
             Err(_) => Err(match &hooks.signal {
                 Some(signal) if signal.aborted() => signal.reason(),
@@ -377,7 +396,7 @@ impl Scheduler {
                 let now = now_ms();
 
                 let adapter_cooldown = state.cooldown_account_quota;
-                if state.cooldown_until > now && !adapter_cooldown {
+                if state.blocked_until() > now && !adapter_cooldown {
                     let Some(waiter) = state.queue.pop_front() else {
                         break;
                     };
@@ -388,7 +407,7 @@ impl Scheduler {
                     };
                     let err = CrawlError::new(format!(
                         "{source} is cooling down until {}{reason}",
-                        iso(state.cooldown_until)
+                        iso(state.blocked_until())
                     ))
                     .rate_limited();
                     cooldown_notices.push((waiter.hooks.clone(), err.clone()));
@@ -419,6 +438,7 @@ impl Scheduler {
                 }
                 if adapter_cooldown {
                     state.cooldown_until = 0;
+                    state.retry_not_before = 0;
                     state.cooldown_reason.clear();
                     state.cooldown_account_quota = false;
                 }
@@ -467,6 +487,10 @@ impl Scheduler {
                                     let state = states.entry(source_owned.clone()).or_default();
                                     state.cooldown_until =
                                         state.cooldown_until.max(parse_retry_until(&err));
+                                    // Never occupy a worker to sleep through a remote quota.
+                                    // Keep the server's embargo even after our local delay expires.
+                                    state.retry_not_before =
+                                        state.retry_not_before.max(server_retry_until(&err));
                                     state.cooldown_reason = if err.message.is_empty() {
                                         "rate limited".into()
                                     } else {
@@ -502,5 +526,28 @@ impl Scheduler {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn long_server_limit_does_not_occupy_local_queue() {
+        let err = CrawlError {
+            retry_after: Some("86400".into()),
+            status: Some(429),
+            ..Default::default()
+        };
+        assert!(parse_retry_until(&err) <= now_ms() + MAX_LOCAL_COOLDOWN_MS);
+        assert!(server_retry_until(&err) > now_ms() + 86_000_000);
+        assert!(!is_retryable_error(&err));
+        assert!(is_retryable_error(&CrawlError::new("request timed out")));
+        assert!(!is_retryable_error(
+            &CrawlError::new("request timed out").status(403)
+        ));
+        assert!(!is_retryable_error(
+            &CrawlError::new("timed out").code("TBOT_CRAWL_DEADLINE")
+        ));
     }
 }

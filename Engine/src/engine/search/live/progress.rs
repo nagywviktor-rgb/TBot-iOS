@@ -2,10 +2,8 @@ use super::{SearchObj, SearchState};
 use crate::engine::search::library::write::Observed;
 use crate::engine::search::util::{iso_now, js_string, now_ms, parse_date, truthy, Row};
 use crate::engine::{shared, Shared};
-use crate::log::log;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
 
 pub fn create_source_state() -> Row {
     json!({
@@ -125,6 +123,8 @@ pub(super) fn record_pull(obj: &SearchObj, source_name: &str, torrent: &Row, obs
     if state.is_cancelled {
         return;
     }
+    // A repeat can change size, evidence or identity without changing the count.
+    state.results_revision += 1;
     let effective = if !source_name.is_empty() {
         source_name.to_string()
     } else {
@@ -222,9 +222,14 @@ pub async fn build_merged_holding_items(
     engine: &Shared,
     obj: &SearchObj,
 ) -> Result<Vec<Value>, String> {
+    let scope = obj.private_scope.as_deref().unwrap_or_default();
+    let alias = obj.state.lock().alias.clone();
     let held: Vec<Row> = obj.holding.lock().clone();
     let mut by_hash: IndexMap<String, Row> = IndexMap::new();
     for torrent in held {
+        if !crate::engine::search::sources::alist::visible(&torrent, scope) {
+            continue;
+        }
         let hash = js_string(torrent.get("info_hash").filter(|v| truthy(v))).to_lowercase();
         if hash.is_empty() {
             continue;
@@ -260,6 +265,9 @@ pub async fn build_merged_holding_items(
             .all(&sql, chunk.iter().map(|h| json!(h)).collect())
             .await?
         {
+            if !crate::engine::search::sources::alist::visible(&row, scope) {
+                continue;
+            }
             let hash = js_string(row.get("info_hash").filter(|v| truthy(v))).to_lowercase();
             if let Some(held) = by_hash.get(&hash) {
                 let merged = merge_source_lists(&[
@@ -272,6 +280,19 @@ pub async fn build_merged_holding_items(
         }
     }
     rows.extend(by_hash.into_values().map(Value::Object));
+    rows.extend(
+        obj.pending
+            .lock()
+            .iter()
+            .filter(|row| crate::engine::search::sources::alist::visible(row, scope))
+            .cloned()
+            .map(Value::Object),
+    );
+    if alias.release_year.is_some() {
+        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+            crate::engine::search::library::write::apply_alias(row, &alias);
+        }
+    }
 
     match shared::call(
         "release-identity.mergeRows",
@@ -284,156 +305,15 @@ pub async fn build_merged_holding_items(
     }
 }
 
-pub(super) fn history_record(
-    obj: &SearchObj,
-    category: &str,
-    sources_param: &str,
-    new_torrents: i64,
-) -> Value {
-    let state = obj.state.lock();
-    let holding = obj.holding.lock();
-    let mut items: IndexMap<String, Value> = IndexMap::new();
-    for item in holding.iter() {
-        let hash = js_string(item.get("info_hash").filter(|v| truthy(v)))
-            .to_lowercase()
-            .trim()
-            .to_string();
-        if hash.is_empty() {
-            continue;
-        }
-        for source in split_sources(&js_string(item.get("source").filter(|v| truthy(v)))) {
-            let key = format!("{source}\n{hash}");
-            items.entry(key).or_insert_with(|| {
-                let or = |k: &str, d: Value| item.get(k).cloned().filter(truthy).unwrap_or(d);
-                json!({
-                    "source": source, "info_hash": hash,
-                    "title": or("title", json!("")), "size_bytes": or("size_bytes", json!(0)), "size_text": or("size_text", json!("")),
-                    "category": or("category", json!("")), "published_date": or("published_date", Value::Null),
-                    "observed_at": or("observed_at", Value::Null), "source_task_started_at": or("source_task_started_at", Value::Null),
-                })
-            });
-        }
-    }
-    let mut source_hashes: IndexMap<String, IndexMap<String, ()>> = IndexMap::new();
-    for item in items.values() {
-        source_hashes
-            .entry(js_string(item.get("source")))
-            .or_default()
-            .insert(js_string(item.get("info_hash")), ());
-    }
-    let mut hash_sources: IndexMap<String, IndexMap<String, ()>> = IndexMap::new();
-    for (source, hashes) in &source_hashes {
-        for hash in hashes.keys() {
-            hash_sources
-                .entry(hash.clone())
-                .or_default()
-                .insert(source.clone(), ());
-        }
-    }
-    let mut per_source = Map::new();
-    for (source, src) in &state.sources {
-        let hashes = source_hashes.get(source).cloned().unwrap_or_default();
-        let metric = source_snapshot(src);
-        let m = |k: &str| metric.get(k).cloned().filter(truthy);
-        let unique = hashes
-            .keys()
-            .filter(|h| hash_sources.get(*h).map(|s| s.len()).unwrap_or(0) == 1)
-            .count();
-        per_source.insert(
-            source.clone(),
-            json!({
-                "status": m("status").unwrap_or(json!("unknown")),
-                "pulledResults": m("observedResults").unwrap_or(json!(0)),
-                "resultsPerSecond": m("resultsPerSecond").unwrap_or(json!(0)),
-                "resultsPerMinute": m("resultsPerMinute").unwrap_or(json!(0)),
-                "elapsedSeconds": m("elapsedSeconds").unwrap_or(json!(0)),
-                "logFound": m("logFound").unwrap_or(json!(0)),
-                "savedOrMerged": m("new").unwrap_or(json!(0)),
-                "rawHashCount": hashes.len(),
-                "uniqueHashCount": unique,
-                "sharedHashCount": hashes.len().saturating_sub(unique),
-                "startupDelaySeconds": m("startupDelaySeconds").unwrap_or(json!(0)),
-                "firstResultDelaySeconds": m("firstResultDelaySeconds").unwrap_or(json!(0)),
-                "savedPerSecond": m("savedPerSecond").unwrap_or(json!(0)),
-                "savedPerMinute": m("savedPerMinute").unwrap_or(json!(0)),
-                "error": m("error").unwrap_or(Value::Null),
-                "errors": metric.get("errors").filter(|e| e.is_array()).cloned().unwrap_or(json!([])),
-                "timedOut": metric.get("timedOut").map(truthy).unwrap_or(false),
-                "partial": metric.get("partial").map(truthy).unwrap_or(false),
-                "coverage": m("coverage").unwrap_or(Value::Null),
-                "taskCount": m("taskCount").unwrap_or(json!(0)),
-                "queuedAt": m("queuedAt").unwrap_or(Value::Null),
-                "startedAt": m("startedAt").unwrap_or(Value::Null),
-                "firstResultAt": m("firstResultAt").unwrap_or(Value::Null),
-                "lastResultAt": m("lastResultAt").unwrap_or(Value::Null),
-                "finishedAt": m("finishedAt").unwrap_or(Value::Null),
-            }),
-        );
-    }
-    let mut pairs: IndexMap<(String, String), i64> = IndexMap::new();
-    for sources in hash_sources.values() {
-        let mut names: Vec<String> = sources.keys().cloned().collect();
-        crate::engine::search::library::js_sort_strings(&mut names);
-        for i in 0..names.len() {
-            for j in i + 1..names.len() {
-                *pairs
-                    .entry((names[i].clone(), names[j].clone()))
-                    .or_insert(0) += 1;
-            }
-        }
-    }
-    let mut overlaps: Vec<(i64, Value)> = pairs
-        .into_iter()
-        .map(|((a, b), shared)| {
-            let size = |s: &str| source_hashes.get(s).map(|h| h.len()).unwrap_or(0) as f64;
-            let pct = |s: &str| if size(s) > 0.0 { shared as f64 / size(s) } else { 0.0 };
-            (shared, json!({ "sourceA": a, "sourceB": b, "sharedHashes": shared, "pctOfA": pct(&a), "pctOfB": pct(&b) }))
-        })
-        .collect();
-    overlaps.sort_by_key(|x| std::cmp::Reverse(x.0));
-    json!({
-        "id": obj.id,
-        "query": state.query,
-        "category": if state.category.is_empty() { category } else { &state.category },
-        "sourcesParam": if state.sources_param.is_empty() { sources_param } else { &state.sources_param },
-        "startedAt": state.started_at,
-        "finishedAt": iso_now(),
-        "totalTasks": state.total_tasks,
-        "completedTasks": state.completed_tasks,
-        "logTorrentsFound": state.torrents_found,
-        "newTorrents": if new_torrents != 0 { new_torrents } else { state.new_torrents },
-        "translationInfo": state.translation_info.clone().unwrap_or(Value::Null),
-        "sources": per_source,
-        "pairOverlaps": overlaps.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
-        "items": items.into_values().collect::<Vec<_>>(),
-    })
-}
-
-pub(super) async fn write_history(
-    engine: &Shared,
-    obj: &Arc<SearchObj>,
-    category: &str,
-    sources_param: &str,
-    new_torrents: i64,
-) {
-    let path = engine.paths.engine.join("live-search-history.jsonl");
-    let (obj, category, sources_param) =
-        (obj.clone(), category.to_string(), sources_param.to_string());
-
-    let result = tokio::task::spawn_blocking(move || {
-        let record = history_record(&obj, &category, &sources_param, new_torrents);
-        let line = format!("{}\n", serde_json::to_string(&record).unwrap_or_default());
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()))
-    })
-    .await
-    .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
-    if let Err(error) = result {
-        log(format!(
-            "[Live Search History] Failed to write history record: {error}"
-        ));
-    }
+// Do not build or persist a catalogue of individual releases. The optional
+// record contains the typed query and per-source counters, never links or cookies.
+pub(super) fn write_history(engine: &Shared, obj: &SearchObj) {
+    engine.diagnostics.history(|| {
+        let state=obj.state.lock();
+        let sources:Map<String,Value>=state.sources.iter().map(|(source,v)| {
+            (source.clone(),json!({"status":v.get("status"),"observed":v.get("observedResults"),
+                "saved":v.get("new"),"elapsedMs":v.get("elapsedMs"),"partial":v.get("partial")}))
+        }).collect();
+        json!({"query":state.query.chars().take(200).collect::<String>(),"finishedAt":iso_now(),"sources":sources})
+    });
 }

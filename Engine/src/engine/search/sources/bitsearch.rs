@@ -5,8 +5,8 @@ use crate::engine::search::http::{self, axios_config_headers, Req, Resp};
 use crate::engine::search::library::write::save_torrents;
 use crate::engine::search::task::{throw_if_cancelled, CrawlError, CrawlResult, Signal};
 use crate::engine::search::util::{
-    encode_uri_component, format_bytes, int_or_zero, iso, iso_now, js_string, now_ms,
-    number_or_zero, parse_date, truthy,
+    encode_uri_component, format_bytes, int_or_zero, iso, js_string, now_ms, number_or_zero,
+    parse_date, truthy,
 };
 use crate::engine::search::{Log, ReportFn};
 use crate::engine::Shared;
@@ -409,65 +409,6 @@ fn upstream_can_retry(err: &CrawlError) -> bool {
     !err.rate_limited && matches!(err.status, Some(500 | 502 | 503 | 504 | 520..=524))
 }
 
-fn same_site(first: &url::Url, next: &url::Url) -> bool {
-    let host = |u: &url::Url| u.host_str().unwrap_or("").to_ascii_lowercase();
-    let (a, b) = (host(first), host(next));
-    let same_host = a == b
-        || a.strip_prefix("www.") == Some(b.as_str())
-        || b.strip_prefix("www.") == Some(a.as_str());
-    let scheme_ok =
-        first.scheme() == next.scheme() || (first.scheme() == "http" && next.scheme() == "https");
-    let port_ok = first.port_or_known_default() == next.port_or_known_default()
-        || first.scheme() != next.scheme();
-    same_host && scheme_ok && port_ok
-}
-
-async fn route_client(
-    engine: &Shared,
-    url: &url::Url,
-    route: &str,
-) -> CrawlResult<reqwest::Client> {
-    let route = if route == "direct" {
-        crate::engine::net::Route::Direct
-    } else {
-        crate::engine::net::Route::Proxy
-    };
-    let builder = engine
-        .net
-        .builder_for(url, Some(SOURCE), Some(route))
-        .await
-        .map_err(CrawlError::new)?;
-    builder
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let mut next = attempt.url().clone();
-            next.set_fragment(None);
-            let repeated = attempt.previous().iter().any(|p| {
-                let mut p = p.clone();
-                p.set_fragment(None);
-                p == next
-            });
-            if repeated {
-                attempt.error("TBOT_BITSEARCH_REDIRECT_LOOP")
-            } else if !attempt
-                .previous()
-                .first()
-                .is_some_and(|first| same_site(first, attempt.url()))
-            {
-                attempt.error("BitSearch redirected to another site")
-            } else if attempt.previous().len() > 21 {
-                attempt.error("too many redirects")
-            } else {
-                attempt.follow()
-            }
-        }))
-        .build()
-        .map_err(|e| CrawlError::new(e.to_string()))
-}
-
-pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<usize> {
-    search_with_report(engine, keyword, log, None).await
-}
-
 pub async fn search_with_report(
     engine: &Shared,
     keyword: &str,
@@ -489,12 +430,14 @@ pub async fn search_with_report(
 
         let api_errors = outage.seen();
         log("BitSearch API search unavailable; trying the public website.");
-        result = website::search(engine, keyword, log, report, &outage).await.map_err(|mut err| {
-            if let Some(failing) = both_failed(api_errors, &err) {
-                err.message = format!("BitSearch unavailable: {failing}.");
-            }
-            err
-        });
+        result = website::search(engine, keyword, log, report, &outage)
+            .await
+            .map_err(|mut err| {
+                if let Some(failing) = both_failed(api_errors, &err) {
+                    err.message = format!("BitSearch unavailable: {failing}.");
+                }
+                err
+            });
     }
     if let Err(err) = &result {
         log(&format!("BitSearch API search failed: {}", err.message));
@@ -552,19 +495,14 @@ async fn run(
     let peers = Signal::new();
     let redirect_loop: Mutex<Option<CrawlError>> = Mutex::new(None);
 
-    let direct_only = engine.net.is_server();
-    let clients: Vec<(&str, CrawlResult<reqwest::Client>)> =
-        match url::Url::parse(&search_url(&base, keyword, "seeders")) {
-            Ok(parsed) if direct_only => {
-                vec![("direct", route_client(engine, &parsed, "direct").await)]
-            }
-            Ok(parsed) => vec![
-                ("direct", route_client(engine, &parsed, "direct").await),
-                ("proxy", route_client(engine, &parsed, "proxy").await),
-            ],
-            Err(_) => vec![],
-        };
-    let clients = &clients;
+    let endpoint = url::Url::parse(&search_url(&base, keyword, "seeders"))
+        .map_err(|_| CrawlError::new("Invalid BitSearch URL"))?;
+    let client = engine
+        .net
+        .bitsearch_client(&endpoint, !api_key.is_empty())
+        .await
+        .map_err(CrawlError::new)?;
+    let client = &client;
     let futures = ["seeders", "size"].into_iter().map(|sort| {
         let url = search_url(&base, keyword, sort);
         let headers = headers.clone();
@@ -574,8 +512,7 @@ async fn run(
         async move {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(TIMEOUT_MS);
             let left = || deadline.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64;
-            let mut route = if direct_only { "direct" } else { "proxy" };
-            let mut proxy_retried = false;
+            let mut transport_retried = false;
             for attempt_number in 1..=MAX_ATTEMPTS {
             peers.throw_if_aborted()?;
             let remaining = left();
@@ -583,14 +520,13 @@ async fn run(
             let timeout = remaining.min(ATTEMPT_TIMEOUT_MS);
             let attempt = outage.limit(async {
                 let parsed = url::Url::parse(&url).map_err(|_| CrawlError::new("Invalid URL"))?;
-                let client = clients.iter().find(|(name, _)| *name == route).map(|(_, client)| client.clone()).ok_or_else(|| CrawlError::new("Invalid URL"))??;
 
-                let request = crate::engine::search::request_log::Request::start(&engine.paths.engine, SOURCE, &parsed, "GET", false);
-                let response: Resp = match http::send_with(&client, Req::get(url.clone()).headers(headers.clone()).timeout(timeout.max(1)).any_status(), parsed, Some(&peers)).await {
+                let request = crate::engine::search::request_log::Request::start(&engine.diagnostics, SOURCE, &parsed, "GET", false);
+                let response: Resp = match http::send_with(client, Req::get(url.clone()).headers(headers.clone()).timeout(timeout.max(1)).any_status(), parsed, Some(&peers)).await {
                     Ok(response) => response,
-                    Err(err) => { request.finish(Err(&err)); return Err(err); }
+                    Err(err) => { if let Some(request)=request { request.finish(Err(&err)); } return Err(err); }
                 };
-                if (200..300).contains(&response.status) { request.finish(Ok((response.status, response.body.len()))); } else { request.finish(Err(&http::status_error(&response))); }
+                if (200..300).contains(&response.status) { if let Some(request)=request { request.finish(Ok((response.status, response.body.len()))); } } else { if let Some(request)=request { request.finish(Err(&http::status_error(&response))); } }
                 if (500..600).contains(&response.status) { outage.note(); }
                 let remaining = response.header("x-ratelimit-remaining");
                 let reset = response.header("x-ratelimit-reset");
@@ -614,7 +550,7 @@ async fn run(
                         peers.abort(loop_error.clone());
                         err = loop_error;
                     }
-                    log(&format!("BitSearch API {route} {sort} search failed: {}", err.message));
+                    log(&format!("BitSearch API {sort} search failed: {}", err.message));
                     if err.status == Some(429) {
                         err = error_from_failure(origin, api_key, err);
                         peers.abort(err.clone());
@@ -624,18 +560,13 @@ async fn run(
                     }
 
                     let pause = http::HANDSHAKE_RETRY_PAUSE;
-                    if route == "proxy" && !proxy_retried && http::is_dropped_handshake(&err) && left() >= pause.as_millis() as u64 + MIN_ATTEMPT_MS {
-                        proxy_retried = true;
-                        log(&format!("BitSearch API {sort}: the proxy dropped the connection; trying it again in {} ms.", pause.as_millis()));
+                    if !transport_retried && (http::is_dropped_handshake(&err) || direct_can_recover(&err)) && left() >= pause.as_millis() as u64 + MIN_ATTEMPT_MS {
+                        transport_retried = true;
+                        log(&format!("BitSearch API {sort}: temporary connection failure, retrying in {} ms.", pause.as_millis()));
                         crate::engine::search::task::guarded(Some(&peers), async {
                             tokio::time::sleep(pause).await;
                             Ok(())
                         }).await?;
-                        continue;
-                    }
-                    if route == "proxy" && direct_can_recover(&err) {
-                        log(&format!("BitSearch API {sort}: trying direct after a proxy transport failure."));
-                        route = "direct";
                         continue;
                     }
                     let pause = retry_pause_ms();
@@ -667,9 +598,8 @@ async fn run(
                 if redirect_loop.lock().is_some() || throw_if_cancelled().is_err() {
                     return Ok(Ok(0));
                 }
-                let route = if direct_only { "direct" } else { "proxy first" };
                 Ok::<_, CrawlError>(
-                    save_unique(engine, items, seen, log, &format!("{route}, {sort} sort")).await,
+                    save_unique(engine, items, seen, log, &format!("{sort} sort")).await,
                 )
             }
         });
@@ -739,8 +669,8 @@ async fn save_unique(
     log: &Log,
     how: &str,
 ) -> CrawlResult<usize> {
-    let mut usable = false;
-    let had_items = !items.is_empty();
+    let mut usable = 0;
+    let supplied = items.len();
     let fresh: Vec<(Value, String, String, f64)> = {
         let mut seen = seen.lock();
         items
@@ -754,12 +684,12 @@ async fn save_unique(
                 if !crate::re!(r"^[0-9a-f]{40}$").is_match(&hash) {
                     return None;
                 }
-                let title = js_string(item.get("title").filter(|v| !v.is_null()));
+                let title = item.get("title")?.as_str()?.trim().to_owned();
                 let size = number_or_zero(item.get("size"));
                 if title.trim().is_empty() || !size.is_finite() || size <= 0.0 {
                     return None;
                 }
-                usable = true;
+                usable += 1;
                 if !seen.insert(hash.clone()) {
                     return None;
                 }
@@ -767,8 +697,13 @@ async fn save_unique(
             })
             .collect()
     };
-    if had_items && !usable {
+    if supplied > 0 && usable == 0 {
         return Err(CrawlError::new("Invalid BitSearch API result format"));
+    }
+    if supplied > usable {
+        crate::engine::search::library::write::note_partial(
+            "BitSearch skipped unrecognized release rows.",
+        );
     }
     let mut rows = Vec::new();
     for (item, hash, title, size) in fresh {
@@ -784,7 +719,7 @@ async fn save_unique(
             "leechers": int_or_zero(Some(&leechers)),
             "category": guess_category(&title),
             "source": SOURCE,
-            "published_date": item.get("createdAt").filter(|v| truthy(v)).cloned().unwrap_or_else(|| json!(iso_now())),
+            "published_date": item.get("createdAt").filter(|v| truthy(v)).cloned(),
         }));
         if let Some(meta) = source_meta(SOURCE, seeders, leechers).await {
             row.insert("resource_meta".into(), meta);

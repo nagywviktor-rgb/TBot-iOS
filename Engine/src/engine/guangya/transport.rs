@@ -88,11 +88,13 @@ pub(super) async fn post_json(
     body: &Value,
     budget: Duration,
     retry_read: bool,
+    check_session: impl Fn() -> Result<(), Fail>,
 ) -> Result<(u16, Value), Fail> {
     let deadline = Instant::now() + budget;
     let body = body.to_string();
     let mut retries = 0;
     loop {
+        check_session()?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(Fail::temporary(

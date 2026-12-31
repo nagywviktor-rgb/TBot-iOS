@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 enum SourceNavigation {
     static func allows(_ url: URL, host: String, mainFrame: Bool) -> Bool {
@@ -22,6 +23,29 @@ extension Dictionary where Key == String, Value == Any {
     }
 }
 
+enum CloudReceipt: Equatable {
+    case confirmed, duplicate, pending, unknown, rejected
+
+    private static func flag(_ object:Object,_ key:String) -> Bool? {
+        guard let value = object[key] as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue
+    }
+
+    init(_ object:Object, session:String, operation:String? = nil) {
+        guard !session.isEmpty, object["session"] as? String == session else { self = .unknown; return }
+        if let operation {
+            guard !operation.isEmpty, object["operationId"] as? String == operation else { self = .unknown; return }
+        }
+        if Self.flag(object,"pending") == true { self = .pending; return }
+        guard ["pending","uncertain"].allSatisfy({ object[$0] == nil || Self.flag(object,$0) == false }),
+              let success = Self.flag(object,"success") else { self = .unknown; return }
+        guard success else { self = .rejected; return }
+        let duplicate = Self.flag(object,"duplicate")
+        guard object["duplicate"] == nil || duplicate != nil else { self = .unknown; return }
+        self = duplicate == true ? .duplicate : .confirmed
+    }
+}
+
 enum TitleSearchPhase: Equatable {
     case home, blank, loading, results
 
@@ -34,16 +58,25 @@ enum TitleSearchPhase: Equatable {
     }
 }
 
-struct Release: Identifiable {
+struct Release: Identifiable, Equatable {
     let id: String
     let name: String
     let link: String
+    let sources: Set<String>
     let size: Int64
+    let uncertainty: String
 
     init(_ o: Object) {
+        switch o.str("uncertainty_reason") {
+        case "season_outside_known_range": uncertainty = "Season exceeds the current series listing."
+        case "alternate_title": uncertainty = "Possible alternate title."
+        case "shortened_title": uncertainty = "Only the shortened title matches."
+        default: uncertainty = ""
+        }
         id = o.str("id")
         name = o.str("title")
         link = o.str("magnet_link")
+        sources = Set(o.str("source").split(separator:",").map { $0.trimmingCharacters(in:.whitespacesAndNewlines) })
         size = (o["size_bytes"] as? NSNumber)?.int64Value ?? 0
     }
 
@@ -66,17 +99,30 @@ struct Release: Identifiable {
     }
 }
 
-struct ReleaseGroups {
+enum ReleaseBucket:String, CaseIterable { case recommended, uncertain }
+
+struct ReleaseGroups: Equatable {
     private(set) var recommended = [Release]()
     private(set) var uncertain = [Release]()
+
+    private(set) var version = ""
+    private(set) var query = [String:String]()
+    private(set) var next = [ReleaseBucket:String]()
+    private(set) var totals = [ReleaseBucket:Int]()
+    // Rows carried through a retry are provisional until the matching new page arrives.
+    private var carried = Set<String>()
+    private(set) var limited = false
+    var total:Int {
+        max(recommended.count,totals[.recommended] ?? 0) + max(uncertain.count,totals[.uncertain] ?? 0)
+    }
 
     var ids: Set<String> { Set(recommended.map(\.id) + uncertain.map(\.id)) }
 
     // Keep the engine's size order within each confidence group.
-    init(_ rows:[Object] = [], seasonLimit:Int? = nil) {
+    init(_ rows:[Object] = []) {
         for row in rows {
             let release = Release(row)
-            if row["less_certain"] as? Bool == true || Self.conflictingSeason(release.name,limit:seasonLimit) {
+            if row["less_certain"] as? Bool == true {
                 uncertain.append(release)
             } else {
                 recommended.append(release)
@@ -84,28 +130,83 @@ struct ReleaseGroups {
         }
     }
 
+    init(window:Object, query:[String:String]) {
+        self.init()
+        self.query = query
+        version = window.str("version")
+        limited = window["scanLimited"] as? Bool == true
+        for bucket in ReleaseBucket.allCases { append(window,to:bucket) }
+    }
+
+    mutating func append(_ window:Object,to bucket:ReleaseBucket) {
+        guard window.str("version") == version, let page = window[bucket.rawValue] as? Object else { return }
+        let cursor = page.str("next")
+        next[bucket] = cursor.isEmpty ? nil : cursor
+        totals[bucket] = Int(page.str("total"))
+        let incoming = page.rows("items").map(Release.init).filter { !$0.id.isEmpty }
+        let merging = !carried.isEmpty
+        if merging {
+            let incomingIDs = Set(incoming.map(\.id))
+            let links = Set(incoming.map(\.link).filter { !$0.isEmpty })
+            let old = carried
+            func superseded(_ row:Release) -> Bool {
+                old.contains(row.id) && (incomingIDs.contains(row.id) || links.contains(row.link))
+            }
+            recommended.removeAll(where:superseded)
+            uncertain.removeAll(where:superseded)
+            carried.formIntersection(ids)
+        }
+        var seen = ids
+        let fresh = incoming.filter { seen.insert($0.id).inserted }
+        switch bucket {
+        case .recommended:
+            recommended += fresh
+            if merging { recommended.sort { $0.size > $1.size } }
+        case .uncertain:
+            uncertain += fresh
+            if merging { uncertain.sort { $0.size > $1.size } }
+        }
+    }
+
+    mutating func invalidateWindow() {
+        version = ""
+        carried.removeAll()
+        next.removeAll()
+        totals.removeAll()
+        query.removeAll()
+        limited = false
+    }
+
+    mutating func removeSources(_ sources:Set<String>, includingMerged:Bool = false) {
+        func obsolete(_ row:Release) -> Bool {
+            !row.sources.isEmpty && (includingMerged ? !row.sources.isDisjoint(with:sources) : row.sources.isSubset(of:sources))
+        }
+        recommended.removeAll(where:obsolete)
+        uncertain.removeAll(where:obsolete)
+        if !carried.isEmpty { carried.formIntersection(ids) }
+    }
+
     mutating func includePrevious(_ previous:ReleaseGroups) {
-        var ids = Set((recommended + uncertain).map(\.id))
-        var links = Set((recommended + uncertain).map(\.link).filter { !$0.isEmpty })
+        var ids = self.ids
+        var links = Set(recommended.lazy.map(\.link).filter { !$0.isEmpty })
+        links.formUnion(uncertain.lazy.map(\.link).filter { !$0.isEmpty })
         func missing(_ row:Release) -> Bool {
             guard !ids.contains(row.id), row.link.isEmpty || !links.contains(row.link) else { return false }
             ids.insert(row.id)
             links.insert(row.link)
             return true
         }
-        recommended += previous.recommended.filter(missing)
-        uncertain += previous.uncertain.filter(missing)
+        let added = previous.recommended.filter(missing)
+        let tentative = previous.uncertain.filter(missing)
+        carried.formUnion(added.map(\.id))
+        carried.formUnion(tentative.map(\.id))
+        recommended += added
+        uncertain += tentative
         recommended.sort { $0.size > $1.size }
         uncertain.sort { $0.size > $1.size }
     }
 
-    private static func conflictingSeason(_ title:String,limit:Int?) -> Bool {
-        guard let limit, limit > 0 else { return false }
-        for match in title.matches(of:#/(?i)(?:^|[^a-z0-9])s(?:eason[ ._-]*)?([0-9]{1,4})(?=e[0-9]|[^a-z0-9]|$)/#) {
-            if let n = Int(match.1), n > limit, !(1900...2099).contains(n) { return true }
-        }
-        return false
-    }
+
 }
 
 struct ReleasePage {
@@ -161,10 +262,12 @@ enum SourceState: String {
     }
 }
 
-struct SourceReport {
+struct SourceReport: Equatable {
     let state: SourceState
     let detail: String
     let finished: Bool
+    let storageFailure: Bool
+    let retryAfter: Date?
     var checked: Bool { finished && (state == .complete || state == .empty) }
 
     init(_ source:Object) {
@@ -174,10 +277,14 @@ struct SourceReport {
                        coverage.str("reason"),coverage.rows("failedPages").first?.str("message") ?? ""]
             .joined(separator:" ").lowercased()
         let initial = SourceState(source)
+        storageFailure = source.str("lastErrorKind") == "local_storage" || (Int(source.str("storageFailed")) ?? 0) > 0
+        let until = source.str("cooldownUntil")
+        let parsed = (try? Date(until, strategy:.iso8601)) ?? (try? Date(until, strategy:.iso8601.time(includingFractionalSeconds:true)))
+        retryAfter = parsed.flatMap { $0 > Date() ? $0 : nil }
         // One task can report an error while another is still checking this source.
         let active = (source["activeTasks"] as? NSNumber)?.intValue ?? 0
         finished = active == 0 && ![.queued,.searching,.retrying].contains(initial)
-        guard [.failed,.skipped,.partial,.limited,.timedOut].contains(initial) else {
+        guard storageFailure || [.failed,.skipped,.partial,.limited,.timedOut].contains(initial) else {
             state = initial
             detail = ""
             return
@@ -186,7 +293,12 @@ struct SourceReport {
         let found = (Int(source.str("found")) ?? 0) > 0
         var result = found ? SourceState.partial : initial
         let reason:String
-        if initial == .limited || message.contains("429") || message.contains("rate limit") {
+        if storageFailure {
+            let count = Int(source.str("storageFailed")) ?? 0
+            reason = count == 1 ? "One result couldn’t be stored. Check free space and retry."
+                : "Some results couldn’t be stored. Check free space and retry."
+            result = found ? .partial : .failed
+        } else if initial == .limited || message.contains("429") || message.contains("rate limit") {
             reason = "Too many requests. Try again later."
             if !found { result = .limited }
         } else if message.contains("neither its api nor its website answered in time") {
@@ -220,7 +332,14 @@ struct SourceReport {
         } else if message.contains("403") {
             reason = "The server refused access (HTTP 403)."
         } else if message.contains("http 5") || message.contains("status code 5") {
-            reason = "The source server is temporarily unavailable."
+            if let fetched = Int(coverage.str("pagesFetched")),
+               let requested = Int(coverage.str("pagesRequested")), fetched > 0, fetched < requested {
+                reason = "Loaded \(fetched) of \(requested) pages. The server couldn’t return the rest."
+            } else if found {
+                reason = "Some results loaded, but the server couldn’t return the rest."
+            } else {
+                reason = "The source server is temporarily unavailable."
+            }
         } else if ["network","connection","dns","offline","proxy","could not connect","unreachable","could not be reached","site address"].contains(where:{ message.contains($0) }) {
             reason = "Couldn’t connect to the source."
         } else if ["401","login","sign in","authentication","unauthorized"].contains(where:{ message.contains($0) }) {
@@ -237,7 +356,11 @@ struct SourceReport {
             reason = "The request failed. Try Search Again."
         }
         state = result
-        detail = reason
+        if let retryAfter, !storageFailure {
+            detail = reason + " Retry after " + retryAfter.formatted(date:.abbreviated,time:.shortened) + "."
+        } else {
+            detail = reason
+        }
     }
 }
 
@@ -245,17 +368,85 @@ struct SourceKey: Hashable {
     let title: String
     let sources: [String]
 
-    init(id:String, name:String, sources:[String]) {
+    let privateVersion:UInt
+    let seasonCount:Int?
+    init(id:String, name:String, sources:[String], privateVersion:UInt = 0, seasonCount:Int? = nil) {
+        self.seasonCount = seasonCount
+        self.privateVersion = sources.contains("AList") ? privateVersion : 0
         title = id == "query" ? "query:" + name.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() : id
         self.sources = sources.sorted()
     }
 }
 
+// Receipts belong to a provider session and a stable release, independently
+// of the current filter, source retry or page window. No links go to disk.
+struct CloudReceipts {
+    private struct Entry {
+        let title: String
+        let id: String
+        let isPrivate: Bool
+    }
+    private struct Account {
+        let session: String
+        var entries: [Entry] = []
+    }
+    private var accounts = [Provider:Account]()
+
+    mutating func activate(_ provider:Provider, session:String) {
+        if session.isEmpty { accounts[provider] = nil }
+        else if accounts[provider]?.session != session { accounts[provider] = Account(session:session) }
+    }
+
+    func session(for provider:Provider) -> String? { accounts[provider]?.session }
+
+    mutating func record(_ release:Release, for key:SourceKey, provider:Provider, session:String) {
+        guard !release.id.isEmpty, !session.isEmpty else { return }
+        // A save completed after sign-out must never reactivate its old session.
+        guard var account = accounts[provider], account.session == session else { return }
+        account.entries.removeAll { $0.title == key.title && $0.id == release.id }
+        account.entries.append(Entry(title:key.title,id:release.id,isPrivate:release.sources.contains("AList")))
+        if account.entries.count > 1_024 { account.entries.removeFirst() }
+        accounts[provider] = account
+    }
+
+    func ids(for key:SourceKey) -> Set<String> {
+        var result = Set<String>()
+        for account in accounts.values {
+            for entry in account.entries where entry.title == key.title { result.insert(entry.id) }
+        }
+        return result
+    }
+
+    mutating func invalidatePrivateResults() {
+        for provider in Provider.allCases {
+            accounts[provider]?.entries.removeAll { $0.isPrivate }
+        }
+    }
+}
+
 struct SourceSnapshot {
     var groups = ReleaseGroups()
-    var savedIDs = Set<String>()
+    var updated = Date()
     var status = [String:SourceReport]()
+    var searchIDs = [String:String]()
+    var cachedRowCount:Int { groups.recommended.count + groups.uncertain.count }
+    func isFresh(at date:Date) -> Bool {
+        let age = date.timeIntervalSince(updated)
+        let transient = !error.isEmpty || status.values.contains { !$0.checked }
+        return age >= 0 && age < (transient ? 300 : 86_400)
+    }
     var isEmpty:Bool { groups.recommended.isEmpty && groups.uncertain.isEmpty }
+    var emptySources:Set<String> {
+        Set(status.compactMap { source, report in report.finished && report.state == .empty ? source : nil })
+    }
+
+    mutating func refresh() {
+        // Keep the last good results and their visible depth until a replacement arrives.
+        status.removeAll()
+        expanded = false
+        error = ""
+    }
+
     var hasResponse:Bool { status.values.contains { $0.state == .complete || $0.state == .empty } }
 
     func finishedSources(in sources:[String]) -> Set<String> {
@@ -268,6 +459,14 @@ struct SourceSnapshot {
 
     func canShowCompletion(for sources:[String]) -> Bool {
         error.isEmpty && !sources.isEmpty && finishedSources(in:sources).count == sources.count
+    }
+
+    mutating func removePrivateResults() {
+        groups.removeSources(["AList"],includingMerged:true)
+        groups.invalidateWindow()
+        searchIDs["AList"] = nil
+        status["AList"] = nil
+        error = ""
     }
 
     mutating func updateReports(_ incoming:[String:Object],retry:String?) {

@@ -81,12 +81,7 @@ pub fn sanitize_magnet_link(value: Option<&Value>) -> Option<String> {
         link = link[start..].to_string();
     }
     if re!(r"(?i)^magnet:").is_match(&link) {
-        let usable = re!(r"(?-u:\b)urn:(?:btih:(?:[0-9a-fA-F]{40}|[A-Za-z2-7]{32})|btmh:1220[0-9a-fA-F]{64})(?-u:\b)")
-            .is_match(&link)
-            || link.split(['?', '&']).skip(1)
-                .filter_map(super::util::decode_uri_component)
-                .any(|param| re!(r"(?i-u)^xt=urn:(?:btih:(?:[0-9a-f]{40}|[a-z2-7]{32})|btmh:1220[0-9a-f]{64})$").is_match(&param));
-        return usable.then_some(link);
+        return tbot_native_shared::resources::identity::magnet_hashes(&link).map(|_| link);
     }
     re!(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|/)")
         .is_match(&link)

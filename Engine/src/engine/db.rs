@@ -23,6 +23,7 @@ struct WorkState {
     writes: usize,
     reads: usize,
     closing: bool,
+    #[cfg(test)]
     closed: bool,
 }
 struct OpenGuard(Arc<Db>);
@@ -83,6 +84,7 @@ pub struct Db {
     work_changed: Condvar,
     work_ready: tokio::sync::Notify,
     pub cjk_fts_ready: std::sync::atomic::AtomicBool,
+    alt_magnets: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +113,10 @@ fn open_connection(path: &PathBuf, read_only: bool) -> rusqlite::Result<Connecti
         connection.pragma_update(None, "journal_mode", "WAL")?;
     }
 
+    connection.pragma_update(None, "foreign_keys", true)?;
+    if !connection.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     connection.pragma_update(None, "recursive_triggers", "ON")?;
     Ok(connection)
 }
@@ -200,6 +206,7 @@ impl Db {
         Self::with_access(path, false)
     }
 
+    #[cfg(test)]
     pub fn new_read_only(path: PathBuf) -> Arc<Self> {
         Self::with_access(path, true)
     }
@@ -216,6 +223,7 @@ impl Db {
             work_changed: Condvar::new(),
             work_ready: tokio::sync::Notify::new(),
             cjk_fts_ready: std::sync::atomic::AtomicBool::new(false),
+            alt_magnets: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -294,10 +302,27 @@ impl Db {
         }
     }
 
+    // Capabilities are tied to this database, and published before ready().
+    // Read-only library indexes may predate alternative magnets.
+    fn cache_capabilities(&self, connection: &Connection) -> DbResult<()> {
+        let available: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrent_alt_magnets')",
+            [], |row| row.get(0),
+        ).map_err(err)?;
+        self.alt_magnets
+            .store(available, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    pub fn has_alt_magnets(&self) -> bool {
+        self.alt_magnets.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn open_and_prepare(&self) -> DbResult<()> {
         if self.read_only {
             use rusqlite::OptionalExtension;
             let connection = open_index_connection(&self.path).map_err(err)?;
+            self.cache_capabilities(&connection)?;
             let marker: Option<String> = connection
                 .query_row(
                     "SELECT value FROM settings WHERE key = 'cjk_fts_built'",
@@ -328,6 +353,7 @@ impl Db {
         }
         let connection = open_connection(&self.path, false).map_err(err)?;
         crate::engine::schema::prepare(&connection, self).map_err(err)?;
+        self.cache_capabilities(&connection)?;
         let mut writer = self.writer.lock();
         if *self.state.borrow() == State::Closed {
             drop(writer);
@@ -442,22 +468,13 @@ impl Db {
         let admission = self.admit(true)?;
         let ticket = admission.ticket.unwrap();
         let this = self.clone();
-        let asked = Instant::now();
 
         tokio::spawn(async move {
             this.wait_work(|work| work.serving == ticket).await;
             tokio::task::spawn_blocking(move || {
                 let _admission = admission;
                 let _scope = WorkThreadScope::enter(&this);
-                let waited = asked.elapsed().as_millis();
-                let result = this.write_blocking(f);
-                crate::engine::search::request_log::profile(|| {
-                    format!(
-                        "db-write waitMs={waited} runMs={}",
-                        asked.elapsed().as_millis() - waited
-                    )
-                });
-                result
+                this.write_blocking(f)
             })
             .await
             .map_err(err)?
@@ -520,6 +537,7 @@ impl Db {
         .map(|_| ())
     }
 
+    #[cfg(test)]
     fn begin_close(&self) -> DbResult<bool> {
         if self.inside_work() {
             return Err("Cannot close the database from its own work callback; close after the callback returns.".into());
@@ -533,6 +551,7 @@ impl Db {
         Ok(true)
     }
 
+    #[cfg(test)]
     fn finish_close(&self) {
         let mut work = self.work.lock();
         while work.opening != 0 || work.writes != 0 || work.reads != 0 {
@@ -549,6 +568,7 @@ impl Db {
         self.work_ready.notify_waiters();
     }
 
+    #[cfg(test)]
     pub async fn close_async(self: &Arc<Self>) -> DbResult<()> {
         let owner = self.begin_close()?;
         let this = self.clone();
@@ -566,5 +586,39 @@ impl Db {
         })
         .await
         .map_err(err)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_only_capability_is_derived_from_each_database() {
+        let path = std::env::temp_dir().join(format!(
+            "tbot-schema-{:032x}.sqlite",
+            rand::random::<u128>()
+        ));
+        for expected in [false, true] {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT);",
+                )
+                .unwrap();
+            if expected {
+                connection
+                    .execute_batch("CREATE TABLE torrent_alt_magnets(id INTEGER);")
+                    .unwrap();
+            }
+            drop(connection);
+            let db = Db::new_read_only(path.clone());
+            db.open_in_background();
+            db.ready().await.unwrap();
+            assert_eq!(db.has_alt_magnets(), expected);
+            assert!(db.save_setting("key", "value").await.is_err());
+            db.close_async().await.unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }

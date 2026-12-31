@@ -56,8 +56,6 @@ fn read_segment(file: &Path) -> Option<Segment> {
         .map(|(id, title, search_text, tv)| Movie {
             id,
             title,
-            #[cfg(any())]
-            aliases: String::new(),
             category: if tv { "TV Shows" } else { "Movies" }.into(),
             search_text,
         });
@@ -103,7 +101,6 @@ struct Catalogue {
     memory: Mutex<HashMap<i32, (Segment, i64)>>,
     cleanup_pending: AtomicBool,
     downloads: [tokio::sync::Mutex<()>; 3],
-    refreshing: Mutex<HashSet<i32>>,
 }
 
 impl Catalogue {
@@ -113,7 +110,6 @@ impl Catalogue {
             memory: Mutex::new(HashMap::new()),
             cleanup_pending: AtomicBool::new(false),
             downloads: Default::default(),
-            refreshing: Mutex::new(HashSet::new()),
         })
     }
 
@@ -192,7 +188,6 @@ impl Catalogue {
                 guarded(signal, async { Ok(recent.wait().await) }).await?
             };
             if since.is_some_and(|since| copy.fetched >= since) {
-                self.refresh_later(transport.clone(), n);
                 return Ok(copy);
             }
         }
@@ -209,32 +204,6 @@ impl Catalogue {
         crate::engine::search::task::note_fetch_progress();
         self.save(n, copy.clone()).await;
         Ok(copy)
-    }
-
-    fn refresh_later(self: &Arc<Self>, transport: Transport, n: i32) {
-        if !self.refreshing.lock().insert(n) {
-            return;
-        }
-        let catalogue = self.clone();
-        tokio::spawn(async move {
-            {
-                let _turn = catalogue.downloads[n as usize].lock().await;
-                if !catalogue
-                    .copy(n)
-                    .await
-                    .is_some_and(|copy| copy.expires > now())
-                {
-                    match download(&transport, None, n).await {
-                        Ok(copy) => catalogue.save(n, copy).await,
-                        Err(error) => crate::log::log(format!(
-                            "[{SOURCE}] Catalogue segment {n} refresh failed: {}",
-                            error.message
-                        )),
-                    }
-                }
-            }
-            catalogue.refreshing.lock().remove(&n);
-        });
     }
 }
 
@@ -316,8 +285,6 @@ pub fn pending_link(movie_id: &str, torrent_id: &str) -> CrawlResult<String> {
 pub struct Movie {
     pub id: i64,
     pub title: String,
-    #[cfg(any())]
-    pub aliases: String,
     pub category: String,
     pub search_text: String,
 }
@@ -463,8 +430,6 @@ fn catalog_movie(row: Value) -> Option<Movie> {
     Some(Movie {
         id,
         title,
-        #[cfg(any())]
-        aliases: aliases.to_owned(),
         category: if tv { "TV Shows" } else { "Movies" }.into(),
         search_text,
     })
@@ -489,15 +454,47 @@ pub fn keywords(value: &str) -> Vec<String> {
     clean
 }
 
-static TORRENTS_LIST: Lazy<Selector> = Lazy::new(|| selector("#TorrentsList"));
 static RELEASES: Lazy<Selector> = Lazy::new(|| selector("#TorrentsList a.torrent[data-torrent]"));
 static TITLE: Lazy<Selector> = Lazy::new(|| selector(".title"));
 static SEEDS: Lazy<Selector> = Lazy::new(|| selector(".info .seed"));
 static SIZE: Lazy<Selector> = Lazy::new(|| selector(".info .size"));
 
+const MAX_TITLES: usize = 24;
+
+fn rank_movie(movie: &Movie, terms: &[String], category: &str, year: Option<&str>) -> Option<u8> {
+    if !category.is_empty() && category != movie.category {
+        return None;
+    }
+    // A short Latin title is a word, never a substring of another word.
+    // For CJK the source often has no spaces between words.
+    if !terms.iter().all(|term| {
+        if crate::engine::search::util::has_cjk(term) {
+            movie.search_text.contains(term)
+        } else {
+            movie
+                .search_text
+                .split_whitespace()
+                .any(|word| word == term)
+        }
+    }) {
+        return None;
+    }
+    let exact = keywords(&movie.title) == terms;
+    let release = crate::re!(r"\b(?:19|20)[0-9]{2}\b")
+        .find_iter(&movie.title)
+        .last()
+        .map(|m| m.as_str());
+    let year_rank = match (year, release) {
+        (Some(want), Some(actual)) if want == actual => 2,
+        (Some(_), Some(_)) => 0,
+        _ => 1,
+    };
+    Some(if exact { 4 + year_rank } else { year_rank })
+}
+
 fn listing_document(html: &str) -> CrawlResult<Html> {
     let doc = Html::parse_document(html);
-    if doc.select(&TORRENTS_LIST).next().is_none()
+    if doc.select(&RELEASES).next().is_none()
         && !crate::re!(r"(?i)no torrents|no releases")
             .is_match(&doc.root_element().text().collect::<String>())
     {
@@ -560,6 +557,9 @@ fn parse_releases_sync(
         found.push((row, peer(0), peer(1)));
     }
 
+    if found.is_empty() && doc.select(&RELEASES).next().is_some() {
+        return Err(CrawlError::new("WatchSoMuch release rows were malformed.").code("TBOT_LAYOUT"));
+    }
     Ok(found)
 }
 
@@ -694,6 +694,7 @@ async fn fetch_inner(
                 .await
                 .map_err(|_| CrawlError::cancelled())?;
             cancellation(signal)?;
+            opts.budget.check()?;
             let attempt: CrawlResult<Vec<Row>> = async {
                 let html = release_listing(c, &movie, base, signal).await?;
                 let releases = parse_releases(&html, &movie, base).await?;
@@ -721,6 +722,7 @@ async fn fetch_inner(
                 Err(error) => {
                     cancellation(signal)?;
                     record_rate_limit(rate_limit, &error);
+                    opts.budget.stop(&error);
                     c.partial(&format!(
                         "Releases for {} failed: {}",
                         movie.title, error.message
@@ -766,8 +768,6 @@ async fn fetch_inner(
             } else {
                 title
             },
-            #[cfg(any())]
-            aliases: String::new(),
             category: if category.is_empty() {
                 "Movies".into()
             } else {
@@ -784,23 +784,36 @@ async fn fetch_inner(
                 "A title or IMDb ID is required for WatchSoMuch",
             ));
         }
-        let seen_movies: Mutex<HashSet<i64>> = Mutex::new(HashSet::new());
+        let year = opts
+            .requested_year
+            .clone()
+            .or_else(|| {
+                identity
+                    .get("year")
+                    .map(|v| js_string(Some(v)))
+                    .filter(|y| !y.is_empty())
+            })
+            .or_else(|| {
+                crate::re!(r"\b(?:19|20)[0-9]{2}\b")
+                    .find_iter(keyword)
+                    .last()
+                    .map(|m| m.as_str().to_owned())
+            });
 
         let catalogue = opts.catalog_caching().then(|| Catalogue::of(engine));
         let recent = RecentSince::new();
 
         let segments = map_limit(vec![0, 1, 2], 3, |segment: i32, _| {
-            let (terms, category, seen_movies, list, catalogue, recent, rate_limit) = (
-                &terms,
-                &category,
-                &seen_movies,
-                &list,
+            let (terms, category, year, catalogue, recent, rate_limit) = (
+                terms.clone(),
+                category.clone(),
+                year.clone(),
                 &catalogue,
                 &recent,
                 &rate_limit,
             );
             async move {
-                let attempt: CrawlResult<Vec<Movie>> = async {
+                let attempt: CrawlResult<Vec<(u8, Movie)>> = async {
                     let loaded = async {
                         cancellation(signal)?;
                         match catalogue {
@@ -819,41 +832,23 @@ async fn fetch_inner(
                     }
                     let data = loaded?.movies;
                     c.add_page();
-                    let accepts = |movie: &Movie| {
-                        if seen_movies.lock().contains(&movie.id) {
-                            return false;
-                        }
-                        if !terms
-                            .iter()
-                            .all(|term| movie.search_text.contains(term.as_str()))
-                        {
-                            return false;
-                        }
-                        if !category.is_empty() && movie.category != *category {
-                            return false;
-                        }
-                        seen_movies.lock().insert(movie.id);
-                        true
-                    };
-                    let mut accepted = Vec::new();
-
-                    match Arc::try_unwrap(data) {
-                        Ok(data) => {
-                            for movie in data {
-                                if accepts(&movie) {
-                                    accepted.push(movie);
+                    blocking(move || {
+                        let mut accepted = Vec::new();
+                        for movie in data.iter() {
+                            if let Some(score) =
+                                rank_movie(movie, &terms, &category, year.as_deref())
+                            {
+                                accepted.push((score, movie.clone()));
+                                // Bound scratch space even for extremely common words.
+                                if accepted.len() > 2 * MAX_TITLES {
+                                    accepted.sort_by_key(|m| std::cmp::Reverse(m.0));
+                                    accepted.truncate(MAX_TITLES + 1);
                                 }
                             }
                         }
-                        Err(data) => {
-                            for movie in data.iter() {
-                                if accepts(movie) {
-                                    accepted.push(movie.clone());
-                                }
-                            }
-                        }
-                    }
-                    Ok(accepted)
+                        Ok(accepted)
+                    })
+                    .await
                 }
                 .await;
                 let accepted = match attempt {
@@ -865,12 +860,10 @@ async fn fetch_inner(
                             "Catalogue segment {segment} failed: {}",
                             error.message
                         ));
-                        return Ok((0, Vec::new()));
+                        return Ok(Vec::new());
                     }
                 };
-                let count = accepted.len();
-                let rows = map_limit(accepted, 3, |movie: Movie, _| list(movie)).await?;
-                Ok((count, rows))
+                Ok(accepted)
             }
         })
         .await?;
@@ -881,8 +874,26 @@ async fn fetch_inner(
                 cause.as_ref(),
             ));
         }
-        titles = segments.iter().map(|(count, _)| count).sum();
-        listings = segments.into_iter().flat_map(|(_, rows)| rows).collect();
+        opts.budget.check()?;
+        let mut ranked = segments.into_iter().flatten().collect::<Vec<_>>();
+        ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+        let mut candidates = Vec::new();
+        {
+            let mut seen = opts.budget.titles.lock();
+            for (_, movie) in ranked {
+                if seen.contains(&movie.id) {
+                    continue;
+                }
+                if seen.len() >= MAX_TITLES {
+                    c.partial("Title limit reached. Some releases may be missing.");
+                    break;
+                }
+                seen.insert(movie.id);
+                candidates.push(movie);
+            }
+        }
+        titles = candidates.len();
+        listings = map_limit(candidates, 3, |movie, _| list(movie)).await?;
     }
     let candidates: Vec<Row> = listings.into_iter().flatten().collect();
     let matched = matched.into_inner();
@@ -913,7 +924,8 @@ async fn fetch_inner(
         })
         .await?;
     }
-    if (titles > 0 && matched == 0) || (c.rows.lock().is_empty() && rate_limit.lock().is_some()) {
+    opts.budget.check()?;
+    if (titles > 0 && matched == 0) || rate_limit.lock().is_some() {
         let cause = rate_limit.lock().clone();
         return Err(super::indexers::wrap_source_error(
             format!("WatchSoMuch unavailable: {}", c.reason()),
@@ -969,4 +981,44 @@ pub async fn resolve_magnet(
         row["info_hash"].as_str().unwrap_or("").to_string(),
         row["magnet_link"].as_str().unwrap_or("").to_string(),
     ))
+}
+
+#[cfg(test)]
+mod matching_tests {
+    use super::*;
+    #[test]
+    fn short_titles_are_complete_words_and_cjk_stays_searchable() {
+        let terms = keywords("It (2017)");
+        for (i, title) in [
+            "It",
+            "Little Mountain",
+            "City Lights",
+            "The Visitor",
+            "The Bridge",
+            "It (2017)",
+            "It (1990)",
+            "未来世界",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let m = catalog_movie(json!([i + 1, title, ""])).unwrap();
+            let rank = rank_movie(&m, &terms, "Movies", Some("2017"));
+            assert_eq!(rank.is_some(), matches!(i, 0 | 5 | 6), "{title}");
+            if i == 5 {
+                assert_eq!(rank, Some(6));
+            }
+            if i == 6 {
+                assert_eq!(rank, Some(4));
+            }
+            if i == 7 {
+                assert!(rank_movie(&m, &keywords("未来"), "Movies", None).is_some());
+            }
+        }
+    }
+    #[test]
+    fn loading_markup_is_not_empty() {
+        assert!(listing_document("<div id=TorrentsList>Loading...</div>").is_err());
+        assert!(listing_document("<div id=TorrentsList>No releases</div>").is_ok());
+    }
 }

@@ -42,31 +42,52 @@ struct CloudPart {
     let end: Int?
     let prefix: String
     private static let pattern = try! NSRegularExpression(pattern:
-        #"(?i)(?:^|[\s._\-\[(])(?:S(\d{1,3})(?:[._\s-]*E(\d{1,4})(?:[._\s]*[-~]?[._\s]*E?(\d{1,4})(?!\d|p|bit|fps|k))?|\s*[-~]\s*S?(\d{1,3})(?!\d|p|bit|fps|k))?|seasons?[\s._-]*(\d{1,3})(?:\s*(?:[-~+,&]|to|and)\s*(\d{1,3}))?|(\d{1,2})x(\d{1,3})|第\s*([0-9一二三四五六七八九十]+)\s*季|(complete[\s._-]+series))(?=[\s._\-\])/]|$)"#)
+        #"(?i)(?:^|[\s._\-\[(]|(?=第))(?:S(\d{1,3})(?:[._\s-]*E(\d{1,4})(?:[._\s]*[-~]?[._\s]*E?(\d{1,4})(?!\d|p|bit|fps|k))?|\s*[-~]\s*S?(\d{1,3})(?!\d|p|bit|fps|k))?|seasons?[\s._-]*(\d{1,3})(?:\s*(?:[-~+,&]|to|and)\s*(\d{1,3}))?|(\d{1,2})x(\d{1,3})|第\s*([0-9零〇一二两兩三四五六七八九十百]+)\s*(?:季?\s*[-–—~+&至到、]\s*第?\s*([0-9零〇一二两兩三四五六七八九十百]+)\s*)?季(?:[._\s-]*第([0-9零〇一二两兩三四五六七八九十百]+)[集话話])?|(complete[\s._-]+series))(?=[\s._\-\])/]|$)"#)
     private static func value(_ text:String) -> Int? {
-        if let n = Int(text) { return n }
-        let digits = Array("零一二三四五六七八九")
-        let parts = text.components(separatedBy:"十")
-        if parts.count == 2 {
-            let tens = parts[0].first.flatMap { digits.firstIndex(of:$0) } ?? 1
-            let ones = parts[1].first.flatMap { digits.firstIndex(of:$0) } ?? 0
+        if let n = Int(text) { return n <= 999 ? n : nil }
+        func digit(_ s:String) -> Int? {
+            if s == "两" || s == "兩" { return 2 }
+            if s == "〇" { return 0 }
+            guard s.count == 1, let c = s.first else { return nil }
+            return Array("零一二三四五六七八九").firstIndex(of:c)
+        }
+        func small(_ s:String,implicit:Bool) -> Int? {
+            let pair = s.components(separatedBy:"十")
+            if pair.count == 1 { return digit(s) }
+            guard pair.count == 2, let tens = implicit && pair[0].isEmpty ? 1 : digit(pair[0]),
+                  tens > 0, let ones = pair[1].isEmpty ? 0 : digit(pair[1]),
+                  pair[1].isEmpty || ones > 0 else { return nil }
             return tens * 10 + ones
         }
-        return text.first.flatMap { digits.firstIndex(of:$0) }
+        let parts = text.components(separatedBy:"百")
+        if parts.count == 1 { return small(text,implicit:true) }
+        guard parts.count == 2, let hundreds = digit(parts[0]), hundreds > 0 else { return nil }
+        let tail = parts[1]
+        if tail.isEmpty { return 100 * hundreds }
+        if tail.hasPrefix("零") || tail.hasPrefix("〇") {
+            guard let ones = digit(String(tail.dropFirst())), ones > 0 else { return nil }
+            return 100 * hundreds + ones
+        }
+        guard let rest = small(tail,implicit:false), rest >= 10 else { return nil }
+        return 100 * hundreds + rest
     }
-    init?(_ name:String) {
+    init?(_ rawName:String) {
+        let name = rawName.precomposedStringWithCompatibilityMapping
         guard let match = Self.pattern.firstMatch(in:name,range:NSRange(name.startIndex...,in:name)),
               let cut = Range(match.range,in:name) else { return nil }
         let raw = name as NSString
         func n(_ index:Int) -> Int? {
             let r = match.range(at:index)
-            return r.location == NSNotFound ? nil : Self.value(raw.substring(with:r))
+            guard r.location != NSNotFound else { return nil }
+            let text = raw.substring(with:r)
+            return index < 9 ? Int(text) : Self.value(text)
         }
         prefix = String(name[..<cut.lowerBound])
+        for i in 9...11 where match.range(at:i).location != NSNotFound && n(i) == nil { return nil }
         let start = n(1) ?? n(5) ?? n(7) ?? n(9) ?? Int.max
         season = start
-        last = max(start,n(4) ?? n(6) ?? start)
-        number = n(2) ?? n(8)
+        last = max(start,n(4) ?? n(6) ?? n(10) ?? start)
+        number = n(2) ?? n(8) ?? n(11)
         end = n(3)
     }
     var label: String {
@@ -90,16 +111,24 @@ struct CloudRelease {
 
     private static let marker = try! NSRegularExpression(pattern:
         #"(?i)(?:[._\s\[(]+)(S\d{1,3}(?:E\d{1,4})?|season[._\s]*\d+|(?:19|20)\d{2}|(?:2160|1080|720)[pi]|4K|UHD|Blu[ .-]?Ray|WEB[ .-]?(?:DL|Rip)|REMUX|HDTV|x26[45])(?=$|[._\s\])\-])"#)
+    private static let fileExtension = try! NSRegularExpression(pattern:#"(?i)\.(?:mkv|mp4|m4v|avi|mov|webm|iso|m2ts|ts|wmv)$"#)
+    private static let evidence = try! NSRegularExpression(pattern:#"(?i)[\[【]((?:19|20)\d{2}|S\d{1,3}(?:E\d+)?|第\s*[0-9零〇一二两兩三四五六七八九十百]+\s*季(?:第[0-9零〇一二两兩三四五六七八九十百]+[集话話])?)[\]】]"#)
+    private static let tags = try! NSRegularExpression(pattern:#"\[[^\]]*\]|【[^】]*】"#)
+    private static let localizedSeason = try! NSRegularExpression(pattern:#"第\s*[0-9零〇一二两兩三四五六七八九十百]+\s*季(?=[\s._-]+[A-Za-z])"#)
+    private static let separators = try! NSRegularExpression(pattern:#"(?<!\d)\.|\.(?!\d)|_"#)
+    private static let spaces = try! NSRegularExpression(pattern:#"\s+"#)
+    private static let bilingual = try! NSRegularExpression(pattern:#"^\p{Han}[\p{Han}\d\s·：:，!！?？、（）()\-]*?\s+(?=[A-Za-z])"#)
+
     init(_ name: String) {
-        let raw = name.replacingOccurrences(of:#"(?i)\.(?:mkv|mp4|m4v|avi|mov|webm|iso|m2ts|ts|wmv)$"#,with:"",options:.regularExpression)
-        // Strip publisher/subtitle tags before deciding where the actual title ends.
-        // Preserve bracketed dates and season numbers as matching evidence.
-        let untagged = raw.replacingOccurrences(of:#"(?i)[\[【]((?:19|20)\d{2}|S\d{1,3}(?:E\d+)?|第[零一二三四五六七八九十0-9]+季)[\]】]"#,with:" $1 ",options:.regularExpression)
-            .replacingOccurrences(of:#"\[[^\]]*\]|【[^】]*】"#,with:" ",options:.regularExpression)
-            .trimmingCharacters(in:.whitespacesAndNewlines)
+        func replacing(_ regex:NSRegularExpression,_ text:String,with template:String = " ") -> String {
+            regex.stringByReplacingMatches(in:text,range:NSRange(text.startIndex...,in:text),withTemplate:template)
+        }
+        let raw = replacing(Self.fileExtension,name.precomposedStringWithCompatibilityMapping,with:"")
+        // Keep dates and season numbers while discarding publisher and subtitle tags.
+        let untagged = replacing(Self.tags,replacing(Self.evidence,raw,with:" $1 ")).trimmingCharacters(in:.whitespacesAndNewlines)
         let clean = untagged.isEmpty ? raw : untagged
-        let taggedSeason = CloudPart(clean.replacingOccurrences(of:#"(?<=\p{Han})(?=第[零一二三四五六七八九十0-9]+季)"#,with:" ",options:.regularExpression))
-        let stem = clean.replacingOccurrences(of:#"第\s*[零一二三四五六七八九十0-9]+\s*季(?=[\s._-]+[A-Za-z])"#,with:" ",options:.regularExpression)
+        let taggedSeason = CloudPart(clean)
+        let stem = replacing(Self.localizedSeason,clean)
         let matches = Self.marker.matches(in:stem,range:NSRange(stem.startIndex...,in:stem))
         let tokens = matches.map { (stem as NSString).substring(with:$0.range(at:1)) }
         years = tokens.filter { $0.count == 4 && Int($0) != nil }
@@ -112,13 +141,10 @@ struct CloudRelease {
             title = stem.isEmpty ? name : stem
             return
         }
-        var base = initial
-            .replacingOccurrences(of:#"^(?:\s*(?:\[[^\]]+\]|【[^】]+】)\s*)+"#,with:"",options:.regularExpression)
-            .replacingOccurrences(of:#"(?<!\d)\.|\.(?!\d)|_"#,with:" ",options:.regularExpression)
-            .replacingOccurrences(of:#"\s+"#,with:" ",options:.regularExpression)
+        var base = replacing(Self.spaces,replacing(Self.separators,initial))
             .trimmingCharacters(in:.whitespaces.union(CharacterSet(charactersIn:"-")))
-        // A bilingual release can carry a localized prefix before the original title.
-        if let english = base.range(of:#"^\p{Han}[\p{Han}\d\s·：:，!！?？、（）()\-]*?\s+(?=[A-Za-z])"#,options:.regularExpression) {
+        if let match = Self.bilingual.firstMatch(in:base,range:NSRange(base.startIndex...,in:base)),
+           let english = Range(match.range,in:base) {
             base.removeSubrange(english)
         }
         title = base.isEmpty ? name : base
@@ -177,38 +203,91 @@ struct CloudArt: Codable {
 // scrolling can fill the poster, but it never changes a visible card's label.
 actor CloudArtCache {
     static let shared = CloudArtCache()
-    private let url = URL.cachesDirectory.appending(path:"CloudArtwork.json")
-    private var entries: [String:CloudArt] = [:]
+    private let url:URL
+    private let selections:URL
+    private var entries = [String:CloudArt]()
+    private var manual = [String:CloudArt]()
     private var pending = false
+    private var loaded = false
+    private var writable = false
 
-    init() {
-        if let data = try? Data(contentsOf:url), let cache = try? JSONDecoder().decode([String:CloudArt].self,from:data) {
-            entries = cache.filter { $0.value.selected == true || Date().timeIntervalSince($0.value.saved) < 30 * 86400 }
+    init(cache:URL = URL.cachesDirectory.appending(path:"CloudArtwork.json"),
+         choices:URL = URL.applicationSupportDirectory.appending(path:"Library/ChosenPosters.json")) {
+        url = cache
+        selections = choices
+    }
+
+    private func write(_ records:[String:CloudArt],to file:URL) throws {
+        let data = try JSONEncoder().encode(records)
+        #if os(iOS)
+        try data.write(to:file,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
+        #else
+        try data.write(to:file,options:.atomic)
+        #endif
+    }
+
+    private func load() {
+        guard !loaded else { return }
+        let cache = (try? JSONDecoder().decode([String:CloudArt].self,from:Data(contentsOf:url))) ?? [:]
+        entries = cache.filter { $0.value.selected != true && Date().timeIntervalSince($0.value.saved) < 30 * 86400 }
+        let legacy = cache.filter { $0.value.selected == true }
+        manual = legacy
+        do {
+            do {
+                let data = try Data(contentsOf:selections)
+                let saved = try JSONDecoder().decode([String:CloudArt].self,from:data)
+                manual.merge(saved) { _,durable in durable }
+            } catch CocoaError.fileReadNoSuchFile {
+                // First launch with a separate, non-evictable choices file.
+            }
+            if !legacy.isEmpty {
+                try write(manual,to:selections)
+                try write(entries,to:url)
+            }
+            writable = true
+            loaded = true
+        } catch {
+            // Retry a temporarily protected file. Never trim the only copy.
+            writable = false
         }
     }
-    func snapshot() -> [String:CloudArt] { entries }
+
+    func snapshot() -> [String:CloudArt] {
+        load()
+        return entries.merging(manual) { _,chosen in chosen }
+    }
+
+    func choose(_ art:CloudArt?,for keys:[String]) throws {
+        load()
+        guard writable else { throw CocoaError(.fileWriteUnknown) }
+        var updated = manual
+        for key in keys { updated[key] = art }
+        try write(updated,to:selections)
+        manual = updated
+        for key in keys { entries[key] = nil }
+    }
+
     func store(_ art:CloudArt?,for key:String) {
-        if entries[key]?.selected == true, let art, art.selected != true { return }
-        entries[key] = art
-        guard !pending else { return }
+        load()
+        if art == nil || art?.selected == true {
+            try? choose(art,for:[key])
+        } else if manual[key] == nil {
+            entries[key] = art
+        }
+        guard writable, !pending else { return }
         pending = true
         Task {
             try? await Task.sleep(for:.milliseconds(400))
             persist()
         }
     }
+
     private func persist() {
         pending = false
         if entries.count > 1500 {
             entries = Dictionary(uniqueKeysWithValues:entries.sorted { $0.value.saved > $1.value.saved }.prefix(1200).map { ($0.key,$0.value) })
         }
-        if let data = try? JSONEncoder().encode(entries) {
-            #if os(iOS)
-            try? data.write(to:url,options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-            #else
-            try? data.write(to:url,options:.atomic)
-            #endif
-        }
+        try? write(entries,to:url)
     }
 }
 
@@ -284,27 +363,50 @@ actor CloudArtCache {
 struct CloudGroup: Identifiable {
     let id: String
     let first: CloudFile
-    var files: [CloudFile]
-    var bytes: String {
-        if files.count == 1 { return first.bytes }
-        if files.contains(where:{ $0.sizeFailed }) { return "Size unavailable" }
-        let sizes = files.compactMap(\.size)
-        guard sizes.count == files.count else { return "Calculating size…" }
-        return ByteCountFormatter.string(fromByteCount:sizes.reduce(0,+),countStyle:.file)
+    let files: [CloudFile]
+    let sections: [Section]
+    let summary: String
+    let fileIDs: [ObjectIdentifier]
+
+    private init(id:String,files:[CloudFile]) {
+        self.id = id
+        self.files = files
+        first = files[0]
+        fileIDs = files.map { ObjectIdentifier($0) }
+        sections = Self.makeSections(files)
+        summary = Self.makeSummary(files)
     }
-    var sorted:[CloudFile] {
-        files.sorted { a,b in
+
+    var bytes:String { bytesForDisplay(expanded:true) }
+
+    func bytesForDisplay(expanded:Bool) -> String {
+        if files.count == 1 { return first.bytes }
+        var total: Int64 = 0
+        var pending = false
+        for file in files {
+            if file.sizeFailed { return "Size unavailable" }
+            if let size = file.size {
+                let (sum,overflow) = total.addingReportingOverflow(size)
+                guard size >= 0, !overflow else { return "Size unavailable" }
+                total = sum
+            } else { pending = true }
+        }
+        if pending { return expanded ? "Calculating size…" : "Expand for total size" }
+        return ByteCountFormatter.string(fromByteCount:total,countStyle:.file)
+    }
+    var sorted:[CloudFile] { sections.flatMap(\.rows) }
+
+    struct Section: Identifiable {
+        let id:Int
+        var rows:[CloudFile]
+    }
+    private static func makeSections(_ files:[CloudFile]) -> [Section] {
+        let sorted = files.sorted { a,b in
             let l = a.release.part, r = b.release.part
             let left = (l?.season ?? Int.max,l?.rank ?? 3,l?.number ?? 0,l?.last ?? 0)
             let right = (r?.season ?? Int.max,r?.rank ?? 3,r?.number ?? 0,r?.last ?? 0)
             return left == right ? a.name.localizedStandardCompare(b.name) == .orderedAscending : left < right
         }
-    }
-    struct Section: Identifiable {
-        let id:Int
-        var rows:[CloudFile]
-    }
-    var sections:[Section] {
         var result = [Section]()
         for item in sorted {
             let n = item.release.part?.season ?? Int.max
@@ -317,7 +419,7 @@ struct CloudGroup: Identifiable {
         return result
     }
 
-    var summary:String {
+    private static func makeSummary(_ files:[CloudFile]) -> String {
         let parts = files.compactMap { $0.release.part }
         if parts.count == files.count && parts.allSatisfy({ $0.number != nil }) {
             return "\(files.count) episodes"
@@ -329,7 +431,7 @@ struct CloudGroup: Identifiable {
         return "\(files.count) items"
     }
     static func collect(_ rows:[CloudFile],filter:String = "") -> [CloudGroup] {
-        var groups = [CloudGroup]()
+        var buckets = [(key:String,files:[CloudFile])]()
         var index = [String:Int]()
         func norm(_ s:String) -> String { s.lowercased().filter { $0.isLetter || $0.isNumber } }
         var known = [String:Set<String>]()
@@ -342,8 +444,7 @@ struct CloudGroup: Identifiable {
         }
         for row in rows {
             var key = "file:" + row.id
-            if let series = row.series, !norm(series).isEmpty {
-                let name = norm(series)
+            if let name = row.series.map(norm), !name.isEmpty {
                 let ids = known[name] ?? []
                 if let id = row.seriesID ?? (ids.count == 1 ? ids.first : nil) {
                     key = "tv:" + id
@@ -351,17 +452,22 @@ struct CloudGroup: Identifiable {
                     key = "tv-name:" + name + (ids.count > 1 ? ":" + (row.release.years.first ?? row.id) : "")
                 }
             }
-            if let i = index[key] { groups[i].files.append(row) }
+            if let i = index[key] { buckets[i].files.append(row) }
             else {
-                index[key] = groups.count
-                groups.append(CloudGroup(id:key,first:row,files:[row]))
+                index[key] = buckets.count
+                buckets.append((key,[row]))
             }
         }
-        guard !filter.isEmpty else { return groups }
-        return groups.filter { group in
-            group.files.contains { row in
-                [row.displayName,row.name,row.release.title,row.episode ?? ""].contains { $0.localizedCaseInsensitiveContains(filter) }
-            }
+        let groups = buckets.map { CloudGroup(id:$0.key,files:$0.files) }
+        return filter.isEmpty ? groups : groups.filter { $0.matches(filter) }
+    }
+
+    func matches(_ filter:String) -> Bool {
+        files.contains { row in
+            row.displayName.localizedCaseInsensitiveContains(filter) ||
+            row.name.localizedCaseInsensitiveContains(filter) ||
+            row.release.title.localizedCaseInsensitiveContains(filter) ||
+            row.episode?.localizedCaseInsensitiveContains(filter) == true
         }
     }
 }

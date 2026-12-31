@@ -2,12 +2,18 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+#[derive(Clone, Copy)]
+pub(super) enum Verdict {
+    Keep,
+    LessCertain(&'static str),
+    Drop,
+}
+
 const BUDGET: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct Answers {
-    kept: HashMap<Vec<u8>, bool>,
-    rescues: HashMap<Vec<u8>, Option<String>>,
+    verdicts: HashMap<Vec<u8>, Verdict>,
     bytes: usize,
     used: u64,
 }
@@ -22,11 +28,9 @@ struct Table {
 impl Table {
     fn answers(&mut self, options: &[u8]) -> Option<&mut Answers> {
         self.clock += 1;
-        let now = self.clock;
-        self.by_options.get_mut(options).map(|answers| {
-            answers.used = now;
-            answers
-        })
+        let answers = self.by_options.get_mut(options)?;
+        answers.used = self.clock;
+        Some(answers)
     }
 
     fn room(&mut self, budget: usize, options: &[u8], size: usize) -> &mut Answers {
@@ -72,20 +76,6 @@ impl Table {
         answers.used = now;
         answers
     }
-
-    fn remember<T>(
-        &mut self,
-        budget: usize,
-        options: &[u8],
-        size: usize,
-        insert: impl FnOnce(&mut Answers) -> Option<T>,
-    ) {
-        let answers = self.room(budget, options, size);
-        if insert(answers).is_none() {
-            answers.bytes += size;
-            self.bytes += size;
-        }
-    }
 }
 
 fn table() -> MutexGuard<'static, Table> {
@@ -100,52 +90,78 @@ pub(super) fn options(opts: &Value) -> Option<Vec<u8>> {
     serde_json::to_vec(opts).ok()
 }
 
-pub(super) fn keep(
+// Cache the complete verdict for a specific query and its projected evidence.
+// Changed aliases, title, season count or merged row fields always get new keys.
+pub(super) fn cached(
     options: Option<&[u8]>,
     item: &Value,
-    decide: impl FnOnce() -> Result<bool, String>,
-) -> Result<bool, String> {
-    let (Some(options), Ok(text)) = (options, serde_json::to_vec(item)) else {
+    decide: impl FnOnce() -> Result<Verdict, String>,
+) -> Result<Verdict, String> {
+    let (Some(options), Some(fields)) = (options, item.as_object()) else {
         return decide();
     };
+    // The positions are fixed. A missing field encodes as null and a present
+    // null as [null], so the key retains the exact projected evidence.
+    let projected = super::filter::JUDGED.map(|k| fields.get(k).map(|v| [v]));
+    let Ok(text) = serde_json::to_vec(&projected) else {
+        return decide();
+    };
+    let size = text.capacity() + std::mem::size_of::<(Vec<u8>, Verdict)>();
+    if size.saturating_add(options.len()) > BUDGET {
+        return decide();
+    }
     let known = table()
         .answers(options)
-        .and_then(|answers| answers.kept.get(&text))
+        .and_then(|answers| answers.verdicts.get(&text))
         .copied();
-    if let Some(keep) = known {
-        return Ok(keep);
+    if let Some(verdict) = known {
+        return Ok(verdict);
     }
-    let keep = decide()?;
-    let size = text.len();
-    table().remember(BUDGET, options, size, |answers| {
-        answers.kept.insert(text, keep)
-    });
-    Ok(keep)
+    // Compute outside the mutex so unrelated batches still run in parallel.
+    let verdict = decide()?;
+    let mut table = table();
+    let answers = table.room(BUDGET, options, size);
+    if answers.verdicts.insert(text, verdict).is_none() {
+        answers.bytes += size;
+        table.bytes += size;
+    }
+    Ok(verdict)
 }
 
-pub(super) fn rescue(
-    options: Option<&[u8]>,
-    item: &Value,
-    decide: impl FnOnce() -> Result<Option<String>, String>,
-) -> Result<Option<String>, String> {
-    let (Some(options), Ok(text)) = (options, serde_json::to_vec(item)) else {
-        return decide();
+#[test]
+fn shared_verdict_tracks_evidence_and_never_caches_failures() {
+    use serde_json::json;
+    let pick = json!({"query":"Test Series","lessCertain":true,"exactPickMeta":{"seasonCount":2}});
+    let key = options(&pick).unwrap();
+    let mut item = json!({"title":"Test.Series.S03","id":1});
+    let decision = |row: &Value| {
+        cached(Some(&key), row, || {
+            Ok(Verdict::LessCertain("season_outside_known_range"))
+        })
     };
-    {
-        let mut table = table();
-        if let Some(answers) = table.answers(options) {
-            if answers.kept.get(&text) == Some(&true) {
-                return Ok(None);
-            }
-            if let Some(reason) = answers.rescues.get(&text) {
-                return Ok(reason.clone());
-            }
-        }
+    decision(&item).unwrap();
+    item["id"] = json!(2);
+    assert!(matches!(
+        cached(Some(&key), &item, || panic!(
+            "unchanged evidence should reuse the verdict"
+        )),
+        Ok(Verdict::LessCertain("season_outside_known_range"))
+    ));
+    for field in super::filter::JUDGED {
+        let mut changed = item.clone();
+        changed[field] = Value::Null;
+        assert!(cached(Some(&key), &changed, || Err("interrupted".into())).is_err());
+        assert!(matches!(
+            cached(Some(&key), &changed, || Ok(Verdict::Drop)),
+            Ok(Verdict::Drop)
+        ));
     }
-    let reason = decide()?;
-    let size = text.len() + reason.as_ref().map_or(0, String::len);
-    table().remember(BUDGET, options, size, |answers| {
-        answers.rescues.insert(text, reason.clone())
-    });
-    Ok(reason)
+    let mut corrected = pick;
+    corrected["exactPickMeta"]["seasonCount"] = json!(3);
+    let updated = options(&corrected).unwrap();
+    assert!(matches!(
+        cached(Some(&updated), &item, || Ok(Verdict::Keep)),
+        Ok(Verdict::Keep)
+    ));
+    assert!(matches!(decision(&item), Ok(Verdict::LessCertain(_))));
 }

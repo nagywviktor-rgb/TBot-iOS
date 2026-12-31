@@ -5,34 +5,90 @@ fn re(p: &str) -> std::sync::Arc<regex::Regex> {
     super::super::cached_regex(p)
 }
 pub fn normalize(v: &Value) -> String {
-    let s = string_or_empty(v);
-    let s = s.trim_matches(super::super::js_whitespace);
-    if s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return s.to_ascii_lowercase();
+    normalize_btih(string_or_empty(v).trim_matches(super::super::js_whitespace)).unwrap_or_default()
+}
+
+// A v1 identity is exactly twenty bytes, written as hex or unpadded Base32.
+pub fn normalize_btih(value: &str) -> Option<String> {
+    if value.len() == 40 && value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Some(value.to_ascii_lowercase());
     }
-    if s.len() != 32
-        || !s
-            .bytes()
-            .all(|c| c.is_ascii_alphabetic() || (b'2'..=b'7').contains(&c))
-    {
-        return String::new();
+    if value.len() != 32 {
+        return None;
     }
-    let (mut bits, mut buffer, mut hex) = (0, 0u32, String::new());
-    for c in s.bytes() {
-        let digit = match c.to_ascii_uppercase() {
-            b'A'..=b'Z' => c.to_ascii_uppercase() - b'A',
+    let (mut bits, mut buffer, mut bytes) = (0, 0u32, [0u8; 20]);
+    let mut dest = bytes.iter_mut();
+    for c in value.bytes().map(|c| c.to_ascii_uppercase()) {
+        let digit = match c {
+            b'A'..=b'Z' => c - b'A',
             b'2'..=b'7' => c - b'2' + 26,
-            _ => return String::new(),
+            _ => return None,
         };
         buffer = (buffer << 5) | u32::from(digit);
         bits += 5;
         if bits >= 8 {
             bits -= 8;
-            hex.push_str(&format!("{:02x}", (buffer >> bits) & 255));
+            *dest.next()? = (buffer >> bits) as u8;
         }
     }
-    hex
+    Some(hex::encode(bytes))
 }
+
+#[derive(Default)]
+pub struct MagnetHashes {
+    pub btih: Option<String>,
+    pub btmh: Option<String>,
+}
+
+// Only an exact topic parameter identifies the download. A hybrid can have one
+// identity of each type, and repeated copies have to identify the same file.
+pub fn magnet_hashes(link: &str) -> Option<MagnetHashes> {
+    let link = link.trim();
+    if !link.get(..8)?.eq_ignore_ascii_case("magnet:?") {
+        return None;
+    }
+    let mut ids = MagnetHashes::default();
+    let query = link[8..].split('#').next()?;
+    for field in query.split('&') {
+        // Avoid decoding display names and long tracker URLs during every merge.
+        if !field.starts_with(['x', 'X', '%']) {
+            continue;
+        }
+        let Some((name, value)) = field.split_once('=') else {
+            continue;
+        };
+        let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+        if !name.eq_ignore_ascii_case("xt") {
+            continue;
+        }
+        let value = percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .ok()?;
+        let Some(prefix) = value.get(..9) else {
+            continue;
+        };
+        let raw = &value[9..];
+        let (slot, hash) = if prefix.eq_ignore_ascii_case("urn:btih:") {
+            (&mut ids.btih, normalize_btih(raw)?)
+        } else if prefix.eq_ignore_ascii_case("urn:btmh:") {
+            if raw.len() != 68
+                || !raw.starts_with("1220")
+                || !raw.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            (&mut ids.btmh, raw.to_ascii_lowercase())
+        } else {
+            continue;
+        };
+        if slot.as_ref().is_some_and(|other| other != &hash) {
+            return None;
+        }
+        *slot = Some(hash);
+    }
+    (ids.btih.is_some() || ids.btmh.is_some()).then_some(ids)
+}
+
 fn link_text(value: &Value) -> std::borrow::Cow<'_, str> {
     match value.as_str() {
         Some(s) => s.trim_matches(super::super::js_whitespace).into(),
@@ -41,23 +97,6 @@ fn link_text(value: &Value) -> std::borrow::Cow<'_, str> {
             .to_owned()
             .into(),
     }
-}
-
-fn decode(s: &str) -> Option<std::borrow::Cow<'_, str>> {
-    if !s.contains('%') {
-        return Some(s.into());
-    }
-    let bytes = s.as_bytes();
-    for (i, c) in bytes.iter().enumerate() {
-        if *c == b'%'
-            && (i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit())
-        {
-            return None;
-        }
-    }
-    percent_encoding::percent_decode_str(s).decode_utf8().ok()
 }
 
 pub fn keys(row: &Value) -> Vec<String> {
@@ -74,30 +113,14 @@ pub fn keys(row: &Value) -> Vec<String> {
             vec![format!("btih:{hash}")]
         };
     }
-    if !link
-        .get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
-    {
+    let Some(ids) = magnet_hashes(&link) else {
         return vec![];
-    }
-    let mut keys = Vec::new();
-    for part in link.split(['?', '&']).skip(1) {
-        if !part.starts_with(['x', 'X', '%']) {
-            continue;
-        }
-        let Some(param) = decode(part) else { continue };
-        if let Some(c) = re(r"(?i)^xt=urn:btih:(.+)$").captures(&param) {
-            let hash = normalize(&json!(&c[1]));
-            if !hash.is_empty() {
-                keys.push(format!("btih:{hash}"));
-            }
-        } else if let Some(c) = re(r"(?i)^xt=urn:btmh:(1220[a-f0-9]{64})$").captures(&param) {
-            keys.push(format!("btmh:{}", c[1].to_lowercase()));
-        }
-    }
-    keys.sort();
-    keys.dedup();
-    keys
+    };
+    ids.btih
+        .into_iter()
+        .map(|hash| format!("btih:{hash}"))
+        .chain(ids.btmh.into_iter().map(|hash| format!("btmh:{hash}")))
+        .collect()
 }
 
 pub fn key(row: &Value) -> String {
@@ -462,7 +485,8 @@ fn pair_with_titles(first: &Value, next: &Value, title: String, aliases: Value) 
         let mut s = string_or_empty(magnet.as_ref().unwrap());
         for k in keys(first).into_iter().chain(keys(next)) {
             if !fkeys.contains(&k) {
-                s.push_str(&format!("&xt=urn:{k}"))
+                let at = s.find('#').unwrap_or(s.len());
+                s.insert_str(at, &format!("&xt=urn:{k}"))
             }
         }
         magnet = Some(json!(s))
@@ -707,86 +731,135 @@ impl MergeGroup {
     }
 }
 
+/// Keep original title votes and transitive keys until the last chunk. Merging
+/// already materialized winners again can change ties and drop aliases.
+#[derive(Default)]
+pub struct ReleaseMerger {
+    groups: Vec<Option<MergeGroup>>,
+    key_groups: std::collections::HashMap<String, usize>,
+    coalesced: usize,
+}
+
+impl ReleaseMerger {
+    pub fn len(&self) -> usize {
+        self.groups.len() - self.coalesced
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn append(&mut self, rows: Vec<Value>) -> Result<(), String> {
+        self.ingest(rows.into_iter(), None, false)
+    }
+
+    pub fn finish(self) -> Vec<Value> {
+        self.groups
+            .into_iter()
+            .flatten()
+            .map(|g| {
+                let mut item = g.finish().0.item;
+                // Match the public dispatch boundary, including integer JSON types.
+                crate::canonicalize_json_numbers(&mut item);
+                item
+            })
+            .collect()
+    }
+
+    fn ingest(
+        &mut self,
+        rows: impl Iterator<Item = Value>,
+        input_ids: Option<&[String]>,
+        mutate: bool,
+    ) -> Result<(), String> {
+        let groups = &mut self.groups;
+        let key_groups = &mut self.key_groups;
+        for (index, row) in rows.enumerate() {
+            if !truthy(&row) {
+                continue;
+            }
+            let origin = input_ids.map(|ids| Origin {
+                input_id: ids[index].clone(),
+                alternative_index: None,
+            });
+            for mut candidate in expand_traced(row, origin) {
+                let ks = all_keys(&candidate.item);
+                let mut matches = Vec::new();
+                let mut matched_groups = std::collections::HashSet::new();
+
+                for key in &ks {
+                    if let Some(&i) = key_groups.get(key) {
+                        if matched_groups.insert(i) {
+                            matches.push(i)
+                        }
+                    }
+                }
+                if let Some(&i) = matches.iter().min() {
+                    let mut merged = groups[i].take().unwrap();
+                    merged.merge_row(candidate);
+                    for &j in &matches {
+                        if j == i {
+                            continue;
+                        }
+                        merged.merge_group(groups[j].take().unwrap());
+                        self.coalesced += 1;
+                    }
+                    merged.keys.extend(ks);
+                    merged.keys.sort();
+                    merged.keys.dedup();
+                    for key in &merged.keys {
+                        key_groups.insert(key.clone(), i);
+                    }
+                    groups[i] = Some(merged);
+                } else {
+                    let titles = TitleAccumulator::from_row(&candidate.item);
+                    if mutate {
+                        if candidate.item.is_array() {
+                            groups.push(Some(MergeGroup {
+                                row: candidate,
+                                keys: ks,
+                                titles,
+                                materialize_titles: false,
+                            }));
+                            continue;
+                        }
+                        if !candidate.item.is_object() {
+                            return Err(
+                                "Cannot assign release fields to a primitive in mutate mode."
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        candidate.item = spread(candidate.item)?;
+                    }
+
+                    candidate.item["title_aliases"] = Value::Null;
+                    candidate.item["title"] = json!(titles.preferred());
+                    let i = groups.len();
+                    for key in &ks {
+                        key_groups.insert(key.clone(), i);
+                    }
+                    groups.push(Some(MergeGroup {
+                        row: candidate,
+                        keys: ks,
+                        titles,
+                        materialize_titles: true,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn merge_core(
     rows: impl Iterator<Item = Value>,
     input_ids: Option<&[String]>,
     mutate: bool,
 ) -> Result<Vec<(TracedRow, Vec<String>)>, String> {
-    let mut groups: Vec<Option<MergeGroup>> = Vec::new();
-    let mut key_groups: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (index, row) in rows.enumerate() {
-        if !truthy(&row) {
-            continue;
-        }
-        let origin = input_ids.map(|ids| Origin {
-            input_id: ids[index].clone(),
-            alternative_index: None,
-        });
-        for mut candidate in expand_traced(row, origin) {
-            let ks = all_keys(&candidate.item);
-            let mut matches = Vec::new();
-            let mut matched_groups = std::collections::HashSet::new();
-
-            for key in &ks {
-                if let Some(&i) = key_groups.get(key) {
-                    if matched_groups.insert(i) {
-                        matches.push(i)
-                    }
-                }
-            }
-            if let Some(&i) = matches.iter().min() {
-                let mut merged = groups[i].take().unwrap();
-                merged.merge_row(candidate);
-                for &j in &matches {
-                    if j == i {
-                        continue;
-                    }
-                    merged.merge_group(groups[j].take().unwrap());
-                }
-                merged.keys.extend(ks);
-                merged.keys.sort();
-                merged.keys.dedup();
-                for key in &merged.keys {
-                    key_groups.insert(key.clone(), i);
-                }
-                groups[i] = Some(merged);
-            } else {
-                let titles = TitleAccumulator::from_row(&candidate.item);
-                if mutate {
-                    if candidate.item.is_array() {
-                        groups.push(Some(MergeGroup {
-                            row: candidate,
-                            keys: ks,
-                            titles,
-                            materialize_titles: false,
-                        }));
-                        continue;
-                    }
-                    if !candidate.item.is_object() {
-                        return Err(
-                            "Cannot assign release fields to a primitive in mutate mode.".into(),
-                        );
-                    }
-                } else {
-                    candidate.item = spread(candidate.item)?;
-                }
-
-                candidate.item["title_aliases"] = Value::Null;
-                candidate.item["title"] = json!(titles.preferred());
-                let i = groups.len();
-                for key in &ks {
-                    key_groups.insert(key.clone(), i);
-                }
-                groups.push(Some(MergeGroup {
-                    row: candidate,
-                    keys: ks,
-                    titles,
-                    materialize_titles: true,
-                }));
-            }
-        }
-    }
-    Ok(groups
+    let mut merger = ReleaseMerger::default();
+    merger.ingest(rows, input_ids, mutate)?;
+    Ok(merger
+        .groups
         .into_iter()
         .flatten()
         .map(MergeGroup::finish)

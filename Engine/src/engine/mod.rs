@@ -16,11 +16,9 @@ pub mod jsv;
 pub use tbot_native_shared as native_shared;
 pub mod net;
 pub mod release_check;
-pub mod results;
 pub mod schema;
 pub mod search;
 pub mod shared;
-pub mod source_averages;
 pub mod subtitles;
 pub mod suggestions;
 pub mod tmdb;
@@ -29,7 +27,7 @@ use crate::paths::Paths;
 use axum::body::Body;
 use axum::Router;
 use bytes::Bytes;
-use http::{HeaderMap, Method, Request, StatusCode};
+use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +38,7 @@ pub struct Engine {
     pub db: Arc<db::Db>,
     pub config: config::Config,
     pub net: net::Net,
+    pub diagnostics: search::request_log::Diagnostics,
     ext: parking_lot::Mutex<
         std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
     >,
@@ -57,6 +56,7 @@ impl Engine {
         let config = config::Config::load(&paths.engine);
         net.set_alist_bind_ip(config.raw("ALIST_BIND_IP"));
         Arc::new(Engine {
+            diagnostics: search::request_log::Diagnostics::new(paths.engine.clone()),
             paths,
             db,
             config,
@@ -67,8 +67,7 @@ impl Engine {
 
     pub fn start(self: &Shared) {
         self.net.start(self.db.clone());
-
-        subtitles::start(self);
+        // Mobile never starts the unattended 115 organizer. Existing jobs remain on disk.
     }
 
     pub fn ext<T: Send + Sync + 'static>(&self, init: impl FnOnce() -> T) -> Arc<T> {
@@ -86,8 +85,10 @@ impl Engine {
             .and_then(|entry| entry.clone().downcast::<T>().ok())
     }
 
+    // The phone owns a single process-lifetime engine. Fixtures must drain
+    // pending work before closing SQLite and releasing their temporary data.
+    #[cfg(test)]
     pub async fn shutdown(self: &Shared) {
-        subtitles::shutdown(self).await;
         discovery::shutdown(self).await;
         self.net.close();
         search::library::write::close(self).await;
@@ -99,22 +100,8 @@ impl Engine {
 
 pub struct ApiResponse {
     pub status: u16,
-    pub headers: HeaderMap,
+    pub retry_after: Option<String>,
     pub body: Bytes,
-}
-
-impl ApiResponse {
-    pub fn content_type(&self) -> String {
-        self.headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-    }
 }
 
 pub fn router(engine: Shared) -> Router {
@@ -169,10 +156,29 @@ impl Dispatcher {
             let bytes = body.collect().await.map_err(|e| e.to_string())?.to_bytes();
             Ok::<_, String>(ApiResponse {
                 status: parts.status.as_u16(),
-                headers: parts.headers,
+                retry_after: parts
+                    .headers
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|h| h.to_str().ok())
+                    .map(|v| v.chars().take(128).collect()),
                 body: bytes,
             })
         };
+        if matches!(
+            path_and_query.split('?').next(),
+            Some("/api/live-search" | "/api/torrents/live")
+        ) {
+            use search::task::{with_signal, CrawlError, Signal};
+            let lifetime = Signal::new();
+            tokio::select! {
+                biased;
+                _=lifetime.wait_budget(timeout)=>{
+                    lifetime.abort(CrawlError::new("Live search timed out.").code("TBOT_CRAWL_DEADLINE"));
+                    return Err("The request timed out.".into());
+                }
+                result=with_signal(lifetime.clone(),work)=>return result,
+            }
+        }
         match tokio::time::timeout(timeout, work).await {
             Ok(result) => result,
             Err(_) => Err("The request timed out.".into()),
@@ -184,3 +190,6 @@ pub fn json_error(status: StatusCode, message: &str) -> axum::response::Response
     use axum::response::IntoResponse;
     (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
 }
+
+#[cfg(test)]
+pub(crate) mod fixture;

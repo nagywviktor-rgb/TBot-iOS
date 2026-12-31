@@ -68,107 +68,107 @@ impl SaveOps {
         self.records.lock().clear();
     }
 
-    pub async fn submit<F>(
-        &self,
-        owner: &str,
-        supplied: Option<String>,
-        hash: &str,
-        work: F,
-    ) -> Outcome
+    pub async fn submit<F>(&self, owner: &str, id: &str, hash: &str, work: F) -> Outcome
     where
-        F: FnOnce(Operation) -> BoxFuture<'static, Outcome> + Send + 'static,
+        F: FnOnce(Operation, bool) -> BoxFuture<'static, Outcome> + Send + 'static,
     {
-        let id = supplied.unwrap_or_else(super::session::random_uuid);
-        if !valid_id(&id) {
+        if !valid_id(id) {
             return Err(CloudError::status("Invalid save operation.", 400));
         }
         let pending = {
-            let key = Self::key(owner, &id);
-
+            let key = Self::key(owner, id);
             let mut records = self.records.lock();
-            if let Some((_, record)) = records.iter().find(|(k, _)| *k == key) {
-                let record = record.lock();
-                if record.hash != hash {
+            let now = (self.now)();
+            records.retain(|(_, op)| {
+                let r = op.lock();
+                r.cleanup.is_some()
+                    || !matches!(
+                        r.state.as_str(),
+                        "duplicate" | "rejected" | "cancelled" | "confirmed"
+                    )
+                    || now.saturating_sub(r.at) <= 86_400_000
+            });
+            let same = records
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, r)| r.clone());
+            if same.as_ref().is_some_and(|op| op.lock().hash != hash) {
+                return Err(fail("That save ID belongs to a different download."));
+            }
+            // A sheet can close before the server responds. Another sheet may
+            // have a new operation ID, but an ambiguous write still owns this
+            // hash. Only a fresh read may turn it into a confirmed duplicate.
+            let active = records.iter().find_map(|(_, op)| {
+                let r = op.lock();
+                (r.owner == owner
+                    && r.hash == hash
+                    && matches!(
+                        r.state.as_str(),
+                        "preparing" | "submitting" | "uncertain" | "checking" | "cancelling"
+                    ))
+                .then(|| op.clone())
+            });
+            let record = if let Some(op) = active.or(same) {
+                op
+            } else {
+                if records.len() >= self.max_records {
                     return Err(fail(
-                        "This save could not be verified. Check Cloud before removing anything.",
+                        "Too many retained save operations. Check pending Cloud downloads first.",
                     ));
                 }
-                record.promise.clone()
-            } else {
-                let now = (self.now)();
-                let mut blocked = false;
-                records.retain(|(_, r)| {
-                    let r = r.lock();
-                    if ["duplicate", "rejected", "cancelled", "confirmed"]
-                        .contains(&r.state.as_str())
-                        && r.cleanup.is_none()
-                        && now - r.at > 86_400_000
-                    {
-                        return false;
-                    }
-                    if r.owner == owner
-                        && r.hash == hash
-                        && ["preparing", "submitting", "uncertain", "cancelling"]
-                            .contains(&r.state.as_str())
-                    {
-                        blocked = true;
-                    }
-                    true
-                });
-                if blocked {
-                    return Err(fail("This release already has a save in progress or an unconfirmed save. Check Cloud before trying again."));
-                }
-                if records.len() >= self.max_records {
-                    return Err(fail("Too many retained save operations. Check Cloud and restart the app before saving more."));
-                }
-                let record: Operation = Arc::new(Mutex::new(Receipt {
-                    id: id.clone(),
+                let record = Arc::new(Mutex::new(Receipt {
+                    id: id.into(),
                     owner: owner.into(),
                     hash: hash.into(),
-                    state: "preparing".into(),
+                    state: "new".into(),
                     ownership: "unknown".into(),
                     at: now,
                     ..Default::default()
                 }));
                 records.push((key, record.clone()));
-                let op = record.clone();
-                let op_id = id.clone();
-                let task = tokio::spawn(async move {
-                    let result = work(op.clone()).await;
-                    match result {
-                        Ok(mut value) => {
-                            if let Some(obj) = value.as_object_mut() {
-                                obj.insert("operationId".into(), json!(op_id));
-                            }
-                            Ok(value)
-                        }
-                        Err(error) => {
-                            let mut r = op.lock();
-                            if r.state == "submitting" {
-                                r.state = "uncertain".into();
-                            } else if r.state == "preparing" {
-                                r.state = "rejected".into();
-                            }
-                            Err(error)
-                        }
-                    }
-                });
-                let promise: Pending = async move {
-                    task.await
-                        .unwrap_or_else(|e| Err(CloudError::plain(e.to_string())))
-                }
-                .boxed()
-                .shared();
-                record.lock().promise = Some(promise.clone());
-                Some(promise)
+                record
+            };
+            let mut receipt = record.lock();
+            if matches!(receipt.state.as_str(), "cancelled" | "cancelling") {
+                return Err(fail(
+                    "This save was cancelled. Check Cloud before starting another download.",
+                ));
             }
+            if matches!(receipt.state.as_str(), "new" | "uncertain" | "rejected") {
+                let verify_only = receipt.state == "uncertain";
+                receipt.state = if verify_only { "checking" } else { "preparing" }.into();
+                receipt.at = now;
+                let op = record.clone();
+                let task = tokio::spawn(async move {
+                    let result = work(op.clone(), verify_only).await;
+                    let mut r = op.lock();
+                    match r.state.as_str() {
+                        "submitting" | "checking" => r.state = "uncertain".into(),
+                        "preparing" => r.state = "rejected".into(),
+                        _ => {}
+                    }
+                    result
+                });
+                receipt.promise = Some(
+                    async move {
+                        task.await.unwrap_or_else(|_| {
+                            Err(fail("Save interrupted. Check Cloud before trying again."))
+                        })
+                    }
+                    .boxed()
+                    .shared(),
+                );
+            }
+            receipt
+                .promise
+                .clone()
+                .ok_or_else(|| fail("The save is not available. Check Cloud."))?
         };
-        match pending {
-            Some(p) => p.await,
-            None => Err(fail(
-                "This save could not be verified. Check Cloud before removing anything.",
-            )),
+        let mut result = pending.await?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("operationId".into(), json!(id));
         }
+        Ok(result)
     }
 
     pub async fn rollback<F>(&self, owner: &str, id: &str, hash: &str, work: F) -> Outcome

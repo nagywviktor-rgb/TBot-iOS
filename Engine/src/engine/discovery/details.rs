@@ -14,10 +14,6 @@ impl Service {
         Ok(json!({ "posterPath": artwork(raw.get("poster_path")) }))
     }
 
-    pub async fn details(self: &Arc<Self>, kind: &str, id: f64) -> Result<Value, Failure> {
-        self.details_refresh(kind, id, false).await
-    }
-
     pub async fn details_refresh(
         self: &Arc<Self>,
         kind: &str,
@@ -126,10 +122,6 @@ impl Service {
             out.insert("refreshing".into(), json!(true));
         }
         Ok(Value::Object(out))
-    }
-
-    pub async fn person(self: &Arc<Self>, id: f64) -> Result<Value, Failure> {
-        self.person_refresh(id, false).await
     }
 
     pub async fn person_refresh(

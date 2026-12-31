@@ -47,8 +47,51 @@ pub type Transport =
 pub type RowFilter = Arc<dyn Fn(Row) -> BoxFuture<'static, bool> + Send + Sync>;
 pub type OnRows = Arc<dyn Fn(Vec<Row>) -> BoxFuture<'static, CrawlResult<()>> + Send + Sync>;
 
+// Shared by every alias, segment and listing in an adapter run. A server
+// stop cancels in-flight siblings without cancelling other providers.
+#[derive(Default)]
+pub struct RequestBudget {
+    requests: AtomicU64,
+    pub titles: Mutex<std::collections::HashSet<i64>>,
+    halt: Signal,
+}
+impl RequestBudget {
+    pub fn check(&self) -> CrawlResult<()> {
+        self.halt.throw_if_aborted()
+    }
+    pub fn take(&self) -> CrawlResult<()> {
+        self.halt.throw_if_aborted()?;
+        if self.requests.fetch_add(1, Ordering::Relaxed) >= 32 {
+            return Err(CrawlError::new(
+                "Search request limit reached. Results may be incomplete.",
+            )
+            .code("TBOT_REQUEST_LIMIT"));
+        }
+        Ok(())
+    }
+    pub fn stop(&self, error: &CrawlError) {
+        if crate::engine::search::scheduler::is_rate_limit_error(error)
+            || matches!(error.status, Some(401 | 403))
+            || error.code_is("TBOT_SOURCE_BLOCKED")
+            || error.code_is("TBOT_REQUEST_LIMIT")
+        {
+            self.halt.abort(error.clone());
+        }
+    }
+    pub async fn run<T>(&self, work: impl Future<Output = CrawlResult<T>>) -> CrawlResult<T> {
+        self.take()?;
+        let result = self.halt.race(work).await;
+        if let Err(error) = &result {
+            self.stop(error);
+        }
+        result
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct AdapterOpts {
+    pub budget: Arc<RequestBudget>,
+    pub requested_year: Option<String>,
     pub request: Option<Transport>,
     pub cache: Option<bool>,
     pub signal: Option<Signal>,
@@ -70,9 +113,33 @@ impl AdapterOpts {
         self.cache == Some(true) || self.request.is_none()
     }
     pub fn transport(&self, engine: &Shared, source: &str) -> Transport {
-        self.request
+        let send = self
+            .request
             .clone()
-            .unwrap_or_else(|| default_transport(engine.clone(), source.to_string()))
+            .unwrap_or_else(|| default_transport(engine.clone(), source.to_string()));
+        let budget = self.budget.clone();
+        Arc::new(move |req, signal| {
+            let (send, budget) = (send.clone(), budget.clone());
+            async move {
+                budget
+                    .run(async move {
+                        let response = send(req, signal).await?;
+                        if matches!(response.status, 401 | 403 | 429)
+                            || response.status == 503 && response.header("retry-after").is_some()
+                        {
+                            let mut error = CrawlError::new(format!("HTTP {}", response.status))
+                                .status(response.status);
+                            error.retry_after = response.header("retry-after");
+                            error.has_response = true;
+                            error.rate_limited = matches!(response.status, 429 | 503);
+                            return Err(error);
+                        }
+                        Ok(response)
+                    })
+                    .await
+            }
+            .boxed()
+        })
     }
     pub fn report(&self, value: Value) {
         if let Some(report) = &self.report {
@@ -91,9 +158,28 @@ impl AdapterOpts {
 pub async fn blocking<T: Send + 'static>(
     parse: impl FnOnce() -> CrawlResult<T> + Send + 'static,
 ) -> CrawlResult<T> {
-    tokio::task::spawn_blocking(parse)
-        .await
-        .map_err(|e| CrawlError::new(e.to_string()))?
+    static PARSERS: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(3)));
+    throw_if_cancelled()?;
+    let permit = guarded(None, async {
+        PARSERS
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CrawlError::cancelled())
+    })
+    .await?;
+    let signal = crate::engine::search::task::current_signal();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(signal) = signal {
+            signal.throw_if_aborted()?;
+        }
+        parse()
+    })
+    .await
+    .map_err(|e| CrawlError::new(e.to_string()))??;
+    throw_if_cancelled()?;
+    Ok(parsed)
 }
 
 pub fn cancellation(signal: Option<&Signal>) -> CrawlResult<()> {
@@ -146,11 +232,6 @@ fn backup_after(
     route: Option<Route>,
     path: &str,
 ) -> Option<(std::time::Duration, Option<Route>)> {
-    #[cfg(any())]
-    if source == "WatchSoMuch" && std::env::var("TBOT_WSM_TV_AUDIT_BASELINE").as_deref() == Ok("1")
-    {
-        return None;
-    }
     match source {
         "Torrentela" if method == reqwest::Method::GET => {
             Some((std::time::Duration::from_secs(5), None))
@@ -232,15 +313,11 @@ pub async fn request_with(
         http::requested_route(engine, &req),
         parsed.path(),
     );
-    let validate_tv_listing = source == "WatchSoMuch" && hedge.is_some();
-    let tv_backup_started = std::sync::atomic::AtomicBool::new(false);
-    let tv_backup_started = &tv_backup_started;
-
+    let validate_tv_listing = source == "WatchSoMuch"
+        && req.method == reqwest::Method::GET
+        && parsed.path() == "/Movies/ajTVTorrents.aspx";
     let copy = |_: std::time::Duration, backup: bool| {
         let (mut req, parsed) = (req.clone(), &parsed);
-        if validate_tv_listing && backup {
-            tv_backup_started.store(true, Ordering::Relaxed);
-        }
         if let Some((_, Some(route))) = hedge.filter(|_| backup) {
             req.route = Some(route);
         }
@@ -270,7 +347,7 @@ pub async fn request_with(
                 .await?
             };
 
-            if validate_tv_listing && tv_backup_started.load(Ordering::Relaxed) {
+            if validate_tv_listing && (200..300).contains(&response.status) {
                 return blocking(move || {
                     super::watchsomuch::validate_listing_body(&response.text()).map_err(
                         |mut error| {
@@ -352,8 +429,10 @@ struct SharedCall {
     future: Pending,
 }
 
+type SessionCalls = Mutex<HashMap<String, (u64, std::sync::Weak<SharedCall>)>>;
+
 struct SessionCleanup {
-    pending: std::sync::Weak<Mutex<HashMap<String, (u64, std::sync::Weak<SharedCall>)>>>,
+    pending: std::sync::Weak<SessionCalls>,
     key: String,
     id: u64,
 }
@@ -373,8 +452,7 @@ impl Drop for SessionCleanup {
 }
 
 pub fn create_request_session(transport: Transport, signal: Option<Signal>) -> Transport {
-    let pending: Arc<Mutex<HashMap<String, (u64, std::sync::Weak<SharedCall>)>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let pending: Arc<SessionCalls> = Arc::new(Mutex::new(HashMap::new()));
     let ids = Arc::new(AtomicU64::new(0));
     Arc::new(move |req: Req, call_signal: Option<Signal>| {
         if let Some(signal) = &signal {
@@ -479,50 +557,9 @@ where
 }
 
 pub fn info_hash(value: &str) -> String {
-    let raw = value.trim();
-    let hash = crate::fre!(r"(?i)(?:btih:)([a-z0-9]{32,40})(?=[&#\s]|$)")
-        .captures(raw)
-        .ok()
-        .flatten()
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-        .unwrap_or_else(|| raw.to_string());
-    if hash.len() == 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let lower = hash.to_ascii_lowercase();
-        let first = lower.as_bytes()[0];
-        return if lower.bytes().all(|b| b == first) {
-            String::new()
-        } else {
-            lower
-        };
-    }
-    if hash.len() == 32
-        && hash
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic() || (b'2'..=b'7').contains(&b))
-    {
-        return info_hash(
-            &crate::engine::search::crawl_utils::base32_to_hex(&hash).unwrap_or_default(),
-        );
-    }
-
-    if crate::re!(r"(?i-u)^magnet:\?").is_match(raw) {
-        for part in raw.split(['?', '&']).skip(1) {
-            let Some(param) = crate::engine::search::util::decode_uri_component(part) else {
-                continue;
-            };
-            let Some(capture) =
-                crate::re!(r"(?i-u)^xt=urn:btih:([0-9a-f]{40}|[a-z2-7]{32})$").captures(&param)
-            else {
-                continue;
-            };
-            let normalized = info_hash(&capture[1]);
-            if !normalized.is_empty() {
-                return normalized;
-            }
-        }
-    }
-    String::new()
+    crate::engine::search::crawl_utils::extract_plausible_magnet_hash(value)
+        .filter(|hash| !hash.bytes().all(|b| b == hash.as_bytes()[0]))
+        .unwrap_or_default()
 }
 
 pub fn parse_size(value: Option<&Value>) -> f64 {
@@ -606,11 +643,20 @@ pub async fn normalize_row(row: &Row, source: Option<&str>) -> Option<Row> {
         .unwrap_or_else(|| str_or_empty(row.get("source")));
     let pending = pending_reference(&name, &magnet);
 
+    let direct = magnet
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"));
     let hash = if pending {
         sha1_hex(&magnet)
     } else {
         let own = info_hash(&str_or_empty(first_truthy(row, &["info_hash", "hash"])));
-        if own.is_empty() {
+        if direct {
+            let linked = info_hash(&magnet);
+            if !own.is_empty() && linked != own {
+                return None;
+            }
+            linked
+        } else if own.is_empty() {
             info_hash(&magnet)
         } else {
             own
@@ -624,9 +670,7 @@ pub async fn normalize_row(row: &Row, source: Option<&str>) -> Option<Row> {
         return None;
     }
     let size = parse_size(size_value);
-    let keep_magnet =
-        pending || (crate::re!(r"(?i)^magnet:\?").is_match(&magnet) && info_hash(&magnet) == hash);
-    let link = if keep_magnet {
+    let link = if pending || direct {
         magnet
     } else {
         format!(

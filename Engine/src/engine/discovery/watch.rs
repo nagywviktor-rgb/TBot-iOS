@@ -301,21 +301,20 @@ pub(super) fn changes(kind: &str, before: &Facts, after: &Facts, today: &str) ->
         (Some(old), Some(season))
             if old.number == season.number
                 && old.air_date != season.air_date
-                && future(&season.air_date) =>
+                && future(&season.air_date)
+                && !(unpremiered_tv && season.number == 1) =>
         {
-            if !(unpremiered_tv && season.number == 1) {
-                let kind = if old.air_date.is_empty() {
-                    "premiere-set"
-                } else {
-                    "premiere-moved"
-                };
-                out.push(Change {
-                    date: season.air_date.clone(),
-                    previous: old.air_date.clone(),
-                    season: season.number,
-                    ..change(kind)
-                });
-            }
+            let kind = if old.air_date.is_empty() {
+                "premiere-set"
+            } else {
+                "premiere-moved"
+            };
+            out.push(Change {
+                date: season.air_date.clone(),
+                previous: old.air_date.clone(),
+                season: season.number,
+                ..change(kind)
+            });
         }
         _ => {}
     }

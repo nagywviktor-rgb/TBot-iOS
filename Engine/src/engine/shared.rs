@@ -3,23 +3,21 @@ use tokio::sync::oneshot;
 
 pub async fn call(path: &str, args: Value) -> Result<Value, String> {
     let path = path.to_owned();
+    blocking(move || call_blocking(&path, args)).await
+}
+
+pub async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (reply, receive) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        reply_if_listening(reply, || call_blocking(&path, args));
+        if !reply.is_closed() {
+            let _ = reply.send(work());
+        }
     });
     receive
         .await
         .map_err(|_| "The native helper request could not complete.".to_string())?
-}
-
-fn reply_if_listening<F>(reply: oneshot::Sender<Result<Value, String>>, work: F)
-where
-    F: FnOnce() -> Result<Value, String>,
-{
-    if reply.is_closed() {
-        return;
-    }
-    let _ = reply.send(work());
 }
 
 pub fn call_blocking(path: &str, args: Value) -> Result<Value, String> {

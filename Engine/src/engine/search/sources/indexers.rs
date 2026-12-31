@@ -210,6 +210,7 @@ pub fn same_search(left: &url::Url, right: &url::Url, page_keys: &[&str]) -> boo
 }
 
 pub struct HtmlGet {
+    budget: Arc<runtime::RequestBudget>,
     torrentela: bool,
     send: Transport,
     cookies: Mutex<HashMap<String, IndexMap<String, String>>>,
@@ -221,6 +222,7 @@ impl HtmlGet {
     pub fn new(engine: &crate::engine::Shared, source: &str, opts: &AdapterOpts) -> HtmlGet {
         HtmlGet {
             torrentela: source == "Torrentela",
+            budget: opts.budget.clone(),
             send: create_request_session(opts.transport(engine, source), opts.signal.clone()),
             cookies: Mutex::new(HashMap::new()),
             timeout: 10_000,
@@ -296,9 +298,7 @@ impl HtmlGet {
         let html = if self.torrentela && crate::web::uses_session("Torrentela") {
             cancellation(self.signal.as_ref())?;
             let html = crate::engine::search::task::guarded(self.signal.as_ref(), async {
-                crate::web::torrentela_page(url)
-                    .await
-                    .map_err(CrawlError::new)
+                self.budget.run(crate::web::torrentela_page(url)).await
             })
             .await?;
             cancellation(self.signal.as_ref())?;
@@ -503,7 +503,11 @@ pub async fn crawl_html(
                 {
                     rate_limit_error = Some(err.clone());
                 }
+                let stop = super::additional::stops_alias_loop(&err);
                 last_error = Some(err);
+                if stop {
+                    break;
+                }
             }
         }
     }
@@ -539,8 +543,7 @@ pub async fn crawl_html(
         ($page:expr, $expansion:expr) => {{
             let page: Page = $page;
             let expansion: Option<Expansion> = $expansion;
-            #[cfg(any())]
-            let profile_started = std::time::Instant::now();
+
             cancellation(opts.signal.as_ref())?;
             state.lock().pages_fetched += 1;
             let mut keys: Vec<String> = page
@@ -577,7 +580,7 @@ pub async fn crawl_html(
                 if let Some(limit) = &page.listing_limit {
                     let mut s = state.lock();
                     s.listing_limit = Some(limit.clone());
-                    s.note(limit.clone());
+                    s.fail(limit.clone(),false);
                 }
                 let mut candidates = Vec::new();
                 for item in page.items {
@@ -592,8 +595,7 @@ pub async fn crawl_html(
                 }
 
                 let filter_workers = 4;
-                #[cfg(any())]
-                let filter_workers = if runtime::completion_audit_baseline() { 1 } else { filter_workers };
+
                 let relevant = map_limit(candidates, filter_workers, |item, _| async move {
                     let mut probe = item.clone();
                     probe.insert("source".into(), json!(config.name));
@@ -609,16 +611,18 @@ pub async fn crawl_html(
                 }
                 report();
             }
-            #[cfg(any())]
-            if std::env::var("TBOT_LIVE_AUDIT_PROFILE").as_deref() == Ok("1") {
-                eprintln!("STAGE {} page processing={}ms", config.name, profile_started.elapsed().as_millis());
-            }
         }};
     }
 
     consume!(first_page, None);
+    opts.budget.check()?;
     while !queue.is_empty() {
         cancellation(opts.signal.as_ref())?;
+        let stop = state.lock().rate_limit_error.clone();
+        if let Some(err) = stop {
+            report();
+            return Err(err);
+        }
         let take = queue.len().min(3);
         let chunk: Vec<QueuedPage> = queue.drain(..take).collect();
 
@@ -634,7 +638,11 @@ pub async fn crawl_html(
                     Ok(page) => Ok(Some((page, task.expansion))),
                     Err(err) => {
                         cancellation(opts.signal.as_ref())?;
+                        opts.budget.stop(&err);
                         let mut s = state.lock();
+                        if super::additional::stops_alias_loop(&err) {
+                            s.rate_limit_error = Some(err.clone());
+                        }
                         s.note_error(&err);
                         s.fail(format!("search page unavailable ({})", err.message), true);
                         Ok(None)
@@ -650,10 +658,13 @@ pub async fn crawl_html(
     report();
     let rows = runtime::dedupe_rows(all_rows.into_inner()).await;
     let s = state.into_inner();
+    if let Some(err) = s.rate_limit_error {
+        return Err(err);
+    }
     if rows.is_empty() && s.failed_requests > 0 {
         return Err(wrap_source_error(
             format!("{}: {}", config.name, s.reason),
-            s.rate_limit_error.as_ref(),
+            None,
         ));
     }
     log(&format!(

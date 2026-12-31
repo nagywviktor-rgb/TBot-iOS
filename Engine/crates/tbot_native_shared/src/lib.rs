@@ -1,4 +1,3 @@
-#![allow(dead_code, unused_imports)]
 use serde_json::{json, Value};
 pub mod catalogue;
 pub mod matching;

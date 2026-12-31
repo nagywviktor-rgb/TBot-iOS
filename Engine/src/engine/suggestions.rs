@@ -548,7 +548,7 @@ fn suggestion_request(raw: Option<&str>) -> SuggestionRequest {
     let q = sanitize_user_text(query.get("q").as_deref());
     let q = jsv::trim(&q).to_string();
     let q = jsv::trim(&TRAILING_YEAR.replace(&q, "")).to_string();
-    let trending = q.is_empty() || jsv::len16(&q) < 2;
+    let trending = q.is_empty();
     SuggestionRequest {
         query: q,
         trending,
@@ -624,8 +624,6 @@ async fn fetch_suggestions(
     if token.is_empty() {
         degraded = true;
         reason = "not-configured".into();
-    } else if !breaker::domain_online(tmdb::API_HOST) {
-        degraded = true;
     } else {
         let mut params = Map::new();
         let endpoint = if want_trending {
@@ -648,7 +646,16 @@ async fn fetch_suggestions(
         if credentials::tmdb_read_token(&engine) != token {
             return SuggestionResult::unavailable("credentials-changed");
         }
-        match tmdb::fetch(&engine, endpoint, &params, &token, Duration::from_secs(6)).await {
+        match tmdb::fetch(
+            &engine,
+            breaker::Scope::Suggestions,
+            endpoint,
+            &params,
+            &token,
+            Duration::from_secs(6),
+        )
+        .await
+        {
             Ok(data) => match data.get("results").and_then(Value::as_array) {
                 Some(items) => results = items.clone(),
                 None => {
@@ -662,12 +669,10 @@ async fn fetch_suggestions(
                     FetchError::Status(401) | FetchError::Status(403) => {
                         reason = "unauthorized".into();
                     }
-                    FetchError::Status(429) => {
+                    FetchError::RateLimited(_) | FetchError::Status(429) => {
                         reason = "rate-limited".into();
                     }
-                    error if error.trips_domain() => {
-                        breaker::mark_domain_failed(tmdb::API_HOST);
-                    }
+
                     _ => {}
                 }
                 crate::log::log(format!(
@@ -771,18 +776,6 @@ impl PosterResolver {
             get,
             cache: Mutex::new(IndexMap::new()),
         })
-    }
-
-    pub async fn resolve(self: &Arc<Self>, name: &str) -> Value {
-        self.resolve_answer(name, None).await.value
-    }
-
-    async fn resolve_answer(
-        self: &Arc<Self>,
-        name: &str,
-        folder: Option<(String, EpisodesFn)>,
-    ) -> PosterAnswer {
-        self.resolve_saved_answer(name, folder, None).await
     }
 
     async fn resolve_saved_answer(
@@ -1143,26 +1136,16 @@ fn resolver(engine: &Shared) -> Arc<PosterResolver> {
     let get: GetFn = Arc::new(move |endpoint, params| {
         let (engine, token) = (request_engine.clone(), request_token.clone());
         async move {
-            if token.is_empty() || !breaker::domain_online(tmdb::API_HOST) {
-                return None;
-            }
-            match tmdb::fetch(
+            tmdb::fetch(
                 &engine,
+                breaker::Scope::Suggestions,
                 &endpoint,
                 &tmdb::with_language(&params),
                 &token,
                 Duration::from_secs(4),
             )
             .await
-            {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    if error.trips_domain() {
-                        breaker::mark_domain_failed(tmdb::API_HOST);
-                    }
-                    None
-                }
-            }
+            .ok()
         }
         .boxed()
     });
@@ -1183,6 +1166,37 @@ fn valid_download_hash(hash: &str) -> bool {
 
 async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> Response {
     let query = Query::parse(raw.as_deref());
+    let session = query.single("cloudSession").unwrap_or_default();
+    let changed = || {
+        super::json_error(
+            http::StatusCode::CONFLICT,
+            "Cloud changed. Refresh the file listing.",
+        )
+    };
+    if query.single("cloud").as_deref() == Some("guangya") {
+        let service = super::guangya::guangya(&engine);
+        let Some(owner) = service.poster_owner(&session) else {
+            return changed();
+        };
+        let response = lookup_poster(&engine, query, Some(&owner)).await;
+        if service.poster_owner(&session).as_deref() != Some(owner.as_str()) {
+            return changed();
+        }
+        return response;
+    }
+    let cloud = super::cloud::cloud(&engine);
+    let current =
+        || session.is_empty() || cloud.current_session().as_deref() == Some(session.as_str());
+    if !current() {
+        return changed();
+    }
+    let response = lookup_poster(&engine, query, None).await;
+    if !current() {
+        return changed();
+    }
+    response
+}
+async fn lookup_poster(engine: &Shared, query: Query, owner: Option<&str>) -> Response {
     let observed_name = query.single("name").unwrap_or_default();
     let name = query
         .single("name")
@@ -1195,12 +1209,14 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
         );
     }
 
-    if query.single("cloud").as_deref() == Some("guangya") {
+    if let Some(owner) = owner {
         let hash = query
             .single("hash")
             .filter(|hash| valid_download_hash(hash));
         return guangya_poster(
-            &engine,
+            engine,
+            owner,
+            query.single("item"),
             &name,
             hash,
             query.single("cached").as_deref() == Some("1"),
@@ -1220,10 +1236,10 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
         .single("hash")
         .filter(|hash| valid_download_hash(hash));
     let persistence = if let Some(item) = item_id {
-        let cloud = super::cloud::cloud(&engine);
+        let cloud = super::cloud::cloud(engine);
         match cloud.read_latest(&super::cloud::Ctx::default()).await {
             Ok(auth) if auth.ok() => {
-                let cache = super::cloud_posters::cache(&engine);
+                let cache = super::cloud_posters::cache(engine);
                 match subtitles::account(&auth) {
                     Ok(owner) => cache
                         .lease(&owner, &item, &observed_name)
@@ -1250,7 +1266,7 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
                 if let Some(hash) = &download_hash {
                     let bound = cache.chosen(lease).await.ok().flatten();
                     if bound.is_none() {
-                        match saved_download(&engine, hash).await {
+                        match saved_download(engine, hash).await {
                             Ok(found) => {
                                 if let Some((saved_choice, _)) = &found {
                                     let expected = super::cloud_posters::artwork_key(&json!({
@@ -1275,7 +1291,7 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
                 }
             }
             if use_hit {
-                if super::cloud::cloud(&engine).current_session().as_ref() == Some(session) {
+                if super::cloud::cloud(engine).current_session().as_ref() == Some(session) {
                     return Json(hit).into_response();
                 }
                 return Json(json!({"posterPath":null,"retryable":true})).into_response();
@@ -1297,7 +1313,7 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
         }
     };
     let saved = match &folder_id {
-        Some(id) => match subtitles::saved_poster_identity(&engine, id, &name).await {
+        Some(id) => match subtitles::saved_poster_identity(engine, id, &name).await {
             Ok(saved) => saved,
             Err(_) if chosen.is_some() => None,
             Err(_) => return Json(json!({"posterPath":null,"retryable":true})).into_response(),
@@ -1327,7 +1343,7 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
         match prefetched_downloading {
             Some(found) => found,
             None => match &download_hash {
-                Some(hash) => match saved_download(&engine, hash).await {
+                Some(hash) => match saved_download(engine, hash).await {
                     Ok(found) => found,
                     Err(()) => {
                         return Json(json!({"posterPath":null,"retryable":true})).into_response()
@@ -1348,7 +1364,7 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
             .and_then(|chosen| chosen.answer())
         {
             if downloading_session.as_ref().is_some_and(|session| {
-                super::cloud::cloud(&engine).current_session().as_ref() != Some(session)
+                super::cloud::cloud(engine).current_session().as_ref() != Some(session)
             }) {
                 return Json(json!({"posterPath":null,"retryable":true})).into_response();
             }
@@ -1394,7 +1410,7 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
             retryable: false,
         }
     } else {
-        resolver(&engine)
+        resolver(engine)
             .resolve_saved_answer(
                 &name,
                 folder,
@@ -1407,33 +1423,34 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
             .await
     };
     if saved.as_ref().is_some_and(|(_, session)| {
-        super::cloud::cloud(&engine).current_session().as_ref() != Some(session)
+        super::cloud::cloud(engine).current_session().as_ref() != Some(session)
     }) || downloading_session.as_ref().is_some_and(|session| {
-        super::cloud::cloud(&engine).current_session().as_ref() != Some(session)
+        super::cloud::cloud(engine).current_session().as_ref() != Some(session)
     }) {
         return Json(json!({"posterPath":null,"retryable":true})).into_response();
     }
     if let Some((cache, lease, session)) = persistence {
-        if super::cloud::cloud(&engine).current_session().as_ref() != Some(&session) {
+        if super::cloud::cloud(engine).current_session().as_ref() != Some(&session) {
             return Json(json!({"posterPath":null,"retryable":true})).into_response();
         }
         if let Some(key) = super::cloud_posters::artwork_key(&poster.value) {
             let lock = cache.lock(&key);
             let _guard = lock.lock().await;
-            let art = match cache.artwork(&key).await {
-                Ok(Some(art)) => Some(art),
-                _ => match poster.value["posterPath"].as_str() {
-                    Some(path) => super::cloud_posters::fetch(&engine, path).await.ok().map(
-                        |(bytes, mime)| super::cloud_posters::Artwork {
-                            metadata: poster.value.clone(),
-                            bytes,
-                            mime,
-                        },
-                    ),
-                    None => None,
-                },
-            };
-            if super::cloud::cloud(&engine).current_session().as_ref() != Some(&session) {
+            let art =
+                match cache.artwork(&key).await {
+                    Ok(Some(art)) => Some(art),
+                    _ => match poster.value["posterPath"].as_str() {
+                        Some(path) => super::cloud_posters::fetch(engine, path).await.ok().map(
+                            |(bytes, mime)| super::cloud_posters::Artwork {
+                                metadata: poster.value.clone(),
+                                bytes,
+                                mime,
+                            },
+                        ),
+                        None => None,
+                    },
+                };
+            if super::cloud::cloud(engine).current_session().as_ref() != Some(&session) {
                 return Json(json!({"posterPath":null,"retryable":true})).into_response();
             }
             match art {
@@ -1449,7 +1466,7 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
         }
     }
     if downloading_session.as_ref().is_some_and(|session| {
-        super::cloud::cloud(&engine).current_session().as_ref() != Some(session)
+        super::cloud::cloud(engine).current_session().as_ref() != Some(session)
     }) {
         return Json(json!({"posterPath":null,"retryable":true})).into_response();
     }
@@ -1466,6 +1483,8 @@ async fn cloud_poster(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> 
 
 async fn guangya_poster(
     engine: &Shared,
+    owner: &str,
+    item: Option<String>,
     name: &str,
     hash: Option<String>,
     cached_only: bool,
@@ -1473,16 +1492,27 @@ async fn guangya_poster(
     use super::cloud_posters::Known;
     let cache = super::cloud_posters::cache(engine);
 
-    if let Ok(Some(value)) = cache.named(name).await {
-        return Json(value).into_response();
+    let mut known = None;
+    if let Some(item) = item {
+        if let Ok(Some(lease)) = cache.lease(owner, &item, name).await {
+            known = cache.chosen(&lease).await.ok().flatten().map(Known::Chosen);
+        }
     }
-    let Ok(known) = cache.known_release(hash, name).await else {
-        return Json(json!({"posterPath":null,"retryable":true})).into_response();
-    };
+    if known.is_none() {
+        if hash.is_none() {
+            if let Ok(Some(value)) = cache.named(owner, name).await {
+                return Json(value).into_response();
+            }
+        }
+        let Ok(found) = cache.known_release(owner, hash, name).await else {
+            return Json(json!({"posterPath":null,"retryable":true})).into_response();
+        };
+        known = found;
+    }
     let identity = match known {
         Some(Known::Pinned(key)) => {
             if let Ok(Some(value)) = cache.pinned(&key).await {
-                return Json(keep_guangya(engine, name, value).await).into_response();
+                return Json(keep_guangya(engine, owner, name, value).await).into_response();
             }
             Known::Pinned(key).identity()
         }
@@ -1491,7 +1521,7 @@ async fn guangya_poster(
                 if cached_only {
                     if let Some(key) = super::cloud_posters::artwork_key(&value) {
                         if let Ok(Some(art)) = cache.artwork(&key).await {
-                            if let Ok(Some(kept)) = cache.keep_named(name, art).await {
+                            if let Ok(Some(kept)) = cache.keep_named(owner, name, art).await {
                                 return Json(kept).into_response();
                             }
                         }
@@ -1499,7 +1529,7 @@ async fn guangya_poster(
                     return Json(json!({"posterPath":null,"retryable":true,"notSaved":true}))
                         .into_response();
                 }
-                return Json(keep_guangya(engine, name, value).await).into_response();
+                return Json(keep_guangya(engine, owner, name, value).await).into_response();
             }
             Some(chosen.identity)
         }
@@ -1522,16 +1552,21 @@ async fn guangya_poster(
                     .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             };
-            if let Ok(Some(found)) = cache.known_title(list("queries"), list("yearHints")).await {
+            if let Ok(Some(found)) = cache
+                .known_title(owner, list("queries"), list("yearHints"))
+                .await
+            {
                 if let Known::Pinned(key) = &found {
                     if let Ok(Some(value)) = cache.pinned(key).await {
-                        return Json(keep_guangya(engine, name, value).await).into_response();
+                        return Json(keep_guangya(engine, owner, name, value).await)
+                            .into_response();
                     }
                 }
                 let found = match found {
                     Known::Chosen(chosen) => match chosen.answer() {
                         Some(value) => {
-                            return Json(keep_guangya(engine, name, value).await).into_response()
+                            return Json(keep_guangya(engine, owner, name, value).await)
+                                .into_response()
                         }
                         None => Some(chosen.identity),
                     },
@@ -1544,7 +1579,7 @@ async fn guangya_poster(
         }
     }
     Json(if !poster.value.is_null() {
-        keep_guangya(engine, name, poster.value).await
+        keep_guangya(engine, owner, name, poster.value).await
     } else if poster.retryable {
         json!({"posterPath":null,"retryable":true})
     } else {
@@ -1553,7 +1588,7 @@ async fn guangya_poster(
     .into_response()
 }
 
-async fn keep_guangya(engine: &Shared, name: &str, mut value: Value) -> Value {
+async fn keep_guangya(engine: &Shared, owner: &str, name: &str, mut value: Value) -> Value {
     let cache = super::cloud_posters::cache(engine);
     let Some(key) = super::cloud_posters::artwork_key(&value) else {
         return value;
@@ -1580,7 +1615,7 @@ async fn keep_guangya(engine: &Shared, name: &str, mut value: Value) -> Value {
     };
     match art {
         Some(art) => cache
-            .keep_named(name, art)
+            .keep_named(owner, name, art)
             .await
             .ok()
             .flatten()

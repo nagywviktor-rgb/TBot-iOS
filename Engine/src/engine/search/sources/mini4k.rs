@@ -1,17 +1,19 @@
 use crate::engine::browser::mini4k::SIGN_IN_BLOCKED;
 use crate::engine::credentials;
 use crate::engine::search::crawl_utils::{
-    extract_magnet_hashes_from_html, get_torrent_info_hash, is_mini4k_login_html,
-    limit_concurrency_with_pacing, magnet_from_hash, parse_bugu_size,
+    extract_magnet_hashes_from_html, is_mini4k_login_html, limit_concurrency_with_pacing,
+    magnet_from_hash, parse_bugu_size, torrent_metadata,
 };
 use crate::engine::search::http::{send, waf, Req, Resp};
-use crate::engine::search::library::{mini4k as subjects, write::save_torrents};
+use crate::engine::search::library::{
+    mini4k as subjects,
+    write::{note_partial, save_torrents},
+};
 use crate::engine::search::sources::indexers::text_of;
-use crate::engine::search::sources::runtime::watch_credentials;
 use crate::engine::search::task::{
     current_signal, throw_if_cancelled, with_signal, CrawlError, CrawlResult,
 };
-use crate::engine::search::util::{encode_uri_component, iso_now, js_string, Row};
+use crate::engine::search::util::{encode_uri_component, js_string, Row};
 use crate::engine::search::{noop_log, Log};
 use crate::engine::Shared;
 use crate::re;
@@ -21,7 +23,7 @@ use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const BASE: &str = "https://mini4k.io";
@@ -76,11 +78,10 @@ impl Inner {
     }
 }
 
-#[derive(Default)]
 struct State {
     inner: Mutex<Inner>,
     local_revision: AtomicU64,
-    subscribed: AtomicBool,
+    renewing: tokio::sync::watch::Sender<bool>,
 }
 
 pub fn origin(engine: &Shared) -> String {
@@ -88,51 +89,60 @@ pub fn origin(engine: &Shared) -> String {
 }
 
 fn base(engine: &Shared) -> String {
-    #[cfg(any())]
-    if let Some(url) = engine.config.raw("TBOT_TEST_MINI4K_URL") {
-        return url;
-    }
     let _ = engine;
     BASE.to_string()
 }
 
 fn state(engine: &Shared) -> Arc<State> {
-    let state = engine.ext(State::default);
-    if !state.subscribed.swap(true, Ordering::SeqCst) {
-        watch_credentials(engine, "mini4k", reset_engine);
-    }
-    state
+    engine.ext(|| State {
+        inner: Mutex::default(),
+        local_revision: AtomicU64::new(0),
+        renewing: tokio::sync::watch::channel(false).0,
+    })
+}
+
+pub fn mark_renewing(engine: &Shared, active: bool) {
+    state(engine).renewing.send_replace(active);
+}
+
+pub fn clear_session(engine: &Shared) -> Result<(), String> {
+    let state = state(engine);
+    let mut inner = state.inner.lock();
+    state.local_revision.fetch_add(1, Ordering::SeqCst);
+    *inner = Inner {
+        needs_cookie_login: true,
+        ..Inner::default()
+    };
+    state.renewing.send_replace(false);
+    crate::engine::browser::mini4k::clear_login_files(engine)
 }
 
 fn revision(state: &State) -> u64 {
     state.local_revision.load(Ordering::SeqCst)
 }
 
-fn reset_engine(engine: &Shared) {
-    let state = engine.ext(State::default);
-    let mut inner = state.inner.lock();
-
-    state.local_revision.fetch_add(1, Ordering::SeqCst);
-    inner.session = None;
-    clear_cookie_file(engine, None);
-    inner.needs_cookie_login = true;
-
-    inner.login = None;
-    inner.replaced_session = None;
-    inner.renewal_missed = None;
-    inner.verification_required = false;
-}
-
-pub fn apply_verified_session(engine: &Shared, cookies: String, user_agent: Option<String>) {
+pub fn apply_verified_session(
+    engine: &Shared,
+    cookies: String,
+    user_agent: Option<String>,
+) -> Result<(), String> {
+    if cookies.trim().is_empty()
+        || cookies.contains(['\r', '\n'])
+        || user_agent
+            .as_ref()
+            .is_some_and(|s| s.contains(['\r', '\n']))
+    {
+        return Err("Invalid Mini4K browser session.".into());
+    }
     let persist_ua = user_agent
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let log_fn = |line: &str| crate::log::log(line);
-    crate::engine::browser::mini4k::save_login_files(engine, Some(&cookies), persist_ua, &log_fn);
-    crate::engine::browser::mini4k::clear_rejected_login();
     let st = state(engine);
     let mut inner = st.inner.lock();
+    crate::engine::browser::mini4k::save_login_files(engine, Some(&cookies), persist_ua)?;
+    crate::engine::browser::mini4k::clear_rejected_login();
+    st.local_revision.fetch_add(1, Ordering::SeqCst);
     if let Some(ua) = persist_ua {
         inner.user_agent = Some(ua.to_string());
     }
@@ -146,6 +156,8 @@ pub fn apply_verified_session(engine: &Shared, cookies: String, user_agent: Opti
     inner.renewal_missed = None;
     inner.verification_required = false;
     inner.needs_cookie_login = false;
+    st.renewing.send_replace(false);
+    Ok(())
 }
 
 fn cookie_file(engine: &Shared) -> PathBuf {
@@ -307,27 +319,6 @@ async fn login_mini4k(
         log("Mini4k: No account credentials configured; collecting Cloudflare cookies only.");
     }
 
-    #[cfg(any())]
-    if engine
-        .config
-        .raw("TBOT_TEST_MINI4K_STALLED_LOGIN")
-        .is_some()
-    {
-        return std::future::pending().await;
-    }
-
-    #[cfg(any())]
-    if let Some(cookie) = engine.config.raw("TBOT_TEST_MINI4K_LOGIN_COOKIE") {
-        let user_agent = engine
-            .config
-            .raw("TBOT_TEST_MINI4K_LOGIN_UA")
-            .filter(|s| !s.is_empty());
-        return Ok(BrowserLogin {
-            cookies: cookie,
-            user_agent,
-            persist_cookies: true,
-        });
-    }
     browser_login(engine, log, force_browser_login).await
 }
 
@@ -378,16 +369,6 @@ fn start_login(
     let work = async move {
         let login = login_mini4k(&task_engine, &task_state, &task_log, force_browser_login);
         let deadline = std::time::Duration::from_secs(30);
-        #[cfg(any())]
-        let deadline = if task_engine
-            .config
-            .raw("TBOT_TEST_MINI4K_STALLED_LOGIN")
-            .is_some()
-        {
-            std::time::Duration::from_millis(40)
-        } else {
-            deadline
-        };
         let result = tokio::time::timeout(deadline, login)
             .await
             .unwrap_or_else(|_| {
@@ -411,13 +392,14 @@ fn start_login(
                 }
                 let cookies_to_save = login.persist_cookies.then_some(login.cookies.as_str());
                 if cookies_to_save.is_some() || persist_ua.is_some() {
-                    let line = |m: &str| task_log(m);
-                    crate::engine::browser::mini4k::save_login_files(
+                    if let Err(message) = crate::engine::browser::mini4k::save_login_files(
                         &task_engine,
                         cookies_to_save,
                         persist_ua,
-                        &line,
-                    );
+                    ) {
+                        inner.login_failed(using_browser, &message);
+                        return Err(CrawlError::new(message));
+                    }
                 }
                 let ua = user_agent_from_inner(&task_engine, &mut inner);
                 let session = Arc::new(Session {
@@ -465,29 +447,6 @@ fn start_login(
     .shared();
     inner.login = Some(shared.clone());
     shared
-}
-
-fn clear_cookie_file(engine: &Shared, log: Option<&Log>) {
-    let file = cookie_file(engine);
-    if file.exists() {
-        match std::fs::remove_file(&file) {
-            Ok(()) => {
-                if let Some(log) = log {
-                    log(&format!(
-                        "Mini4k: Deleted expired cookie file: {}",
-                        file.display()
-                    ));
-                }
-            }
-            Err(e) => {
-                if let Some(log) = log {
-                    log(&format!(
-                        "Mini4k: Failed to delete expired cookie file: {e}"
-                    ));
-                }
-            }
-        }
-    }
 }
 
 struct Recovered {
@@ -640,6 +599,16 @@ pub fn login_running(engine: &Shared) -> bool {
 }
 
 async fn search_session(engine: &Shared, log: &Log) -> CrawlResult<Arc<Session>> {
+    // A WebKit renewal belongs to Mini4K, never to the entire source group.
+    let mut pending = state(engine).renewing.subscribe();
+    if *pending.borrow() {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(13),
+            pending.wait_for(|active| !*active),
+        )
+        .await;
+        throw_if_cancelled()?;
+    }
     {
         let state = state(engine);
         let inner = state.inner.lock();
@@ -667,8 +636,6 @@ async fn fetch_with_cookie_retry(
     } = options;
 
     let cookie_host = url_host_allowed_for_cookie(url);
-    #[cfg(any())]
-    let cookie_host = url_host_allowed_for_cookie(url) || test_cookie_host(engine, url);
     let mut session = match (cookie_host, search) {
         (false, _) => None,
         (true, true) => Some(search_session(engine, log).await?),
@@ -696,7 +663,24 @@ async fn fetch_with_cookie_retry(
         {
             req = req.header("Cookie", cookie);
         }
-        let failure = match send(engine, Some("Mini4k"), req, None).await {
+        let current_session = || {
+            session.as_ref().is_none_or(|s| {
+                let inner = state.inner.lock();
+                inner
+                    .session
+                    .iter()
+                    .chain(&inner.replaced_session)
+                    .any(|v| Arc::ptr_eq(v, s))
+            })
+        };
+        if !current_session() {
+            return Err(CrawlError::new(CHANGED));
+        }
+        let answer = send(engine, Some("Mini4k"), req, None).await;
+        if !current_session() {
+            return Err(CrawlError::new(CHANGED));
+        }
+        let failure = match answer {
             Ok(res) => {
                 if session.is_some()
                     && (response_is_login_page(&res.url, url)
@@ -943,12 +927,8 @@ async fn resolve_step(
             .await;
     }
 
-    let info_hash = get_torrent_info_hash(buffer)?;
-    if info_hash.is_empty() {
-        return Err(CrawlError::new(
-            "Mini4k torrent file did not contain an info hash",
-        ));
-    }
+    let (info_hash, _) =
+        super::runtime::blocking(move || torrent_metadata(&torrent_res.body)).await?;
     Ok(Some(Step::Done(magnet_from_hash(
         &info_hash,
         &page.release_title,
@@ -1032,8 +1012,7 @@ fn strip_year_brackets(value: &str) -> String {
     crate::engine::search::util::squash(&s)
 }
 
-fn parse_subject_links(html: &str) -> Vec<String> {
-    let doc = Html::parse_document(html);
+fn parse_subject_links(doc: &Html) -> Vec<String> {
     let mut found = Vec::new();
     let is_subject = |href: &str| href.starts_with("/movies/") || href.starts_with("/shows/");
 
@@ -1073,20 +1052,27 @@ async fn fetch_subject_links(
     let mut fetch = Fetch::new(&search_url, log);
     fetch.timeout = 12_000;
     fetch.search = true;
-    let asked = std::time::Instant::now();
     let (res, session) = fetch_with_cookie_retry(engine, fetch).await?;
     let html = res.text();
-    crate::engine::search::request_log::profile(|| {
-        format!(
-            "mini4k lookup ms={} bytes={}",
-            asked.elapsed().as_millis(),
-            html.len()
-        )
-    });
-    Ok((
-        parse_subject_links(&html),
-        session.filter(|_| page_is_signed_out(&html)),
-    ))
+    super::runtime::blocking(move || {
+        let doc = Html::parse_document(&html);
+        let links = parse_subject_links(&doc);
+        let signed_out = doc
+            .select(&selector("body.role-anonymous"))
+            .next()
+            .is_some();
+        if links.is_empty()
+            && doc
+                .select(&selector(".view-solr9-search, .view-empty"))
+                .next()
+                .is_none()
+            && !re!(r"(?i)no results|没有找到|未找到相关|没有相关").is_match(&html)
+        {
+            return Err(CrawlError::new("Unrecognized Mini4K search layout.").code("TBOT_LAYOUT"));
+        }
+        Ok((links, session.filter(|_| signed_out)))
+    })
+    .await
 }
 
 fn renew_signed_out_login(
@@ -1154,14 +1140,6 @@ fn renew_signed_out_login(
 }
 
 fn renewal_wait(engine: &Shared) -> std::time::Duration {
-    #[cfg(any())]
-    if let Some(ms) = engine
-        .config
-        .raw("TBOT_TEST_MINI4K_RENEWAL_WAIT_MS")
-        .and_then(|ms| ms.parse().ok())
-    {
-        return std::time::Duration::from_millis(ms);
-    }
     let _ = engine;
     std::time::Duration::from_secs(20)
 }
@@ -1224,16 +1202,13 @@ fn subject_rows(torrents: &[SubjectTorrent], seen: &mut HashSet<String>) -> Vec<
     torrents
         .iter()
         .filter_map(|t| {
-            if !seen.insert(t.magnet.clone()) {
+            let hash = crate::engine::search::crawl_utils::magnet_btih(&t.magnet);
+            if hash.is_none() && !t.magnet.starts_with("pending:mini4k:") {
                 return None;
             }
-            let hash = if t.magnet.starts_with("magnet:") {
-                re!(r"(?i)btih:([a-fA-F0-9]{32,40})")
-                    .captures(&t.magnet)
-                    .map(|c| c[1].to_lowercase())
-            } else {
-                None
-            };
+            if !seen.insert(hash.as_ref().unwrap_or(&t.magnet).clone()) {
+                return None;
+            }
             let mut row = Row::new();
             row.insert("title".into(), json!(t.title));
             row.insert(
@@ -1254,7 +1229,7 @@ fn subject_rows(torrents: &[SubjectTorrent], seen: &mut HashSet<String>) -> Vec<
                 json!(if t.is_show { "TV Shows" } else { "Movies" }),
             );
             row.insert("source".into(), json!("Mini4k"));
-            row.insert("published_date".into(), json!(iso_now()));
+            row.insert("published_date".into(), Value::Null);
             Some(row)
         })
         .collect()
@@ -1299,10 +1274,10 @@ async fn absorb_pending_rows(engine: &Shared, torrents: &[SubjectTorrent], log: 
             else {
                 continue;
             };
-            let hash = re!(r"(?i)btih:([a-fA-F0-9]{32,40})")
-                .captures(&release.magnet)
-                .map(|c| c[1].to_lowercase())
-                .unwrap_or_default();
+            let Some(hash) = crate::engine::search::crawl_utils::magnet_btih(&release.magnet)
+            else {
+                continue;
+            };
             if let Err(error) = crate::engine::search::library::links::promote_pending_torrent(
                 engine,
                 id,
@@ -1451,6 +1426,9 @@ pub async fn search(
 fn planned_subjects(mut links: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     links.retain(|link| seen.insert(link.clone()));
+    if links.len() > 10 {
+        note_partial("Checked the first 10 matching Mini4K titles.");
+    }
     links.truncate(10);
     links
 }
@@ -1458,8 +1436,9 @@ fn planned_subjects(mut links: Vec<String>) -> Vec<String> {
 const KNOWN_SUBJECTS_KEY: &str = "mini4k_imdb_subjects";
 const KNOWN_SUBJECTS_MAX: usize = 500;
 
+type SubjectIndex = Vec<(String, Vec<String>)>;
 #[derive(Default)]
-struct KnownSubjects(tokio::sync::OnceCell<Mutex<Vec<(String, Vec<String>)>>>);
+struct KnownSubjects(tokio::sync::OnceCell<Mutex<SubjectIndex>>);
 
 async fn known_subject_list(engine: &Shared) -> Arc<KnownSubjects> {
     let known = engine.ext(KnownSubjects::default);
@@ -1502,10 +1481,9 @@ async fn remember_subjects(engine: &Shared, imdb: &str, links: &[String]) {
         serde_json::to_string(&*list).unwrap_or_default()
     };
 
-    let engine = engine.clone();
-    tokio::spawn(async move {
+    if throw_if_cancelled().is_ok() {
         let _ = engine.db.save_setting(KNOWN_SUBJECTS_KEY, &text).await;
-    });
+    }
 }
 
 async fn search_inner(
@@ -1521,7 +1499,6 @@ async fn search_inner(
         log(&format!("Mini4k: Looking up IMDb {imdb}."));
 
         let known = planned_subjects(known_subjects(engine, imdb).await);
-        let pages_asked = std::time::Instant::now();
         let (looked_up, early_saved, early) = if known.is_empty() {
             (fetch_subject_links(engine, imdb, log).await, None, None)
         } else {
@@ -1537,7 +1514,7 @@ async fn search_inner(
                         if let Ok(page0) = page0_rx.await {
                             Some(publish_first_subject(engine, &page0, log).await)
                         } else {
-                            Some(Ok(0))
+                            Some(Ok(Published::default()))
                         }
                     } else {
                         None
@@ -1559,11 +1536,10 @@ async fn search_inner(
                     let links = planned_subjects(links);
                     let found = match early {
                         Some(early) if links == known => {
-                            let early_count = early_saved.transpose()?.unwrap_or(0);
+                            let early_count = early_saved.transpose()?.unwrap_or_default();
                             let results: Vec<CrawlResult<SubjectResult>> =
                                 early.into_iter().map(|(_, res)| res).collect();
-                            commit_subject_results(engine, results, early_count, pages_asked, log)
-                                .await
+                            commit_subject_results(engine, results, early_count, log).await
                         }
                         other => {
                             remember_subjects(engine, imdb, &links).await;
@@ -1623,8 +1599,6 @@ async fn search_inner(
         }
     }
 
-    #[cfg(any())]
-    let profile_keywords = std::time::Instant::now();
     let settled = futures::future::join_all(
         keywords
             .iter()
@@ -1652,30 +1626,19 @@ async fn search_inner(
             return Err(first.clone());
         }
     }
+    if !errors.is_empty() {
+        note_partial("Some Mini4K title searches failed.");
+    }
     for err in &errors {
         log(&format!("Mini4k keyword search failed: {}", err.message));
     }
 
-    #[cfg(any())]
-    if std::env::var("TBOT_LIVE_AUDIT_PROFILE").as_deref() == Ok("1") {
-        eprintln!(
-            "MINI4K keywordMs={} subjects={} signedOut={}",
-            profile_keywords.elapsed().as_millis(),
-            all_links.len(),
-            signed_out.is_some()
-        );
-    }
     search_subjects(engine, all_links, signed_out, log)
         .await
         .map(|(saved, _)| saved)
 }
 
-async fn fetch_one_subject(
-    engine: &Shared,
-    link: &str,
-    index: usize,
-    log: &Log,
-) -> CrawlResult<SubjectResult> {
+async fn fetch_one_subject(engine: &Shared, link: &str, log: &Log) -> CrawlResult<SubjectResult> {
     let sub_url = if link.starts_with("http") {
         link.to_string()
     } else {
@@ -1684,19 +1647,11 @@ async fn fetch_one_subject(
     let mut fetch = Fetch::new(&sub_url, log);
     fetch.timeout = 12_000;
     fetch.search = true;
-    let asked = std::time::Instant::now();
     match fetch_with_cookie_retry(engine, fetch).await {
         Ok((res, _)) => {
-            let fetched = asked.elapsed().as_millis();
-            let parsed = parse_subject_page(&sub_url, &res.text());
-            crate::engine::search::request_log::profile(|| {
-                format!(
-                    "mini4k page index={index} fetchMs={fetched} parseMs={} bytes={} releases={}",
-                    asked.elapsed().as_millis() - fetched,
-                    res.body.len(),
-                    parsed.torrents.len()
-                )
-            });
+            let parsed =
+                super::runtime::blocking(move || Ok(parse_subject_page(&sub_url, &res.text())))
+                    .await?;
             Ok(parsed)
         }
         Err(err) => {
@@ -1709,27 +1664,37 @@ async fn fetch_one_subject(
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct Published {
+    inserted: usize,
+    stored: bool,
+    linked: bool,
+}
+
 async fn publish_first_subject(
     engine: &Shared,
     parsed: &SubjectResult,
     log: &Log,
-) -> CrawlResult<usize> {
+) -> CrawlResult<Published> {
+    throw_if_cancelled()?;
     absorb_pending_rows(engine, &parsed.torrents, log).await;
     let rows = subject_rows(&parsed.torrents, &mut HashSet::new());
     if rows.is_empty() {
-        return Ok(0);
+        return Ok(Published::default());
     }
-    let saved = save_torrents(engine, rows.clone())
+    let inserted = save_torrents(engine, rows.clone())
         .await
         .map_err(|e| CrawlError::new(e).code("MINI4K_SAVE_FAILED"))?;
-    if let Err(error) =
-        subjects::save_subject_torrents_batch(engine, vec![(parsed.subject.clone(), rows)]).await
-    {
-        log(&format!(
-            "Mini4k: Linking the first ready subject failed: {error}"
-        ));
-    }
-    Ok(saved)
+    throw_if_cancelled()?;
+    let linked =
+        subjects::save_subject_torrents_batch(engine, vec![(parsed.subject.clone(), rows)])
+            .await
+            .is_ok();
+    Ok(Published {
+        inserted,
+        stored: true,
+        linked,
+    })
 }
 
 async fn fetch_subjects_buffered(
@@ -1751,7 +1716,7 @@ async fn fetch_subjects_buffered(
             let log = log.clone();
             let page0_tx = page0_tx.clone();
             move || async move {
-                let result = fetch_one_subject(&engine, &link, index, &log).await;
+                let result = fetch_one_subject(&engine, &link, &log).await;
                 if index == 0 {
                     if let Ok(ref parsed) = result {
                         if let Some(tx) = page0_tx.lock().take() {
@@ -1795,7 +1760,7 @@ async fn search_subjects_with_prefetched(
         all_links.len()
     ));
 
-    let early_saved = Arc::new(AtomicUsize::new(0));
+    let early_saved = Arc::new(Mutex::new(Published::default()));
     let tasks: Vec<_> = all_links
         .into_iter()
         .enumerate()
@@ -1805,48 +1770,28 @@ async fn search_subjects_with_prefetched(
             let early_saved = early_saved.clone();
             let buffered = prefetched.remove(&link);
             move || async move {
-                let asked = std::time::Instant::now();
                 let parsed = match buffered {
                     Some(parsed) => parsed,
-                    None => fetch_one_subject(&engine, &link, index, &log).await?,
+                    None => fetch_one_subject(&engine, &link, &log).await?,
                 };
 
                 if index == 0 {
                     let saved = publish_first_subject(&engine, &parsed, &log).await?;
-                    early_saved.store(saved, Ordering::SeqCst);
-                    if saved > 0 {
-                        crate::engine::search::request_log::profile(|| {
-                            format!(
-                                "mini4k early-publish done at pageMs={}",
-                                asked.elapsed().as_millis()
-                            )
-                        });
-                    }
+                    *early_saved.lock() = saved;
                 }
                 Ok(parsed)
             }
         })
         .collect();
-    let pages_asked = std::time::Instant::now();
     let subject_results = limit_concurrency_with_pacing(tasks, 5, 100).await;
-    crate::engine::search::request_log::profile(|| {
-        format!("mini4k pages done ms={}", pages_asked.elapsed().as_millis())
-    });
-    commit_subject_results(
-        engine,
-        subject_results,
-        early_saved.load(Ordering::SeqCst),
-        pages_asked,
-        log,
-    )
-    .await
+    let published = *early_saved.lock();
+    commit_subject_results(engine, subject_results, published, log).await
 }
 
 async fn commit_subject_results(
     engine: &Shared,
     subject_results: Vec<CrawlResult<SubjectResult>>,
-    early_saved: usize,
-    pages_asked: std::time::Instant,
+    early_saved: Published,
     log: &Log,
 ) -> CrawlResult<(usize, bool)> {
     throw_if_cancelled()?;
@@ -1864,48 +1809,111 @@ async fn commit_subject_results(
         return Ok((0, false));
     }
 
-    let mut torrents_list: Vec<Row> = Vec::new();
-    let mut teacher_subjects: Vec<(Row, Vec<Row>)> = Vec::new();
-    let mut seen_magnets: HashSet<String> = HashSet::new();
-    for result in subject_results.into_iter().flatten() {
-        absorb_pending_rows(engine, &result.torrents, log).await;
-        let mapped = subject_rows(&result.torrents, &mut seen_magnets);
-        torrents_list.extend(mapped.iter().cloned());
-        if !mapped.is_empty() {
-            teacher_subjects.push((result.subject, mapped));
+    if subject_results.iter().any(Result::is_err) {
+        note_partial("Some Mini4K title pages failed.");
+    }
+    let limit = subject_results
+        .iter()
+        .filter_map(|r| r.as_ref().err())
+        .find(|e| crate::engine::search::scheduler::is_rate_limit_error(e))
+        .cloned();
+    let mut save = Vec::new();
+    let mut link = Vec::new();
+    let mut seen = HashSet::new();
+    for (index, result) in subject_results.into_iter().enumerate() {
+        let Ok(result) = result else { continue };
+        let already_stored = index == 0 && early_saved.stored;
+        if !already_stored {
+            absorb_pending_rows(engine, &result.torrents, log).await;
+        }
+        let rows = subject_rows(&result.torrents, &mut HashSet::new());
+        if rows.is_empty() {
+            continue;
+        }
+        for row in &rows {
+            let key = row
+                .get("info_hash")
+                .and_then(Value::as_str)
+                .or_else(|| row["magnet_link"].as_str())
+                .unwrap_or_default();
+            if seen.insert(key.to_owned()) && !already_stored {
+                save.push(row.clone());
+            }
+        }
+        // A successful upsert may have inserted zero rows. A failed link still
+        // needs a retry even if the release itself is already in the library.
+        if !already_stored || !early_saved.linked {
+            link.push((result.subject, rows));
         }
     }
+    throw_if_cancelled()?;
+    let inserted =
+        early_saved.inserted + save_torrents(engine, save).await.map_err(CrawlError::new)?;
+    throw_if_cancelled()?;
+    if !link.is_empty()
+        && subjects::save_subject_torrents_batch(engine, link)
+            .await
+            .is_err()
+    {
+        note_partial("Releases were stored but could not be linked to their Mini4K titles.");
+    }
+    if let Some(err) = limit {
+        return Err(err);
+    }
+    Ok((inserted, !seen.is_empty()))
+}
 
-    if !torrents_list.is_empty() {
-        crate::engine::search::request_log::profile(|| {
-            format!(
-                "mini4k final absorb done ms={}",
-                pages_asked.elapsed().as_millis()
-            )
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[test]
+    fn subject_hashes_are_normalized_before_deduplication() {
+        let b32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let hash = tbot_native_shared::resources::identity::normalize_btih(b32).unwrap();
+        let items = [
+            b32.to_owned(),
+            hash.clone(),
+            "a".repeat(35),
+            format!("{hash}Z"),
+        ]
+        .map(|id| SubjectTorrent {
+            magnet: format!("magnet:?dn=Test&xt=urn:btih:{id}"),
+            title: "Test".into(),
+            size: (5, "5 B".into()),
+            page: String::new(),
+            is_show: false,
         });
-        let inserted = early_saved
-            + save_torrents(engine, torrents_list)
+        let rows = subject_rows(&items, &mut HashSet::new());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["info_hash"], hash);
+    }
+    #[tokio::test]
+    async fn verified_replacement_and_clear_retire_old_state() {
+        let engine = crate::engine::fixture::engine().await;
+        let st = state(&engine);
+        mark_renewing(&engine, true);
+        let log: Log = Arc::new(|_| {});
+        let pending = search_session(&engine, &log);
+        tokio::pin!(pending);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut pending)
                 .await
-                .map_err(CrawlError::new)?;
-        crate::engine::search::request_log::profile(|| {
-            format!(
-                "mini4k final save done ms={}",
-                pages_asked.elapsed().as_millis()
-            )
-        });
-
-        if let Err(error) = subjects::save_subject_torrents_batch(engine, teacher_subjects).await {
-            log(&format!("Mini4k: Saved the torrents, but linking them to their Mini4k titles failed: {error}"));
-        }
-        crate::engine::search::request_log::profile(|| {
-            format!(
-                "mini4k final link done ms={}",
-                pages_asked.elapsed().as_millis()
-            )
-        });
-        log(&format!("Mini4k: Saved {inserted} new torrents."));
-        return Ok((inserted, true));
+                .is_err()
+        );
+        apply_verified_session(&engine, "SESS=old".into(), Some("test".into())).unwrap();
+        assert_eq!(pending.await.unwrap().cookie_header, "SESS=old");
+        let rev = revision(&st);
+        assert!(apply_verified_session(&engine, String::new(), None).is_err());
+        assert_eq!(revision(&st), rev);
+        assert_eq!(
+            std::fs::read_to_string(cookie_file(&engine)).unwrap(),
+            "SESS=old"
+        );
+        apply_verified_session(&engine, "SESS=replacement".into(), None).unwrap();
+        assert_ne!(revision(&st), rev);
+        clear_session(&engine).unwrap();
+        assert!(st.inner.lock().session.is_none());
+        assert!(!cookie_file(&engine).exists() && !ua_file(&engine).exists());
+        crate::engine::fixture::close(engine.clone()).await;
     }
-    log("Mini4k: No new torrents to save.");
-    Ok((0, false))
 }

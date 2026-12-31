@@ -10,11 +10,11 @@ import SwiftUI
     let destination = CGRect(x:0,y:0,width:187,height:388)
     let source = CGRect(x:14.5,y:56.25,width:64,height:96)
 
-    @MainActor func pixels(_ scheme:ColorScheme, _ progress:CGFloat, _ reduced:Bool) -> [UInt8] {
+    @MainActor func pixels(_ scheme:ColorScheme, _ progress:CGFloat, _ dismissal:CGFloat, _ reduced:Bool) -> [UInt8] {
         let card = paint.frame(width:destination.width,height:destination.height)
             .background(scheme == .light ? Color.white : Color.black)
             .modifier(PosterZoom(origin:origin,source:source,destination:destination,
-                                 reduceMotion:reduced,progress:progress))
+                                 reduceMotion:reduced,progress:progress,dismissal:dismissal))
             .background(paint)
             .environment(\.colorScheme,scheme)
         let renderer = ImageRenderer(content:card)
@@ -30,13 +30,16 @@ import SwiftUI
         }
     }
 
-    let frames: [(CGFloat,Bool)] = [(1,false),(0.9,false),(0.55,false),(0.23,false),(0,false),(1,true)]
-    for (progress,reduced) in frames {
-        let light = pixels(.light,progress,reduced)
-        let dark = pixels(.dark,progress,reduced)
+    let frames: [(CGFloat,CGFloat,Bool)] = [
+        (0,0,false),(0.23,0,false),(0.55,0,false),(0.9,0,false),(1,0,false),
+        (1,0.25,false),(1,0.55,false),(1,0.9,false),(0.45,0.3,false),(1,0,true)
+    ]
+    for (progress,dismissal,reduced) in frames {
+        let light = pixels(.light,progress,dismissal,reduced)
+        let dark = pixels(.dark,progress,dismissal,reduced)
         precondition(light.count == dark.count && !light.isEmpty)
         for i in light.indices {
-            precondition(abs(Int(light[i]) - Int(dark[i])) <= 3, "Backing leaked at \(progress), byte \(i)")
+            precondition(abs(Int(light[i]) - Int(dark[i])) <= 3, "Backing leaked at \(progress)/\(dismissal), byte \(i)")
         }
     }
     print("Detail swipe rules and light/dark card edge checks passed.")

@@ -11,7 +11,10 @@ enum SourceSite: String, CaseIterable, Identifiable {
         let path:String
         switch self {
         case .seed: path = "/s/" + (term.addingPercentEncoding(withAllowedCharacters:letters) ?? "") + "/"
-        case .lime: path = "/search/all/" + (slug.addingPercentEncoding(withAllowedCharacters:letters) ?? "") + "/size/1/"
+        case .lime:
+            // Match the engine's search term for titles with a subtitle.
+            let query = term.split(whereSeparator:{ $0.isWhitespace || $0 == ":" }).joined(separator:"-")
+            path = "/search/all/" + (query.addingPercentEncoding(withAllowedCharacters:letters) ?? "") + "/size/1/"
         case .torrentela: path = "/all/torrents/" + (slug.lowercased().addingPercentEncoding(withAllowedCharacters:letters) ?? "") + ".html"
         }
         return URL(string:"https://\(host)" + path) ?? URL(string:"https://\(host)/")!
@@ -136,8 +139,49 @@ private struct SeedDiagnostic {
     }
 }
 
+// When the user sees results and taps Retry, hand that listing to the next
+// matching request. Keep only the table and pagination in memory, never cookies.
+@MainActor final class LimeListing {
+    weak var view: WKWebView?
+    private var listing: (path:String, html:String, expires:ContinuousClock.Instant)?
+
+    func capture(for target:URL) async -> String? {
+        guard let view, let url = view.url, SourceSite.lime.allows(url), url.path == target.path,
+              url.path.hasPrefix("/search/all/"), url.lastPathComponent == "1",
+              url.deletingLastPathComponent().lastPathComponent == "size" else { return nil }
+        let script = """
+        (() => {
+            if (document.readyState === 'loading') return '';
+            const table = document.querySelector('table.table2');
+            if (!table || !Array.from(table.rows).some(row =>
+                row.querySelector('a[href*="-torrent-"]') &&
+                row.querySelector('a[href*="itorrents.net/torrent/"],a[href^="magnet:?" i]'))) return '';
+            const pages = document.querySelectorAll('a[href*="/size/"], [rel=next], .pagination, .pager');
+            const markup = table.outerHTML + Array.from(pages, node => node.outerHTML).join('');
+          return markup.length <= 4194304 ? markup : '';
+        })()
+        """
+        guard let html = try? await view.evaluateJavaScript(script) as? String,
+              !Task.isCancelled, !html.isEmpty, html.utf8.count <= 4 * 1024 * 1024,
+              view.url == url, self.view === view else { return nil }
+        return html
+    }
+
+    func stage(_ html:String?, for target:URL) {
+        listing = html.map { (target.path,$0,ContinuousClock().now.advanced(by:.seconds(20))) }
+    }
+    func take(for url:URL) -> String? {
+        guard let listing else { return nil }
+        guard listing.expires > ContinuousClock().now else { self.listing = nil; return nil }
+        guard listing.path == url.path else { return nil }
+        self.listing = nil
+        return listing.html
+    }
+}
+
 private struct VerificationPage: UIViewRepresentable {
     let site: SourceSite
+    let lime: LimeListing
     let term: String
     let home: Bool
     @Binding var failed: Bool
@@ -208,6 +252,7 @@ private struct VerificationPage: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context:Context) -> WKWebView {
         let view = SeedWebView(frame:.zero,configuration:site.configuration())
+        if site == .lime { lime.view = view }
         view.navigationDelegate = context.coordinator
         let target = home ? URL(string:"https://\(site.host)/")! : site.searchURL(term)
         let request = URLRequest(url:target,cachePolicy:.reloadIgnoringLocalCacheData)
@@ -222,6 +267,7 @@ private struct VerificationPage: UIViewRepresentable {
     }
     func updateUIView(_ view:WKWebView,context:Context) {}
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
+        if coordinator.parent.lime.view === view { coordinator.parent.lime.view = nil }
         view.navigationDelegate = nil
         (view as? SeedWebView)?.cancelPresentation()
         view.stopLoading()
@@ -231,7 +277,8 @@ private struct VerificationPage: UIViewRepresentable {
 struct VerificationSheet: View {
     let site: SourceSite
     let term: String
-    let retry: () -> Void
+    let lime: LimeListing
+    let retry: (_ pageAvailable:Bool) -> Void
     @State private var failed = false
     @State private var loadID = UUID()
     @State private var home = false
@@ -240,15 +287,30 @@ struct VerificationSheet: View {
     @State private var confirmReset = false
     @State private var stalled = false
     @State private var resumed = false
+    @State private var captureID: UUID?
 
     private func resumeSearch() {
         guard !resumed else { return }
         resumed = true
         tbot_web_use_session(site.rawValue)
-        retry()
+        if site == .lime {
+            captureID = loadID
+        } else {
+            retry(true)
+        }
+    }
+
+    // A timed-out or dismissed sheet must never publish a late document.
+    private func finishCapture(_ id:UUID, _ html:String?) {
+        guard !Task.isCancelled, captureID == id, loadID == id else { return }
+        captureID = nil
+        lime.stage(html,for:site.searchURL(term))
+        retry(html != nil)
     }
 
     private func reload() {
+        captureID = nil
+        resumed = false
         failed = false
         stalled = false
         diagnostic = SeedDiagnostic()
@@ -293,7 +355,7 @@ struct VerificationSheet: View {
                             }
                         }
                     }.font(.subheadline).padding()
-                    VerificationPage(site:site,term:term,home:home,failed:$failed,diagnostic:$diagnostic) { [loadID] in
+                    VerificationPage(site:site,lime:lime,term:term,home:home,failed:$failed,diagnostic:$diagnostic) { [loadID] in
                         if loadID == self.loadID && !stalled && !failed { resumeSearch() }
                     }.id(loadID)
                         .task(id:loadID) { [loadID] in
@@ -323,6 +385,17 @@ struct VerificationSheet: View {
                 }
             }
         }
+        .task(id:captureID) { [captureID] in
+            guard let captureID else { return }
+            let html = await lime.capture(for:site.searchURL(term))
+            finishCapture(captureID,html)
+        }
+        .task(id:captureID) { [captureID] in
+            guard let captureID else { return }
+            do { try await Task.sleep(for:.seconds(2)) } catch { return }
+            finishCapture(captureID,nil)
+        }
+        .onDisappear { captureID = nil }
     }
 }
 
@@ -334,6 +407,7 @@ struct SeedVerificationView: UIViewRepresentable {
 }
 
 @MainActor @Observable final class SeedReader {
+    let lime = LimeListing()
     @ObservationIgnored private var jobs = [UInt64:SeedPage]()
     // Keep the first presented check in place even if another job reaches verification.
     private var checks: [(id:UInt64, page:WKWebView)] = []
@@ -341,20 +415,39 @@ struct SeedVerificationView: UIViewRepresentable {
     func beginSeedSearch() { seedIssue = nil }
     var activeCheck: WKWebView? { checks.first?.page }
     func endSeedSearch() {
-        for page in Array(jobs.values) where page.site == .seed && page.mode != "link" {
-            page.finish("")
+        // Rust owns each search's job lifetime. A late completion must never
+        // cancel a replacement search or an unrelated link resolution.
+        retireInactivePages()
+    }
+    private func retireInactivePages() {
+        for page in Array(jobs.values) where !tbot_web_active(page.id) {
+            page.cancel()
         }
     }
+    @ObservationIgnored private var generation:UInt64 = 0
     func serve() async {
-        defer { for page in Array(jobs.values) { page.finish("") } }
-        while !Task.isCancelled {
-            if jobs.count < 3, let pointer = tbot_web_next() {
+        generation &+= 1
+        let owner = generation
+        defer {
+            if generation == owner { for page in Array(jobs.values) { page.cancel() } }
+        }
+        while !Task.isCancelled && owner == generation {
+            let revision = tbot_web_revision()
+            retireInactivePages()
+            var drained = 0
+            while !Task.isCancelled, jobs.count < 3, drained < 6, let pointer = tbot_web_next() {
+                drained += 1
                 let data = Data(bytes:pointer,count:strlen(pointer))
                 tbot_free(pointer)
                 if let job = (try? JSONSerialization.jsonObject(with:data)) as? Object,
                    let id = UInt64(job.str("id")), let url = URL(string:job.str("url")) {
+                    guard tbot_web_active(id) else { continue }
                     guard let site = SourceSite.allCases.first(where:{ $0.allows(url) }) else {
                         tbot_web_fail(id,403)
+                        continue
+                    }
+                    if site == .lime, let html = lime.take(for:url) {
+                        tbot_web_finish(id,html)
                         continue
                     }
                     let page = SeedPage(id:id,mode:job.str("kind"),site:site,showCheck:{ [weak self] view in
@@ -362,15 +455,30 @@ struct SeedVerificationView: UIViewRepresentable {
                         checks.append((id,view))
                     }, onStall:{ [weak self] reason in
                         self?.seedIssue = reason
+                    }, hideCheck:{ [weak self] in
+                        self?.checks.removeAll { $0.id == id }
                     }) { [weak self] in
                         if site == .seed { self?.checks.removeAll { $0.id == id } }
                         self?.jobs[id] = nil
+                        tbot_web_wake()
                     }
                     jobs[id] = page
                     page.load(url)
                 }
             }
-            try? await Task.sleep(for:.milliseconds(160))
+            if drained == 6 { await Task.yield(); continue }
+            // Capture the revision before draining so a release between the last
+            // pop and this wait cannot get lost. Never block the main actor.
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation:CheckedContinuation<Void,Never>) in
+                    DispatchQueue.global(qos:.userInitiated).async {
+                        tbot_web_wait(revision)
+                        continuation.resume()
+                    }
+                }
+            } onCancel: {
+                tbot_web_wake()
+            }
         }
     }
 }
@@ -386,10 +494,15 @@ struct SeedVerificationView: UIViewRepresentable {
     private var responseStatus = 0
     private var challenge = false
     private var documentID = 0
+    private var readiness:Task<Void,Never>?
+    private var verification:Task<Void,Never>?
+    private var retryAfter = ""
+    private let hideCheck: () -> Void
     private let view: SeedWebView
     let site: SourceSite
     init(id:UInt64, mode:String,site:SourceSite,showCheck:@escaping (WKWebView) -> Void,
-         onStall:@escaping (String) -> Void,remove:@escaping () -> Void) {
+         onStall:@escaping (String) -> Void,hideCheck:@escaping () -> Void,remove:@escaping () -> Void) {
+        self.hideCheck = hideCheck
         self.onStall = onStall
         self.showCheck = showCheck
         self.site = site
@@ -403,27 +516,42 @@ struct SeedVerificationView: UIViewRepresentable {
     }
     func load(_ url:URL) {
         let slowListing = mode == "torrentela" || mode == "page"
-        // Leave room for the bridge to report a challenge before its 22s / 16s deadlines.
-        let budget = slowListing ? 21 : (seedSearch ? 15 : 11)
+        // Rust owns the active page and source deadlines.
         var request = URLRequest(url:url,timeoutInterval:slowListing ? 18 : (seedSearch ? 14 : 10))
-        if seedSearch || mode == "torrentela" { request.cachePolicy = .reloadIgnoringLocalCacheData }
+        if seedSearch || mode == "torrentela" || mode == "lime" {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+        }
         view.load(request)
-        Task { [weak self] in
-            try? await Task.sleep(for:.seconds(budget))
-            guard let self else { return }
-            finish("",failure:challenge ? -20001 : NSURLErrorTimedOut)
+    }
+    private func beginCheck() {
+        guard !done, verification == nil else { return }
+        tbot_web_verifying(id,true)
+        showCheck(view)
+        verification = Task { [weak self] in
+            do { try await Task.sleep(for:.seconds(90)) } catch { return }
+            self?.finish("",failure:-20001)
         }
     }
+    private func endCheck() {
+        guard verification != nil else { return }
+        verification?.cancel()
+        verification = nil
+        tbot_web_verifying(id,false)
+        hideCheck()
+    }
+    func cancel() { finish("",failure:NSURLErrorCancelled) }
     func finish(_ s:String,failure:Int? = nil) {
         guard !done else { return }
         done = true
+        readiness?.cancel()
+        endCheck()
         if seedSearch && diagnostic.lastWasCheck && failure == -20001 {
             onStall(diagnostic.stallReason)
         }
         view.navigationDelegate = nil
         view.cancelPresentation()
         view.stopLoading()
-        if let failure { tbot_web_fail(id,Int32(clamping:failure)) }
+        if let failure { tbot_web_fail_retry(id,Int32(clamping:failure),retryAfter) }
         else { tbot_web_finish(id,s) }
         remove()
     }
@@ -437,12 +565,19 @@ struct SeedVerificationView: UIViewRepresentable {
         let allow = site.allows(action)
         decisionHandler(allow ? .allow : .cancel)
     }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        documentID += 1
+        responseStatus = 0
+        readiness?.cancel()
+    }
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         guard response.isForMainFrame, let http = response.response as? HTTPURLResponse else {
             decisionHandler(.allow)
             return
         }
         documentID += 1
+        readiness?.cancel()
+        retryAfter = String((http.value(forHTTPHeaderField:"Retry-After") ?? "").prefix(100))
         responseStatus = http.statusCode
         guard site.allows(http.url) else {
             decisionHandler(.cancel)
@@ -454,68 +589,113 @@ struct SeedVerificationView: UIViewRepresentable {
         if seedSearch && challenge && http.mimeType == "text/html" {
             // Hold the response before the challenge document starts. The same
             // web view stays mounted across site redirects until the job ends.
-            showCheck(view)
+            beginCheck()
             view.whenPresented { visible in decisionHandler(visible ? .allow : .cancel) }
             return
         }
-        if http.mimeType == "text/html" && (challenge || (site == .seed && http.statusCode == 403)) {
-            decisionHandler(.allow)
-        } else if http.statusCode >= 400 {
+        endCheck()
+        if challenge || http.statusCode >= 400 {
             decisionHandler(.cancel)
-            finish("",failure:http.statusCode)
+            finish("",failure:challenge ? -20001 : http.statusCode)
         } else {
             decisionHandler(.allow)
         }
     }
-    // A slow image or ad should not hold up an already parsed results table.
+
+    // Read only when a listing has actual links or an explicit empty state.
+    // Inspect the rendered text, so hidden templates cannot satisfy this check.
+    private var evidence:String {
+        switch mode {
+        case "link": return #"return document.querySelector('a[href^="magnet:?"]')?.href || '';"#
+        case "lime": return #"""
+            return empty() || Array.from(document.querySelectorAll('table.table2 tr')).some(row =>
+                row.querySelector('a[href*="-torrent-"]') &&
+                row.querySelector('a[href*="itorrents.net/torrent/"],a[href^="magnet:?" i]'));
+            """#
+        case "torrentela": return #"""
+            if (location.pathname.startsWith('/torrent/')) return !!document.querySelector('a[href^="magnet:?"]');
+            return empty() || !!document.querySelector('tr td a[href*="/torrent/"]');
+            """#
+        case "tabs": return #"""
+            const links = new Set();
+            for (const a of document.querySelectorAll('a[href*="link_start"]')) {
+                const href = a.getAttribute('href');
+                let decoded;
+                try { decoded = decodeURIComponent(href); } catch { continue; }
+                const key = href.match(/[?&](?:seed_id|redirect_to)=([^&]+)/);
+                if (!key || !/磁力|magnet/i.test(decoded)) continue;
+                if (a.parentElement?.querySelector('code.size')?.textContent.trim() ||
+                    /\[\s*[\d.]+\s*[TGMK]i?B?\]/i.test(a.title || a.textContent)) links.add(key[1]);
+            }
+            const count = Array.from(document.querySelectorAll('a.seed-tab'))
+                .map(t => t.innerText.match(/磁力\s*[(（]\s*(\d+)\s*[)）]/)).find(Boolean);
+            return count ? links.size >= Number(count[1]) : links.size > 0 || empty();
+            """#
+        default: return #"""
+            return empty() || !!document.querySelector('a[href*="/movies/"]');
+            """#
+        }
+    }
+
     func webView(_ webView:WKWebView, didCommit navigation:WKNavigation!) {
-        guard !challenge, responseStatus == 200 else { return }
-        let selector: String
-        if seedSearch && mode == "page" {
-            selector = #"a[href*="/movies/"]"#
-        } else if mode == "torrentela" {
-            selector = #"tr td a[href^="/torrent/"]"#
-        } else { return }
+        guard !done, !challenge, responseStatus == 200 else { return }
         let current = documentID
-        Task { [weak self] in
+        let script = #"""
+        (() => {
+          if (document.readyState === 'loading' || !document.body) return '';
+          const hasData = () => {
+            const empty = () => /no (?:matching )?(?:torrents|results|records|resources)(?: were)? found|nothing found|\b0 torrents\b|暂无资源|没有找到|未找到相关|暂无搜索结果|没有相关/i.test(document.body.innerText);
+            \#(evidence)
+          };
+          const result = hasData();
+          if (typeof result === 'string') return result;
+          return result ? document.documentElement.outerHTML : '';
+        })()
+        """#
+        readiness?.cancel()
+        readiness = Task { [weak self] in
             guard let self else { return }
-            while !done, documentID == current, view.isLoading {
-                try? await Task.sleep(for:.milliseconds(350))
-                guard !done, current == documentID, view.isLoading else { return }
-                let script = """
-                document.readyState !== 'loading' && document.querySelector('\(selector)')
-                    ? document.documentElement.outerHTML : ''
-                """
-                if let html = try? await view.evaluateJavaScript(script) as? String,
-                   !html.isEmpty, current == documentID, !done {
+            var inspected = false
+            var settled:ContinuousClock.Instant?
+            let grace:Duration = mode == "link" ? .milliseconds(1250) : .seconds(3)
+            var delay = 60
+            while !Task.isCancelled, !done, documentID == current, tbot_web_active(id) {
+                if mode == "tabs" && !inspected && !view.isLoading {
+                    inspected = true
+                    _ = try? await view.evaluateJavaScript(#"""
+                        document.querySelectorAll('.nav-tabs a,[role=tab],.resource-tab,.tab-item,.el-tabs__item').forEach(t=>t.click()); void 0
+                        """#)
+                }
+                let inspection = try? await view.evaluateJavaScript(script) as? String
+                guard !Task.isCancelled, current == documentID, !done, tbot_web_active(id) else { return }
+                if let html = inspection, !html.isEmpty {
                     finish(html)
                     return
                 }
+                if !view.isLoading && inspection != nil {
+                    // Give asynchronous redirects a short window on a settled page.
+                    // A failed JS evaluation is not evidence of a missing link.
+                    let now = ContinuousClock.now
+                    if let settled, now - settled >= grace {
+                        if mode == "tabs",
+                           let page = try? await view.evaluateJavaScript("document.documentElement.outerHTML") as? String,
+                           !page.isEmpty {
+                            guard !Task.isCancelled, current == documentID, !done, tbot_web_active(id) else { return }
+                            // Rust can preserve valid rows on an incomplete page and
+                            // keep the page eligible for retry.
+                            finish(page)
+                        } else if !Task.isCancelled, current == documentID {
+                            finish("",failure:mode == "link" ? -20003 : -20002)
+                        }
+                        return
+                    }
+                    if settled == nil { settled = now }
+                } else {
+                    settled = nil
+                }
+                do { try await Task.sleep(for:.milliseconds(delay)) } catch { return }
+                delay = min(220,delay + 40)
             }
-        }
-    }
-    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        let current = documentID
-        Task { [weak self] in
-            guard let self, !done, current == documentID else { return }
-            // Wait for WebKit to navigate from the challenge to the source page.
-            if seedSearch && challenge { return }
-            if responseStatus == 403 || challenge {
-                try? await Task.sleep(for:.seconds(7))
-                if current == documentID && !view.isLoading { finish("",failure:challenge ? -20001 : 403) }
-                return
-            }
-            if mode == "tabs" {
-                _ = try? await view.evaluateJavaScript("""
-                document.querySelectorAll('.nav-tabs a,[role=tab],.resource-tab,.tab-item,.el-tabs__item').forEach(t=>t.click()); void 0
-                """)
-            }
-            try? await Task.sleep(for:.milliseconds(1000))
-            guard !done, current == documentID, !view.isLoading else { return }
-            let script = mode == "link" ? "document.querySelector('a[href^=\"magnet:\"]')?.href || ''" : "document.documentElement.outerHTML"
-            let result = (try? await view.evaluateJavaScript(script)) as? String ?? ""
-            guard current == documentID, !view.isLoading else { return }
-            if mode != "link" || !result.isEmpty { finish(result) }
         }
     }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -525,10 +705,11 @@ struct SeedVerificationView: UIViewRepresentable {
         navigationFailed(error)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if seedSearch || mode == "torrentela" { finish("",failure:NSURLErrorNetworkConnectionLost) }
+        finish("",failure:NSURLErrorNetworkConnectionLost)
     }
     private func navigationFailed(_ error:Error) {
         let code = (error as NSError).code
+        // WebKit also cancels intermediate navigations during redirects.
         if code != NSURLErrorCancelled { finish("",failure:code) }
     }
 }
@@ -545,7 +726,7 @@ struct MiniLogin: View {
     var onSaved: (() -> Void)? = nil
     @State private var setupSaved = false
     @State private var setup = false
-    @State private var remembered = MiniSession.hasLogin
+    @State private var remembered: Bool?
     @State private var saving = false
     @Environment(\.dismiss) var dismiss
     @State private var web = WKWebView()
@@ -554,13 +735,21 @@ struct MiniLogin: View {
         NavigationStack {
             VStack {
                 if !error.isEmpty { Text(error).font(.footnote) }
-                if remembered {
+                if remembered == true {
                     Button("Forget Automatic Login",role:.destructive) {
-                        if MiniSession.forget() { remembered = false; error = "" }
-                        else { error = "Couldn’t remove the saved login." }
+                        saving = true
+                        Task {
+                            defer { saving = false }
+                            do {
+                                try await MiniSession.forget()
+                                remembered = false
+                                error = ""
+                            } catch { self.error = error.localizedDescription }
+                        }
                     }
                 } else {
                     Button("Set Up Automatic Sign-In") { setup = true }
+                        .disabled(remembered == nil).opacity(remembered == nil ? 0 : 1)
                 }
                 LoginPage(web:web)
             }.navigationTitle("Mini4K").navigationBarTitleDisplayMode(.inline)
@@ -571,6 +760,7 @@ struct MiniLogin: View {
                 }
             }
         }
+        .task { remembered = await MiniSession.hasLogin() }
         .tbotSheet(isPresented:$setup,onDismiss:{
             if setupSaved { onSaved?(); dismiss() }
         }) {

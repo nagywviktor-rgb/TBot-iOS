@@ -14,8 +14,6 @@ pub fn axios_config_headers() -> Vec<(String, String)> {
         ("User-Agent".into(), CRAWLER_UA.into()),
         ("Accept".into(), "application/json, text/plain, */*".into()),
         ("Accept-Language".into(), "zh-CN,zh;q=0.9".into()),
-        ("Origin".into(), "https://www.0bt0.com".into()),
-        ("Referer".into(), "https://www.0bt0.com/".into()),
     ]
 }
 
@@ -353,23 +351,12 @@ pub async fn warm_connection(engine: &Shared, source: &str, origin: &str) {
     let Ok(client) = engine.net.source_client(&url, source, None, false).await else {
         return;
     };
-    let asked = std::time::Instant::now();
-    let answer = client
+    let _ = client
         .head(url)
         .header("User-Agent", CRAWLER_UA)
         .timeout(Duration::from_secs(5))
         .send()
         .await;
-    super::request_log::profile(|| {
-        format!(
-            "warm source={source:?} ms={} status={:?}",
-            asked.elapsed().as_millis(),
-            answer
-                .as_ref()
-                .map(|a| a.status().as_u16())
-                .map_err(|e| e.to_string())
-        )
-    });
 }
 
 pub(crate) fn requested_route(_engine: &Shared, req: &Req) -> Option<Route> {
@@ -417,9 +404,11 @@ pub(crate) async fn logged(
         return work.await;
     };
     let request =
-        super::request_log::Request::start(&engine.paths.engine, source, url, method, backup);
+        super::request_log::Request::start(&engine.diagnostics, source, url, method, backup);
     let result = work.await;
-    request.finish(result.as_ref().map(|resp| (resp.status, resp.body.len())));
+    if let Some(request) = request {
+        request.finish(result.as_ref().map(|resp| (resp.status, resp.body.len())));
+    }
     result
 }
 
@@ -640,6 +629,18 @@ pub mod waf {
         ));
         COOLDOWNS.lock().insert(source.to_string(), now + 60_000);
         true
+    }
+
+    pub fn verified_session(source: &str, started: i64) {
+        // A successful validated document only retires the earlier challenge.
+        // Independent server rate limits are tracked outside this map.
+        let mut entries = COOLDOWNS.lock();
+        if entries
+            .get(source)
+            .is_some_and(|until| *until <= started + 60_000)
+        {
+            entries.remove(source);
+        }
     }
 
     pub fn is_waf_cooldown(source: &str, log: &dyn Fn(&str)) -> bool {

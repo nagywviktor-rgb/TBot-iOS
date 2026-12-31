@@ -27,6 +27,7 @@ pub type ObservedFn = Arc<dyn Fn(&Row, &Observed) + Send + Sync>;
 pub type CancelledFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct LiveContext {
+    pub(crate) checkpoints: Arc<Mutex<crate::engine::search::live::Checkpoints>>,
     pub source: String,
     pub affected_hashes: Mutex<HashSet<String>>,
     pub holding: Option<Arc<Mutex<Vec<Row>>>>,
@@ -35,7 +36,8 @@ pub struct LiveContext {
     pub source_started_at: Option<String>,
     pub is_cancelled: CancelledFn,
     pub on_observed: Option<ObservedFn>,
-    pub alias: AliasWatch,
+    pub on_partial: Arc<dyn Fn(&str) + Send + Sync>,
+    pub on_storage: Arc<dyn Fn(Stats) + Send + Sync>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -44,20 +46,15 @@ pub struct Alias {
     pub release_year: Option<Value>,
 }
 
-pub type AliasWatch = tokio::sync::watch::Receiver<Option<Alias>>;
-
-impl LiveContext {
-    fn alias(&self) -> Alias {
-        self.alias.borrow().clone().unwrap_or_default()
-    }
-
-    async fn alias_decided(&self) {
-        let _ = self.alias.clone().wait_for(Option::is_some).await;
-    }
-}
-
+// A translated query is a search hint, never permanent evidence about a release.
 tokio::task_local! {
     static LIVE: Arc<LiveContext>;
+}
+
+pub(crate) fn note_partial(reason: &str) {
+    if let Some(ctx) = current_context().filter(|ctx| !(ctx.is_cancelled)()) {
+        (ctx.on_partial)(reason);
+    }
 }
 
 pub fn current_context() -> Option<Arc<LiveContext>> {
@@ -75,6 +72,9 @@ pub async fn with_context<T>(
 pub struct Stats {
     pub inserted: usize,
     pub updated: usize,
+    pub known: usize,
+    pub rejected: usize,
+    pub failed: usize,
 }
 
 struct Job {
@@ -95,6 +95,7 @@ struct QueueState {
     closing: bool,
 }
 
+#[cfg(test)]
 pub async fn close(engine: &crate::engine::Engine) {
     let queue = engine.ext(Queue::default);
     queue.state.lock().closing = true;
@@ -151,26 +152,26 @@ pub async fn save_torrents_stats(engine: &Shared, torrents: Vec<Row>) -> Result<
     }
     let context = current_context();
     if let Some(context) = &context {
-        context.alias_decided().await;
         crate::engine::search::request_log::saved(
-            &engine.paths.engine,
+            &engine.diagnostics,
             &context.source,
             torrents.len(),
         );
     }
-    let (asked, rows, source) = (
-        std::time::Instant::now(),
-        torrents.len(),
-        context
-            .as_ref()
-            .map(|c| c.source.clone())
-            .unwrap_or_default(),
-    );
+    let rows = torrents.len();
+    let live = context.clone();
     let (reply, receive) = oneshot::channel();
     let queue = engine.ext(Queue::default);
     let start = {
         let mut state = queue.state.lock();
         if state.closing {
+            drop(state);
+            if let Some(ctx) = live {
+                (ctx.on_storage)(Stats {
+                    failed: rows,
+                    ..Default::default()
+                });
+            }
             return Err("The local library is closing.".into());
         }
         state.jobs.push(Job {
@@ -189,13 +190,23 @@ pub async fn save_torrents_stats(engine: &Shared, torrents: Vec<Row>) -> Result<
         kick(engine.clone(), queue);
     }
     let result = receive.await.map_err(|_| "Database is closing".to_string());
-    crate::engine::search::request_log::profile(|| {
-        format!(
-            "save source={source:?} rows={rows} ms={}",
-            asked.elapsed().as_millis()
-        )
-    });
-    result?
+    let result = result.and_then(|saved| saved);
+    if let Some(ctx) = live.filter(|c| !(c.is_cancelled)()) {
+        (ctx.on_storage)(result.as_ref().copied().unwrap_or(Stats {
+            failed: rows,
+            ..Default::default()
+        }));
+    }
+    result.and_then(|stats| {
+        if stats.failed > 0 {
+            Err(format!(
+                "Local storage failed for {} result(s).",
+                stats.failed
+            ))
+        } else {
+            Ok(stats)
+        }
+    })
 }
 
 const DRAIN_ROW_BUDGET: usize = 500;
@@ -253,17 +264,14 @@ async fn process(engine: &Shared, jobs: Vec<Job>) {
     let result = engine
         .db
         .write(move |connection| {
-            let transaction = rusqlite::Transaction::new_unchecked(
-                connection,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let mut outcomes = Vec::new();
+            // A cancelled job must not roll back another source's committed rows.
+            let mut outcomes = Vec::with_capacity(inputs.len());
             for (torrents, context) in &inputs {
+                // The outermost savepoint commits the job atomically.
                 outcomes.push(Outcome {
-                    result: write_batch(&transaction, torrents, context.as_ref()),
+                    result: write_batch(connection, torrents, context.as_ref()),
                 });
             }
-            transaction.commit()?;
             Ok(outcomes)
         })
         .await;
@@ -273,6 +281,10 @@ async fn process(engine: &Shared, jobs: Vec<Job>) {
                 match outcome.result {
                     Ok((stats, effects)) => {
                         if let Some(context) = &job.context {
+                            if (context.is_cancelled)() {
+                                let _ = job.reply.send(Err("Crawl task cancelled".into()));
+                                continue;
+                            }
                             apply_effects(context, effects);
                         }
                         let _ = job.reply.send(Ok(stats));
@@ -340,6 +352,9 @@ fn write_batch(
                 Ok((counted, inserted, mut row_effects)) => {
                     run("RELEASE SAVEPOINT torrent_row")?;
                     effects.append(&mut row_effects);
+                    if !inserted {
+                        stats.known += 1;
+                    }
                     if counted {
                         if inserted {
                             stats.inserted += 1
@@ -355,17 +370,11 @@ fn write_batch(
                     {
                         return Err(error);
                     }
-                    let title: String = raw
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .filter(|t| !t.is_empty())
-                        .unwrap_or("untitled")
-                        .chars()
-                        .take(120)
-                        .collect();
-                    log(format!(
-                        "[DB] Skipped one torrent in batch (\"{title}\"): {error}"
-                    ));
+                    if error.starts_with("unusable magnet_link") {
+                        stats.rejected += 1;
+                    } else {
+                        stats.failed += 1;
+                    }
                 }
             }
         }
@@ -376,7 +385,11 @@ fn write_batch(
     })();
     match result {
         Ok(done) => {
-            run("RELEASE SAVEPOINT torrent_batch")?;
+            if let Err(error) = run("RELEASE SAVEPOINT torrent_batch") {
+                let _ = run("ROLLBACK TO SAVEPOINT torrent_batch");
+                let _ = run("RELEASE SAVEPOINT torrent_batch");
+                return Err(error);
+            }
             Ok(done)
         }
         Err(error) => {
@@ -443,11 +456,11 @@ fn year_within_tolerance(candidate: f64, requested: i64) -> bool {
     (candidate - requested as f64).abs() <= 1.0
 }
 
-fn apply_alias(torrent: &Row, context: Option<&Arc<LiveContext>>) -> Row {
-    let Some(context) = context else {
-        return torrent.clone();
-    };
-    let alias = context.alias();
+pub(crate) fn apply_alias(torrent: &mut Row, alias: &Alias) {
+    if alias.release_year.is_none() || sanitize_release_year(torrent.get("release_year")).is_some()
+    {
+        return;
+    }
     let original = alias
         .original_query
         .as_deref()
@@ -455,7 +468,7 @@ fn apply_alias(torrent: &Row, context: Option<&Arc<LiveContext>>) -> Row {
         .trim()
         .to_string();
     if original.is_empty() || !re!(r"[a-zA-Z]").is_match(&original) {
-        return torrent.clone();
+        return;
     }
     let title = torrent
         .get("title")
@@ -464,7 +477,7 @@ fn apply_alias(torrent: &Row, context: Option<&Arc<LiveContext>>) -> Row {
         .trim()
         .to_string();
     if title.is_empty() || title.to_lowercase().contains(&original.to_lowercase()) {
-        return torrent.clone();
+        return;
     }
     let release_year = sanitize_release_year(alias.release_year.as_ref());
     if let Some(year) = release_year {
@@ -475,14 +488,14 @@ fn apply_alias(torrent: &Row, context: Option<&Arc<LiveContext>>) -> Row {
         if truthy_opt(torrent.get("release_year"))
             && !year_within_tolerance(number(torrent.get("release_year")), year)
         {
-            return torrent.clone();
+            return;
         }
         if !title_years.is_empty()
             && !title_years
                 .iter()
                 .any(|y| year_within_tolerance(*y as f64, year))
         {
-            return torrent.clone();
+            return;
         }
     }
     let query_seasons = detect_seasons(&original);
@@ -491,14 +504,11 @@ fn apply_alias(torrent: &Row, context: Option<&Arc<LiveContext>>) -> Row {
         && !torrent_seasons.is_empty()
         && !query_seasons.iter().any(|s| torrent_seasons.contains(s))
     {
-        return torrent.clone();
+        return;
     }
-    let mut out = torrent.clone();
-    match sanitize_release_year(torrent.get("release_year")).or(release_year) {
-        Some(year) => out.insert("release_year".into(), json!(year)),
-        None => out.remove("release_year"),
-    };
-    out
+    if let Some(year) = release_year {
+        torrent.insert("release_year".into(), json!(year));
+    }
 }
 
 fn get_one(connection: &Connection, sql: &str, params: &[Value]) -> Result<Option<Row>, String> {
@@ -631,7 +641,7 @@ fn write_row(
     raw: &Row,
     context: Option<&Arc<LiveContext>>,
 ) -> Result<(bool, bool, Vec<Effect>), String> {
-    let aliased = apply_alias(raw, context);
+    let aliased = raw;
     let raw_link = match aliased.get("magnet_link") {
         None | Some(Value::Null) => String::new(),
         Some(v) => js_string(Some(v)),
@@ -1177,7 +1187,7 @@ fn write_row(
                 pick("leechers", json!(0)),
                 pick("category", json!("General")),
                 torrent.get("source").cloned().unwrap_or(Value::Null),
-                pick("published_date", json!(iso_now())),
+                pick("published_date", Value::Null),
                 pick("bitrate_kbps", Value::Null),
                 pick("release_year", json!(sanitize_release_year(title_year(&formatted).map(|y| json!(y)).as_ref()))),
                 json!(aliases),
@@ -1238,4 +1248,73 @@ fn write_row(
         }
     }
     Ok((row_counted, row_was_insert, effects))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inferred_year_is_scoped_and_checked_against_conflicts() {
+        let alias = Alias {
+            original_query: Some("Example S01".into()),
+            release_year: Some(json!(2026)),
+        };
+        for (title, expected) in [
+            ("示例 S01", true),
+            ("示例 S02", false),
+            ("示例 1990", false),
+            ("Example S01", false),
+        ] {
+            let mut row = json!({"title":title}).as_object().unwrap().clone();
+            apply_alias(&mut row, &alias);
+            assert_eq!(row.contains_key("release_year"), expected, "{title}");
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_failure_keeps_committed_rows_and_reports_each_outcome() {
+        use crate::engine::fixture;
+        let engine = fixture::engine().await;
+        engine.db.run("CREATE TRIGGER reject_bad BEFORE INSERT ON torrents WHEN NEW.title LIKE 'Bad%' BEGIN SELECT RAISE(ABORT,'injected full storage'); END",vec![]).await.unwrap();
+        let rows = |prefix: &str| {
+            [format!("{prefix} 1"),"Bad 2".to_owned()].into_iter().enumerate().map(|(i,title)|
+            json!({"title":title,"source":"fixture","magnet_link":format!("magnet:?xt=urn:btih:{:040x}",i+1)}).as_object().unwrap().clone()).collect::<Vec<_>>()
+        };
+        let stats = Arc::new(Mutex::new(vec![]));
+        let seen = stats.clone();
+        let ctx = Arc::new(LiveContext {
+            checkpoints: Arc::default(),
+            source: "fixture".into(),
+            affected_hashes: Default::default(),
+            holding: None,
+            pending: None,
+            observed_at: String::new(),
+            source_started_at: None,
+            is_cancelled: Arc::new(|| false),
+            on_observed: None,
+            on_partial: Arc::new(|_| {}),
+            on_storage: Arc::new(move |s| seen.lock().push(s)),
+        });
+        for prefix in ["Bad", "Good", "Good"] {
+            assert!(
+                with_context(ctx.clone(), save_torrents(&engine, rows(prefix)))
+                    .await
+                    .is_err()
+            );
+        }
+        let reports = stats.lock().clone();
+        assert_eq!(reports[0].failed, 2);
+        assert_eq!((reports[1].failed, reports[1].inserted), (1, 1));
+        assert_eq!((reports[2].failed, reports[2].known), (1, 1));
+        assert_eq!(
+            engine
+                .db
+                .all("SELECT id FROM torrents", vec![])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        fixture::close(engine).await;
+    }
 }

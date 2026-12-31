@@ -1,7 +1,7 @@
 use super::super::{
     evidence,
     grammar::{cap, rx, test},
-    lexical::{cjk, episode_marker, episode_only, phrase, query_tokens, scene, wrappers},
+    lexical::{episode_marker, phrase, query_tokens, scene, wrappers},
     normalize_words,
     policy::{strings, wanted},
     text,
@@ -411,32 +411,80 @@ pub(super) fn recovery_title(title: &str, opts: &Value) -> bool {
         return true;
     }
 
-    if !names.is_empty()
-        || !cjk(title_name).is_empty()
-        || cjk(opts["translation"]["translated"].as_str().unwrap_or("")).is_empty()
-    {
+    // Matching year or episode metadata alone never establishes title identity.
+    false
+}
+
+pub(super) fn shortened_article(title: &str, opts: &Value) -> bool {
+    let Some(short) = opts["_shortenedArticle"].as_str() else {
         return false;
-    }
-    if requested.len() < 2
-        || requested
-            .iter()
-            .any(|s| s.chars().count() >= 3 && release.contains(s))
-    {
-        return false;
-    }
-    let alternate = release
+    };
+    let words = normalize_words(title);
+    words.iter().any(|word| word == short)
+        && !phrase(
+            &words,
+            &query_tokens(&text(&evidence::identity(opts)["title"])),
+        )
+}
+
+// "Her Secret" and "Get It" are different titles even when their year agrees.
+// Only apply this guard on the speculative recovery path. A verified alternate
+// name or a bilingual match already has a stronger path through diagnose().
+pub(super) fn ambiguous_fragment(title: &str, opts: &Value) -> bool {
+    let pick = evidence::identity(opts);
+    let words = normalize_words(&wrappers(title));
+    let Some(at) = words
         .iter()
-        .filter(|w| w.len() >= 3 && w.bytes().all(|b| b.is_ascii_alphabetic()) && !scene(w))
-        .take(2)
-        .count()
-        == 2;
-    if !alternate {
+        .position(|s| matches!(s.parse::<u16>(), Ok(1900..=2099)))
+    else {
+        return false;
+    };
+    let tokens = &words[..at];
+    let name = query_tokens(&text(&pick["title"]));
+    let shortened = shortened_article(title, opts);
+    let key = if shortened {
+        opts["_shortenedArticle"].as_str().unwrap()
+    } else if name.len() == 1 {
+        &name[0]
+    } else {
+        return false;
+    };
+    if !key.is_ascii() || !tokens.iter().any(|s| s == key) {
         return false;
     }
-    if pick["mediaType"] == "movie" {
-        return with_year;
+    if pick["mediaType"] == "tv" {
+        if evidence::has_episodes(&Value::String(title.to_owned())) || wanted(opts) == words[at] {
+            return false;
+        }
+    } else if pick["mediaType"] != "movie" || (!shortened && key.len() > 3) {
+        return false;
     }
-    !episode_only(title, &requested) && (episode || test(r"\s+-\s+\d{1,3}\s+[\[(]", title, false))
+    if tokens.iter().any(|s| {
+        !s.is_ascii()
+            || matches!(
+                s.as_str(),
+                "aka"
+                    | "also"
+                    | "edition"
+                    | "version"
+                    | "presents"
+                    | "directors"
+                    | "extended"
+                    | "remastered"
+                    | "uncut"
+                    | "cut"
+            )
+    }) {
+        return false;
+    }
+    tokens.iter().any(|s| {
+        s != key
+            && !scene(s)
+            && !matches!(
+                s.as_str(),
+                "disney" | "pixar" | "marvel" | "dreamworks" | "netflix" | "imax"
+            )
+    })
 }
 
 pub(super) fn short_title_prefix(title: &str, opts: &Value) -> bool {

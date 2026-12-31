@@ -2,7 +2,9 @@ import Foundation
 
 @main
 struct PresentationTests {
-    @MainActor static func main() {
+    @MainActor static func main() async throws {
+        try await checkSharedWork()
+        try await checkPosters()
         precondition(DetailSwipePolicy.starts(CGPoint(x:12,y:-5)))
         precondition(!DetailSwipePolicy.starts(CGPoint(x:-20,y:0)))
         precondition(!DetailSwipePolicy.starts(CGPoint(x:6,y:19)))
@@ -11,7 +13,30 @@ struct PresentationTests {
         precondition(!DetailSwipePolicy.completes(CGPoint(x:15,y:1),velocity:700,width:390))
         precondition(!DetailSwipePolicy.completes(CGPoint(x:120,y:8),velocity:-250,width:390))
         precondition(!DetailSwipePolicy.completes(CGPoint(x:100,y:170),velocity:500,width:390))
+        let travel = BrowseTravel()
+        precondition(travel.visibility(from:0,to:120,compact:false,layoutChanged:false) == nil)
+        travel.scrolling = true
+        precondition(travel.visibility(from:0,to:32,compact:false,layoutChanged:false) == nil)
+        precondition(travel.visibility(from:32,to:40,compact:false,layoutChanged:false) == true)
+        precondition(travel.visibility(from:40,to:0,compact:true,layoutChanged:true) == nil)
+        precondition(travel.visibility(from:40,to:33,compact:true,layoutChanged:false) == nil)
+        precondition(travel.visibility(from:33,to:26,compact:true,layoutChanged:false) == false)
+        precondition(travel.visibility(from:26,to:0,compact:true,layoutChanged:false) == false)
         checkDetailRendering()
+        let base:Object = ["session":"one","operationId":"save","success":true]
+        func receipt(_ changes:Object) -> CloudReceipt {
+            CloudReceipt(base.merging(changes) { _,new in new },session:"one",operation:"save")
+        }
+        precondition(receipt([:]) == .confirmed)
+        precondition(receipt(["duplicate":true]) == .duplicate)
+        precondition(receipt(["duplicate":1]) == .unknown)
+        precondition(receipt(["pending":true]) == .pending)
+        precondition(receipt(["uncertain":true]) == .unknown)
+        precondition(receipt(["success":false]) == .rejected)
+        precondition(receipt(["success":1]) == .unknown)
+        precondition(receipt(["session":"two"]) == .unknown)
+        precondition(receipt(["operationId":"other"]) == .unknown)
+        precondition(CloudReceipt(["success":true],session:"one") == .unknown)
         precondition(CloudControls().capacity == .checking)
         precondition(CloudCapacity(nil) == .unavailable)
         for (remaining,total) in [(20,10),(-1,10),(0,0)] {
@@ -46,6 +71,11 @@ struct PresentationTests {
         precondition(TitleSearchPhase(active:true,term:"",displayedTerm:"Sh") == .blank)
         precondition(TitleSearchPhase(active:false,term:"",displayedTerm:"Sh") == .home)
 
+        precondition(MiniAccount.canReplace(submitted:true,authenticated:true,newSession:true,cancelled:false))
+        precondition(!MiniAccount.canReplace(submitted:false,authenticated:true,newSession:true,cancelled:false))
+        precondition(!MiniAccount.canReplace(submitted:true,authenticated:true,newSession:false,cancelled:false))
+        precondition(!MiniAccount.canReplace(submitted:true,authenticated:true,newSession:true,cancelled:true))
+        precondition(SourceKey(id:"tv:1",name:"Test",sources:["AList"],privateVersion:1) != SourceKey(id:"tv:1",name:"Test",sources:["AList"],privateVersion:2))
         let legacy = Data(#"{"version":1,"sources":{"mini4k":{"username":" test ","password":" sample "},"other":{"value":"keep"}}}"#.utf8)
         precondition(MiniAccount.migrate(legacy) { _ in false } == nil)
         let cleaned = MiniAccount.migrate(legacy) { $0 == MiniAccount(user:"test",password:" sample ") }
@@ -79,7 +109,13 @@ struct PresentationTests {
         b.extend()
         a.collapse()
         precondition(a.limit == 10 && b.limit == 20)
-        let shows = ReleaseGroups([["title":"Example.S03E02"],["title":"Example.S02E07"],["title":"Example.S2026"]],seasonLimit:2)
+        let shows = ReleaseGroups([["title":"Example.S03E02","less_certain":true,"uncertainty_reason":"season_outside_known_range"],
+                                    ["title":"Example.S02E07"],["title":"Example.S2026"]])
+        precondition(shows.recommended.map(\.name) == ["Example.S02E07","Example.S2026"])
+        precondition(shows.uncertain.first?.uncertainty.contains("Season") == true)
+        let known = SourceKey(id:"tv:1",name:"Example",sources:["A"],seasonCount:2)
+        precondition(known != SourceKey(id:"tv:1",name:"Example",sources:["A"],seasonCount:3))
+        precondition(known != SourceKey(id:"tv:1",name:"Example",sources:["A"]))
         precondition(shows.uncertain.map(\.name) == ["Example.S03E02"])
         precondition(SourceState(["status":"completed"]) == .complete)
         precondition(SourceState(["status":"completed","coverage":["partial":true]]) == .partial)
@@ -100,11 +136,57 @@ struct PresentationTests {
         let outage = SourceReport(["status":"failed","error":"BitSearch unavailable: neither its API nor its website answered in time."])
         precondition(outage.state == .timedOut && outage.detail.contains("BitSearch"))
         precondition(SourceReport(["status":"completed","found":5,"coverage":["partial":true,"reason":"timeout"]]).state == .partial)
+        let partialListing = SourceReport(["status":"completed","found":5,
+            "coverage":["partial":true,"pagesFetched":1,"pagesRequested":2,
+                        "failedPages":[["page":2,"message":"Website returned HTTP 503"]]]])
+        precondition(partialListing.state == .partial && partialListing.detail.contains("1 of 2 pages"))
         precondition(SourceReport(["status":"failed","error":"getaddrinfo ENOTFOUND secret"]).detail.contains("DNS"))
         precondition(SourceReport(["status":"failed","error":"AList authentication failed on the direct route TLS connection failed"]).detail.contains("port"))
         precondition(SourceReport(["status":"failed","error":"Site verification required"]).detail.contains("verification"))
         var snapshot = SourceSnapshot(groups:groups)
         let progressSources = ["A","B","C"]
+        let firstWindow:Object = ["version":"one","recommended":["items":[["id":"1","source":"A"]],"next":"one.0.1","total":2],
+                                  "uncertain":["items":[["id":"3","source":"B"]],"total":1]]
+        var window = ReleaseGroups(window:firstWindow,query:[:])
+        precondition(window.next[.recommended] == "one.0.1" && window.next[.uncertain] == nil && window.total == 3)
+        window.append(["version":"other","recommended":["items":[["id":"4"]]]],to:.recommended)
+        precondition(!window.ids.contains("4"))
+        window.append(["version":"one","recommended":["items":[["id":"2","source":"C"]],"total":2]],to:.recommended)
+        precondition(window.ids == Set(["1","2","3"]) && window.next.isEmpty)
+        var replacement = ReleaseGroups(window:["version":"new","recommended":["total":2,"items":[
+            ["id":"a","title":"Current","size_bytes":90]]]],query:[:])
+        replacement.includePrevious(ReleaseGroups([
+            ["id":"b","title":"Prior","size_bytes":20,"less_certain":true],
+            ["id":"c","title":"Other","size_bytes":10],
+            ["id":"old","title":"Duplicate","magnet_link":"same","size_bytes":25]
+        ]))
+        replacement.append(["version":"new","recommended":["total":3,"items":[
+            ["id":"b","title":"Corrected","size_bytes":50],
+            ["id":"d","title":"Combined","magnet_link":"same","size_bytes":45]]]],to:.recommended)
+        precondition(replacement.uncertain.isEmpty && replacement.recommended.map(\.id) == ["a","b","d","c"])
+        precondition(replacement.recommended[1].name == "Corrected")
+
+        var retry = SourceSnapshot(groups:window)
+        var receipts = CloudReceipts()
+        receipts.activate(.yun,session:"old")
+        receipts.record(Release(["id":"2","source":"C"]),for:known,provider:.yun,session:"old")
+        retry.refresh()
+        retry.updateReports(["A":["status":"completed","found":0], "B":["status":"failed"],
+                             "C":["status":"timed_out","storageFailed":1]],retry:nil)
+        let retired = retry.emptySources
+        retry.groups.removeSources(retired)
+        precondition(retry.groups.ids == Set(["2","3"]) && receipts.ids(for:known) == ["2"])
+        precondition(!retry.isFresh(at:retry.updated.addingTimeInterval(301)))
+        precondition(receipts.ids(for:SourceKey(id:"tv:1",name:"Example",sources:["B"],seasonCount:3)) == ["2"])
+        receipts.activate(.yun,session:"new")
+        receipts.record(Release(["id":"2","source":"C"]),for:known,provider:.yun,session:"old")
+        precondition(receipts.ids(for:known).isEmpty && receipts.session(for:.yun) == "new")
+        receipts.activate(.guangya,session:"")
+        receipts.record(Release(["id":"2","source":"C"]),for:known,provider:.guangya,session:"old")
+        precondition(receipts.session(for:.guangya) == nil && receipts.ids(for:known).isEmpty)
+        precondition(retry.status["C"]?.storageFailure == true && retry.status["C"]?.detail.contains("stored") == true)
+        retry.removePrivateResults()
+        precondition(retry.groups.version.isEmpty)
         precondition(snapshot.finishedSources(in:progressSources).isEmpty)
         precondition(!snapshot.canShowCompletion(for:[]))
         snapshot.updateReports([
@@ -142,9 +224,15 @@ struct PresentationTests {
         let key = SourceKey(id:"movie:1",name:"Example",sources:["A","B"])
         var cache = [key:SourceSnapshot(groups:groups)]
         cache[key]?.recommendedPage.extend()
-        cache[key]?.savedIDs.insert("1")
+        receipts.record(Release(["id":"1","source":"A"]),for:key,provider:.yun,session:"new")
+        receipts.activate(.guangya,session:"current")
+        receipts.record(Release(["id":"3","source":"AList"]),for:key,provider:.guangya,session:"current")
+        precondition(receipts.ids(for:key) == Set(["1","3"]))
+        receipts.invalidatePrivateResults()
         let reopened = cache[SourceKey(id:"movie:1",name:"Example",sources:["B","A"])]
-        precondition(reopened?.savedIDs == Set(["1"]))
+        precondition(receipts.ids(for:key) == Set(["1"]))
+        precondition(receipts.ids(for:known).isEmpty)
+        precondition(reopened?.isFresh(at:Date().addingTimeInterval(301)) == true)
         precondition(reopened?.recommendedPage.limit == 20 && reopened?.groups.recommended.count == 13)
         precondition(cache[SourceKey(id:"tv:1",name:"Example",sources:["A","B"])] == nil)
         precondition(cache[SourceKey(id:"movie:1",name:"Example",sources:["A"])] == nil)
@@ -200,6 +288,11 @@ struct PresentationTests {
         let series = CloudGroup.collect(files)
         precondition(series.count == 1 && series[0].files.count == 2)
         precondition(series[0].bytes == ByteCountFormatter.string(fromByteCount:2000,countStyle:.file))
+        files[1].size = nil
+        precondition(series[0].bytesForDisplay(expanded:false) == "Expand for total size")
+        precondition(series[0].bytesForDisplay(expanded:true) == "Calculating size…")
+        files[1].size = Int64.max
+        precondition(series[0].bytes == "Size unavailable")
         func cloud(_ file:String, id:String, media:String? = nil, tmdb:String? = nil) -> CloudFile {
             let data:Object = ["name":file,"id":id,"isFolder":true,"totalSize":1000]
             let item = CloudFile(data,provider:.guangya,listing:listing,art:[:])
@@ -222,6 +315,13 @@ struct PresentationTests {
         precondition(CloudPart("Example.S01-S03.1080p")?.label == "Seasons 1–3")
         precondition(CloudPart("Example.S01E02-E04")?.label == "S01E02–E04")
         precondition(CloudPart("Example.S02.2160p")?.label == "Season 2")
+        precondition(CloudPart("示例第十一季第十二集")?.label == "S11E12")
+        precondition(CloudPart("示例第二十一至三十季")?.label == "Seasons 21–30")
+        precondition(CloudPart("示例第一百零二季")?.label == "Season 102")
+        precondition(CloudPart("示例第２２季")?.season == 22)
+        precondition(CloudPart("示例第十十季") == nil && CloudPart("示例第2026季") == nil)
+        precondition(CloudRelease("示例【第一百零二季】.1080p").part?.season == 102)
+        precondition(CloudRelease("示例【第十一季第三集】.1080p").part?.label == "S11E03")
         let film = cloud("Example.S01",id:"film",media:"movie",tmdb:"42")
         let remakeShow = cloud("Example.S01",id:"other",media:"tv",tmdb:"43")
         precondition(CloudGroup.collect([film,s1,remakeShow,s2]).count == 4)
@@ -230,4 +330,80 @@ struct PresentationTests {
         print("Cloud seasons, episode groups, cache migration and identity isolation passed.")
         print("Release grouping, pages, source states, cloud sizes, cached names and delete guards passed.")
     }
+}
+
+@MainActor private func checkSharedWork() async throws {
+    precondition(ArtworkSize.pixels(edge:72,scale:3) == 240)
+    precondition(ArtworkSize.pixels(edge:300,scale:3) >= 900)
+    let permits = WorkQueue(limit:1)
+    let held = await permits.acquire()
+    precondition(held)
+    var order = [Int]()
+    var tasks = [Task<Void,Never>]()
+    let deadline = ContinuousClock.now + .seconds(10)
+    for n in 1...3 {
+        tasks.append(Task { @MainActor in
+            guard await permits.acquire() else { return }
+            defer { permits.release() }
+            if !Task.isCancelled { order.append(n) }
+        })
+        while permits.waitingCount < n {
+            precondition(ContinuousClock.now < deadline)
+            await Task.yield()
+        }
+    }
+    tasks[1].cancel()
+    await tasks[1].value
+    permits.release()
+    for task in tasks { await task.value }
+    precondition(order == [1,3])
+
+    let shared = SharedLoads<Int,Int>()
+    let gate = AsyncStream<Int>.makeStream()
+    let first = Task { try await shared.value(for:1) {
+        for await value in gate.stream { return value }
+        throw CancellationError()
+    } }
+    while await shared.count(for:1) != 1 {
+        precondition(ContinuousClock.now < deadline)
+        await Task.yield()
+    }
+    let second = Task { try await shared.value(for:1) { fatalError("Duplicate download") } }
+    while await shared.count(for:1) != 2 {
+        precondition(ContinuousClock.now < deadline)
+        await Task.yield()
+    }
+    first.cancel()
+    do { _ = try await first.value; fatalError("Cancelled subscriber completed") }
+    catch is CancellationError {}
+    gate.continuation.yield(42)
+    gate.continuation.finish()
+    let response = try await second.value
+    precondition(response == 42)
+    let fresh = try await shared.value(for:1) { 88 }
+    precondition(fresh == 88)
+}
+
+private func checkPosters() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
+    defer { try? FileManager.default.removeItem(at:root) }
+    let old = root.appendingPathComponent("automatic.json")
+    let chosen = root.appendingPathComponent("chosen.json")
+    let art = CloudArt(title:"Chosen",poster:"/a.jpg",saved:.distantPast,selected:true)
+    let automatic = CloudArt(title:"Other",poster:"/b.jpg")
+    var prior = ["accountOne":art]
+    for i in 1...1501 { prior[String(i)] = automatic }
+    try JSONEncoder().encode(prior).write(to:old)
+    let cache = CloudArtCache(cache:old,choices:chosen)
+    let migrated = await cache.snapshot()
+    precondition(migrated["accountOne"]?.poster == art.poster)
+    try await cache.choose(art,for:["accountTwo"])
+    try FileManager.default.removeItem(at:old)
+    let restored = CloudArtCache(cache:old,choices:chosen)
+    let after = await restored.snapshot()
+    precondition(after.count == 2 && after["accountTwo"]?.poster == art.poster)
+    try await restored.choose(nil,for:["accountOne"])
+    let remaining = await CloudArtCache(cache:old,choices:chosen).snapshot()
+    precondition(remaining.count == 1 && remaining["accountTwo"]?.title == "Chosen")
 }

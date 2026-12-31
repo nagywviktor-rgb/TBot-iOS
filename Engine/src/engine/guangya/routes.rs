@@ -1,4 +1,4 @@
-use super::{guangya, now_ms, Fail, Guangya, DOWNLOADS_FOLDER};
+use super::{guangya, now_ms, Bound, Fail, Guangya, DOWNLOADS_FOLDER};
 use crate::engine::Shared;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -108,7 +108,15 @@ pub async fn handle(g: Arc<Guangya>, route: Route, uri: &Uri, raw: Bytes) -> (u1
         }
     };
     let query = parse_query(uri);
+    let g = g.bind();
     let session = g.session();
+    if matches!(
+        route,
+        Route::OfflineAdd | Route::Delete | Route::OfflineRemove | Route::OfflineCancel
+    ) && (session.is_none() || body["cloudSession"].as_str() != session.as_deref())
+    {
+        return error(409, "Refresh Cloud before changing this account.");
+    }
 
     if let Some(supplied) = body
         .get("cloudSession")
@@ -139,28 +147,30 @@ pub async fn handle(g: Arc<Guangya>, route: Route, uri: &Uri, raw: Bytes) -> (u1
             "115 share links can only be saved to 115 Cloud. Switch Cloud to 115 to save this one.",
         ),
         Route::SignOut => {
-            g.sign_out();
+            if let Err(e) = g.sign_out() {
+                return fail(e);
+            }
             (200, json!({ "ok": true }))
         }
     };
 
-    if !matches!(route, Route::QrToken | Route::QrStatus | Route::SignOut) {
-        let now = g.session();
-        if session.is_some() && now != session {
-            return (
-                409,
-                json!({ "error": "Cloud account changed. Refresh Cloud.", "session": now }),
-            );
+    if !matches!(route, Route::QrStatus | Route::SignOut) {
+        if let Err(e) = g.check() {
+            return if status == 401 {
+                (status, out)
+            } else {
+                fail(e)
+            };
         }
-        if let (Some(session), Some(obj)) = (now, out.as_object_mut()) {
-            obj.entry("session").or_insert(json!(session));
-            obj.insert("account".into(), json!(session));
+        if let (Some(session), Some(obj)) = (session, out.as_object_mut()) {
+            obj.insert("session".into(), json!(session));
+            obj.insert("account".into(), json!(g.current_account()));
         }
     }
     (status, out)
 }
 
-async fn assets(g: &Guangya, max_age_ms: i64) -> Result<Value, Fail> {
+async fn assets(g: &Bound<'_>, max_age_ms: i64) -> Result<Value, Fail> {
     let _guard = g.assets_request.lock().await;
     let account = g
         .current_account()
@@ -176,7 +186,7 @@ async fn assets(g: &Guangya, max_age_ms: i64) -> Result<Value, Fail> {
     Ok(data)
 }
 
-async fn auth_status(g: &Guangya) -> (u16, Value) {
+async fn auth_status(g: &Bound<'_>) -> (u16, Value) {
     if g.token().is_none() {
         return (
             200,
@@ -213,20 +223,24 @@ pub fn parse_storage(data: &Value) -> Result<Value, Fail> {
     )
 }
 
-async fn storage(g: &Guangya) -> Result<(u16, Value), Fail> {
+async fn storage(g: &Bound<'_>) -> Result<(u16, Value), Fail> {
     let data = assets(g, 30000).await?;
     Ok((200, json!({ "ok": true, "storage": parse_storage(&data)? })))
 }
 
-async fn qr_token(g: &Guangya) -> Result<(u16, Value), Fail> {
-    let (url, attempt) = g.device_code().await?;
+async fn qr_token(g: &Bound<'_>) -> Result<(u16, Value), Fail> {
     let uid = super::random_hex(12);
+    *g.qr.lock() = Some((uid.clone(), None));
+    let (url, attempt) = g.device_code().await?;
     let time = attempt.expires_at;
     {
+        let _slot = g.checked()?;
         let mut qr = g.qr.lock();
-        let now = now_ms();
-        qr.retain(|_, a| a.expires_at > now);
-        qr.insert(uid.clone(), attempt);
+        let (_, pending) = qr
+            .as_mut()
+            .filter(|(key, _)| key == &uid)
+            .ok_or_else(|| Fail::new(409, "A newer sign-in code was requested."))?;
+        *pending = Some(attempt);
     }
     Ok((
         200,
@@ -234,15 +248,19 @@ async fn qr_token(g: &Guangya) -> Result<(u16, Value), Fail> {
     ))
 }
 
-async fn qr_status(g: &Guangya, q: &HashMap<String, String>) -> Result<(u16, Value), Fail> {
+async fn qr_status(g: &Bound<'_>, q: &HashMap<String, String>) -> Result<(u16, Value), Fail> {
     let uid = q.get("uid").cloned().unwrap_or_default();
     let attempt = {
         let mut qr = g.qr.lock();
         let now = now_ms();
-        match qr.get_mut(&uid) {
+        match qr
+            .as_mut()
+            .filter(|(key, _)| key == &uid)
+            .and_then(|(_, a)| a.as_mut())
+        {
             None => return Ok((200, json!({ "ok": true, "status": -1 }))),
             Some(a) if a.expires_at <= now => {
-                qr.remove(&uid);
+                *qr = None;
                 return Ok((200, json!({ "ok": true, "status": -1 })));
             }
 
@@ -258,19 +276,24 @@ async fn qr_status(g: &Guangya, q: &HashMap<String, String>) -> Result<(u16, Val
     match g.poll_device(&attempt.device_code).await {
         Ok(None) => Ok((200, json!({ "ok": true, "status": 0 }))),
         Ok(Some(token)) => {
-            g.qr.lock().remove(&uid);
-            g.accept(token)?;
+            let session = g.accept_qr(&uid, token)?;
             Ok((
                 200,
-                json!({ "ok": true, "status": 2, "authenticated": true, "session": g.session() }),
+                json!({ "ok": true, "status": 2, "authenticated": true, "session": session }),
             ))
         }
         Err(e) if e.status == 410 => {
-            g.qr.lock().remove(&uid);
+            let mut qr = g.qr.lock();
+            if qr.as_ref().is_some_and(|(key, _)| key == &uid) {
+                *qr = None;
+            }
             Ok((200, json!({ "ok": true, "status": -1 })))
         }
         Err(e) if e.status == 403 => {
-            g.qr.lock().remove(&uid);
+            let mut qr = g.qr.lock();
+            if qr.as_ref().is_some_and(|(key, _)| key == &uid) {
+                *qr = None;
+            }
             Ok((
                 200,
                 json!({ "ok": true, "status": -2, "msg": "Sign-in was declined. Request a new code." }),
@@ -299,37 +322,104 @@ fn safe_id(v: Option<&Value>) -> Result<String, Fail> {
     }
 }
 
-async fn list_folder(g: &Guangya, parent: &str, max_pages: usize) -> Result<Vec<Value>, Fail> {
-    let mut rows = Vec::new();
-    for page in 0..max_pages {
-        let answer = g.call("/userres/v1/file/get_file_list", json!({ "parentId": parent, "page": page, "pageSize": 100, "orderBy": 3, "sortType": 1 }), 20000).await?;
-        let list = match answer["data"]["list"].as_array() {
-            Some(list) => list.clone(),
-            None if answer["data"]["total"].as_u64() == Some(0) => Vec::new(),
-            None => {
-                return Err(Fail::temporary(
-                    502,
-                    "Guangyapan returned an incomplete file list. Try again shortly.",
-                ))
-            }
-        };
-        let total = as_bytes(&answer["data"]["total"]).unwrap_or(0) as usize;
-        let count = list.len();
-        rows.extend(list);
-        if count < 100 || (total > 0 && rows.len() >= total) {
-            return Ok(rows);
-        }
-    }
-    Ok(rows)
+#[derive(Default)]
+struct Listing {
+    rows: Vec<Value>,
+    ids: HashSet<String>,
+    total: Option<usize>,
+    complete: bool,
 }
 
-async fn downloads_folder(g: &Guangya) -> Result<String, Fail> {
+fn incomplete() -> Fail {
+    Fail::temporary(
+        502,
+        "Guangyapan returned an incomplete listing. Refresh Cloud and try again.",
+    )
+}
+
+fn total_count(data: &Value) -> Result<Option<usize>, Fail> {
+    match data.get("total") {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(incomplete),
+    }
+}
+
+impl Listing {
+    fn require_complete(&self) -> Result<&[Value], Fail> {
+        if self.complete {
+            Ok(&self.rows)
+        } else {
+            Err(incomplete())
+        }
+    }
+
+    // Only advertise a complete snapshot when the server and the rows agree.
+    fn page(&mut self, data: &Value, parent: &str) -> Result<bool, Fail> {
+        let total = total_count(data)?;
+        if !self.rows.is_empty() && self.total != total {
+            return Err(incomplete());
+        }
+        self.total = total;
+        let more = data
+            .get("hasMore")
+            .map(|v| v.as_bool().ok_or_else(incomplete))
+            .transpose()?;
+        let rows = match data.get("list") {
+            Some(Value::Array(list)) if list.len() <= 100 => list.as_slice(),
+            None | Some(Value::Null) if total == Some(0) => &[],
+            _ => return Err(incomplete()),
+        };
+        for row in rows {
+            let id = safe_id(row.get("fileId")).map_err(|_| incomplete())?;
+            if id == "0"
+                || !self.ids.insert(id)
+                || row["fileName"].as_str().is_none_or(|s| s.trim().is_empty())
+                || row["resType"].as_i64().is_none()
+                || row.get("parentId").is_some_and(|p| {
+                    id_text(p) != parent && !(parent.is_empty() && id_text(p) == "0")
+                })
+            {
+                return Err(incomplete());
+            }
+            self.rows.push(row.clone());
+        }
+        if total.is_some_and(|n| self.rows.len() > n) {
+            return Err(incomplete());
+        }
+        self.complete = match total {
+            Some(n) => n == self.rows.len() && more != Some(true),
+            None => more == Some(false),
+        };
+        Ok(!self.complete
+            && rows.len() == 100
+            && more != Some(false)
+            && total != Some(self.rows.len()))
+    }
+}
+
+async fn list_folder(g: &Bound<'_>, parent: &str, max_pages: usize) -> Result<Listing, Fail> {
+    let mut listing = Listing::default();
+    for page in 0..max_pages {
+        let answer = g.call("/userres/v1/file/get_file_list", json!({ "parentId": parent, "page": page, "pageSize": 100, "orderBy": 3, "sortType": 1 }), 20000).await?;
+        if !listing.page(&answer["data"], parent)? {
+            break;
+        }
+    }
+    Ok(listing)
+}
+
+async fn downloads_folder(g: &Bound<'_>) -> Result<String, Fail> {
     resolve_folder(g, true)
         .await?
         .ok_or_else(|| Fail::new(502, "Guangyapan did not create the downloads folder."))
 }
 
-async fn resolve_folder(g: &Guangya, create: bool) -> Result<Option<String>, Fail> {
+async fn resolve_folder(g: &Bound<'_>, create: bool) -> Result<Option<String>, Fail> {
     let account = g
         .current_account()
         .ok_or_else(|| Fail::new(401, "Sign in to Guangyapan."))?;
@@ -341,6 +431,7 @@ async fn resolve_folder(g: &Guangya, create: bool) -> Result<Option<String>, Fai
     }
     let root = list_folder(g, "", 20).await?;
     let found = root
+        .require_complete()?
         .iter()
         .find(|row| {
             row["resType"].as_i64() == Some(2) && row["fileName"].as_str() == Some(DOWNLOADS_FOLDER)
@@ -355,7 +446,7 @@ async fn resolve_folder(g: &Guangya, create: bool) -> Result<Option<String>, Fai
 }
 
 async fn ensure_folder(
-    g: &Guangya,
+    g: &Bound<'_>,
     found: Option<String>,
     create: bool,
 ) -> Result<Option<String>, Fail> {
@@ -370,7 +461,7 @@ async fn ensure_folder(
         )
         .await?;
     let id = id_text(&answer["data"]["fileId"]);
-    if id.is_empty() {
+    if !SAFE_ID.is_match(&id) || id == "0" {
         return Err(Fail::new(
             502,
             "Guangyapan did not create the downloads folder.",
@@ -416,7 +507,7 @@ pub fn file_row(row: &Value, parent: &str) -> Option<Value> {
     }))
 }
 
-async fn yun_list(g: &Guangya, q: &HashMap<String, String>) -> Result<(u16, Value), Fail> {
+async fn yun_list(g: &Bound<'_>, q: &HashMap<String, String>) -> Result<(u16, Value), Fail> {
     if g.token().is_none() {
         return Ok(error(401, "Sign in to Guangyapan to see your files."));
     }
@@ -433,12 +524,23 @@ async fn yun_list(g: &Guangya, q: &HashMap<String, String>) -> Result<(u16, Valu
     let empty = || {
         Ok((
             200,
-            json!({ "ok": true, "cid": "", "legacyCid": Value::Null, "primaryCount": 0, "legacyCount": 0, "items": [] }),
+            json!({ "ok": true, "complete":true, "cid": "", "legacyCid": Value::Null, "primaryCount": 0, "legacyCount": 0, "items": [] }),
         ))
     };
     let Some(mut folder) = resolve_folder(g, create).await? else {
         return empty();
     };
+    let posters =
+        if let (Some(engine), Some(owner)) = (g.service.engine.upgrade(), g.current_account()) {
+            let cache = crate::engine::cloud_posters::cache(&engine);
+            cache
+                .begin(&owner)
+                .await
+                .ok()
+                .map(|ticket| (cache, owner, ticket))
+        } else {
+            None
+        };
     let rows = match list_folder(g, &folder, 50).await {
         Ok(rows) => rows,
         Err(err) if was_cached && !err.temporary && !matches!(err.status, 401 | 429) => {
@@ -454,17 +556,65 @@ async fn yun_list(g: &Guangya, q: &HashMap<String, String>) -> Result<(u16, Valu
         }
         Err(err) => return Err(err),
     };
-    let items: Vec<Value> = rows
+    let mut items: Vec<Value> = rows
+        .rows
         .iter()
         .filter_map(|row| file_row(row, &folder))
         .collect();
+    let complete = rows.complete && items.len() == rows.rows.len();
+    if let Some((cache, owner, ticket)) = posters.filter(|_| complete) {
+        g.check()?;
+        {
+            let done = g.completed_files.lock();
+            for item in &mut items {
+                if let Some(hash) = item["id"].as_str().and_then(|id| done.get(id)) {
+                    item["hash"] = json!(hash);
+                }
+            }
+        }
+        if cache
+            .reconcile(
+                &owner,
+                ticket,
+                items.clone(),
+                vec![("downloads".into(), Some(folder.clone()))],
+            )
+            .await
+            == Ok(true)
+        {
+            let pending: HashSet<_> = cache
+                .pending(&owner)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.hash)
+                .collect();
+            for item in &items {
+                let Some(hash) = item["hash"].as_str().filter(|h| pending.contains(*h)) else {
+                    continue;
+                };
+                g.check()?;
+                let _ = cache
+                    .bind(
+                        &owner,
+                        ticket,
+                        &format!("gy-{hash}"),
+                        item["id"].as_str().unwrap_or_default(),
+                        item["name"].as_str().unwrap_or_default(),
+                        &folder,
+                    )
+                    .await;
+            }
+        }
+        g.check()?;
+    }
     Ok((
         200,
-        json!({ "ok": true, "cid": folder, "legacyCid": Value::Null, "primaryCount": items.len(), "legacyCount": 0, "items": items }),
+        json!({ "ok": true, "complete": complete, "cid": folder, "legacyCid": Value::Null, "primaryCount": items.len(), "legacyCount": 0, "items": items }),
     ))
 }
 
-async fn folder_size(g: &Guangya, q: &HashMap<String, String>) -> Result<(u16, Value), Fail> {
+async fn folder_size(g: &Bound<'_>, q: &HashMap<String, String>) -> Result<(u16, Value), Fail> {
     let id = safe_id(q.get("cid").map(|s| Value::String(s.clone())).as_ref())?;
     let answer = g
         .call(
@@ -478,8 +628,47 @@ async fn folder_size(g: &Guangya, q: &HashMap<String, String>) -> Result<(u16, V
     Ok((200, json!({ "ok": true, "size": size })))
 }
 
-async fn delete(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
+fn delete_target(body: &Value) -> Result<(String, String), Fail> {
     let id = safe_id(body.get("id"))?;
+    let parent = safe_id(body.get("parentCid"))?;
+    if body["confirmed"] != true || id == parent || id == "0" || parent == "0" {
+        return Err(Fail::new(400, "Confirm a file in your downloads folder."));
+    }
+    Ok((id, parent))
+}
+
+fn deletion_result(state: &Value) -> Result<Option<Value>, Fail> {
+    match state["data"]["status"].as_i64() {
+        Some(2) => Ok(Some(
+            json!({ "success": true, "message": "Moved to Guangyapan Recycle Bin", "recycledHashes": Value::Null }),
+        )),
+        Some(3) => Err(Fail::new(
+            502,
+            "Guangyapan could not move this item to the Recycle Bin.",
+        )),
+        _ => Ok(None),
+    }
+}
+
+async fn delete(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> {
+    let (id, parent) = delete_target(body)?;
+    let _write = g.writes.lock().await;
+    g.check()?;
+    *g.folder.lock().await = None;
+    if resolve_folder(g, false).await?.as_ref() != Some(&parent) {
+        return Err(Fail::new(
+            409,
+            "The downloads folder changed. Refresh Cloud.",
+        ));
+    }
+    let listing = list_folder(g, &parent, 50).await?;
+    listing.require_complete()?;
+    if !listing.ids.contains(&id) {
+        return Err(Fail::new(
+            409,
+            "This file is no longer in the downloads folder. Refresh Cloud.",
+        ));
+    }
     let answer = g
         .call(
             "/userres/v1/file/delete_file",
@@ -487,12 +676,11 @@ async fn delete(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
             20000,
         )
         .await?;
-
     let job = id_text(&answer["data"]["taskId"]);
-    if !job.is_empty() {
+    if SAFE_ID.is_match(&job) && job != "0" {
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-            match g
+            let state = match g
                 .call(
                     "/userres/v1/get_task_status",
                     json!({ "taskId": job }),
@@ -500,38 +688,32 @@ async fn delete(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
                 )
                 .await
             {
-                Ok(state) => match state["data"]["status"].as_i64() {
-                    Some(2) => break,
-                    Some(3) => {
-                        let detail = state["data"]["detail"]["msg"].as_str().unwrap_or("unknown");
-                        return Ok(error(
-                            502,
-                            &format!("Guangyapan did not move it to the Recycle Bin ({detail})."),
-                        ));
-                    }
-                    _ => {}
-                },
+                Ok(state) => state,
+                Err(e) if matches!(e.status, 401 | 409) => return Err(e),
                 Err(_) => break,
+            };
+            if state["data"]
+                .get("taskId")
+                .is_some_and(|v| id_text(v) != job)
+            {
+                break;
+            }
+            if let Some(receipt) = deletion_result(&state)? {
+                return Ok((200, receipt));
             }
         }
     }
     Ok((
-        200,
-        json!({ "success": true, "message": "Moved to Guangyapan Recycle Bin", "recycledHashes": Value::Null }),
+        202,
+        json!({"success":false,"pending":true,"message":"Deletion is unconfirmed. Refresh Cloud to check before trying again."}),
     ))
 }
 
-static BTIH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)btih:([a-z0-9]{32,40})").unwrap());
-
-pub fn task_hash(g: Option<&Guangya>, task: &Value) -> String {
+fn task_hash(g: Option<&Bound<'_>>, task: &Value) -> String {
     for key in ["res", "url", "resUrl", "originUrl", "sourceUrl", "link"] {
         if let Some(text) = task[key].as_str() {
-            if let Some(m) = BTIH.captures(text) {
-                if let Some(hash) = crate::engine::cloud::api::normalize_offline_hash(Some(&json!(
-                    m[1].to_string()
-                ))) {
-                    return hash;
-                }
+            if let Some(hash) = crate::engine::search::crawl_utils::magnet_btih(text) {
+                return hash;
             }
             if let Some(hash) = crate::engine::cloud::api::ed2k_identity(text) {
                 return hash;
@@ -572,10 +754,13 @@ fn percent(task: &Value) -> f64 {
     }
 }
 
-async fn list_tasks(g: &Guangya, states: &[i64], page_ms: u64) -> Result<Vec<Value>, Fail> {
+async fn list_tasks(g: &Bound<'_>, states: &[i64], page_ms: u64) -> Result<Vec<Value>, Fail> {
     let mut out = Vec::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..5 {
+    let mut seen = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut total = None;
+    for page in 0..5 {
         let mut body = json!({ "pageSize": 100, "status": states });
         if let Some(c) = &cursor {
             body["cursor"] = json!(c);
@@ -583,29 +768,55 @@ async fn list_tasks(g: &Guangya, states: &[i64], page_ms: u64) -> Result<Vec<Val
         let answer = g
             .call("/cloudcollection/v1/list_task", body, page_ms)
             .await?;
-        out.extend(
-            answer["data"]["list"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-        );
-        let next = answer["data"]["cursor"]
-            .as_str()
-            .filter(|c| !c.is_empty())
-            .map(str::to_string);
-        if answer["data"]["hasMore"].as_bool() != Some(true) || next.is_none() || next == cursor {
-            break;
+        let data = &answer["data"];
+        let next_total = total_count(data)?;
+        if page > 0 && total != next_total {
+            return Err(incomplete());
         }
-        cursor = next;
+        total = next_total;
+        let list = data["list"].as_array().ok_or_else(incomplete)?;
+        for t in list {
+            let id = id_text(&t["taskId"]);
+            if id.is_empty()
+                || !ids.insert(id)
+                || !t["status"].as_i64().is_some_and(|s| states.contains(&s))
+            {
+                return Err(incomplete());
+            }
+        }
+        out.extend(list.iter().cloned());
+        let more = data
+            .get("hasMore")
+            .map(|v| v.as_bool().ok_or_else(incomplete))
+            .transpose()?;
+        if more == Some(false) || (more.is_none() && total == Some(out.len())) {
+            return if total.is_none_or(|n| n == out.len()) {
+                Ok(out)
+            } else {
+                Err(incomplete())
+            };
+        }
+        if more != Some(true) || list.is_empty() || total.is_some_and(|n| out.len() >= n) {
+            return Err(incomplete());
+        }
+        let next = data["cursor"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(incomplete)?;
+        if !seen.insert(next.to_string()) {
+            return Err(incomplete());
+        }
+        cursor = Some(next.to_string());
     }
-    Ok(out)
+    Err(incomplete())
 }
 
-async fn all_tasks(g: &Guangya) -> Result<Vec<Value>, Fail> {
+async fn all_tasks(g: &Bound<'_>) -> Result<Vec<Value>, Fail> {
     tasks_with_budget(g, 20000).await
 }
 
-async fn tasks_with_budget(g: &Guangya, page_ms: u64) -> Result<Vec<Value>, Fail> {
+async fn tasks_with_budget(g: &Bound<'_>, page_ms: u64) -> Result<Vec<Value>, Fail> {
+    let observed = chrono::Utc::now().timestamp();
     let mut tasks = list_tasks(g, &ACTIVE_STATES, page_ms).await?;
     tasks.extend(list_tasks(g, &DONE_STATES, page_ms).await?);
 
@@ -615,14 +826,58 @@ async fn tasks_with_budget(g: &Guangya, page_ms: u64) -> Result<Vec<Value>, Fail
         .map(|t| (task_hash(Some(g), t), id_text(&t["taskId"])))
         .filter(|(h, id)| !h.is_empty() && !id.is_empty())
         .collect();
+    if let (Some(engine), Some(owner)) = (g.service.engine.upgrade(), g.current_account()) {
+        g.check()?;
+        // A task can move between pages during enumeration. Only bind an
+        // unambiguous completed file ID. Active observations always win.
+        let mut states = HashMap::new();
+        let mut finished = HashMap::new();
+        let mut by_hash = HashMap::new();
+        for task in &tasks {
+            let hash = task_hash(Some(g), task);
+            if hash.is_empty() {
+                continue;
+            }
+            let state = task["status"].as_i64();
+            *states.entry(hash.clone()).or_insert(true) &= matches!(state, Some(2 | 3 | 5));
+            if matches!(state, Some(2 | 5)) {
+                if let Ok(id) = safe_id(task.get("fileId")) {
+                    by_hash
+                        .entry(hash.clone())
+                        .and_modify(|v: &mut String| {
+                            if *v != id {
+                                v.clear()
+                            }
+                        })
+                        .or_insert(id.clone());
+                    finished
+                        .entry(id)
+                        .and_modify(|v: &mut String| {
+                            if *v != hash {
+                                v.clear()
+                            }
+                        })
+                        .or_insert(hash);
+                }
+            }
+        }
+        finished.retain(|id, h| states.get(h) == Some(&true) && by_hash.get(h) == Some(id));
+        *g.completed_files.lock() = finished;
+        let _ = crate::engine::cloud_posters::cache(&engine)
+            .reconcile_saves(&owner, states, observed)
+            .await;
+        g.check()?;
+    }
     let mut known = g.task_ids.lock();
+    let present: HashSet<_> = tasks.iter().map(|t| id_text(&t["taskId"])).collect();
+    known.retain(|_, id| present.contains(id));
     for (hash, id) in ids {
         known.insert(hash, id);
     }
     Ok(tasks)
 }
 
-fn find_task<'a>(g: &Guangya, tasks: &'a [Value], hash: &str) -> Option<&'a Value> {
+fn find_task<'a>(g: &Bound<'_>, tasks: &'a [Value], hash: &str) -> Option<&'a Value> {
     let known = g.task_ids.lock().get(hash).cloned();
     tasks
         .iter()
@@ -656,7 +911,7 @@ fn completed_task_present(task: &Value, folder_rows: &[Value]) -> bool {
         .any(|row| row["fileName"].as_str().map(str::trim) == Some(name))
 }
 
-async fn offline_add(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
+async fn offline_add(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> {
     let normalized =
         match crate::engine::cloud::api::normalize_magnet(body.get("magnet"), body.get("title")) {
             Ok(Ok(n)) => n,
@@ -671,71 +926,57 @@ async fn offline_add(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
     if g.token().is_none() {
         return Ok(error(401, "Sign in to Guangyapan before saving."));
     }
-    let operation = body
-        .get("operationId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(receipt) = operation
-        .as_ref()
-        .and_then(|op| g.operations.lock().get(op).cloned())
-    {
-        return Ok((200, receipt));
-    }
+    let operation = body["operationId"]
+        .as_str()
+        .filter(|s| SAFE_ID.is_match(s))
+        .ok_or_else(|| Fail::new(400, "A save operation ID is required."))?;
+    let _write = g.writes.lock().await;
+    g.check()?;
     let hash = normalized.hash.clone();
-
+    let unresolved = {
+        let mut ops = g.operations.lock();
+        if let Some(receipt) = ops.get(operation) {
+            if receipt["hash"] != hash {
+                return Err(Fail::new(
+                    409,
+                    "That save ID belongs to a different download.",
+                ));
+            }
+            if receipt["uncertain"] != true {
+                return Ok((200, receipt.clone()));
+            }
+        }
+        if ops.len() >= 1024 {
+            ops.retain(|_, r| r["uncertain"] == true);
+            if ops.len() >= 1024 {
+                return Err(Fail::new(409, "Check pending Cloud downloads first."));
+            }
+        }
+        ops.values()
+            .any(|r| r["hash"] == hash && r["uncertain"] == true)
+    };
+    let tasks = all_tasks(g).await?;
+    let existing = find_task(g, &tasks, &hash);
+    let uncertain = json!({"operationId":operation,"success":false,"uncertain":true,"hash":hash,
+        "error":"Guangyapan did not confirm the save. Check Cloud before trying again."});
+    if unresolved && existing.is_none() {
+        return Ok((200, uncertain));
+    }
+    let folder = if existing.is_some() {
+        resolve_folder(g, false).await?.ok_or_else(incomplete)?
+    } else {
+        downloads_folder(g).await?
+    };
     let release = body
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let identity = {
-        let (engine, body, release) = (g.engine.upgrade(), body.clone(), release.clone());
-        tokio::spawn(async move {
-            match engine {
-                Some(engine) => {
-                    crate::engine::cloud_posters::save_identity(&engine, &body, &release).await
-                }
-                None => None,
-            }
-        })
-    };
-    let was_cached = g.folder.lock().await.is_some();
-    let mut folder = downloads_folder(g).await?;
-
-    let mut existing = all_tasks(g)
-        .await
-        .ok()
-        .and_then(|tasks| find_task(g, &tasks, &hash).cloned());
-    if let Some(task) = existing.as_ref() {
+    if let Some(task) = existing {
         if DONE_STATES.contains(&task["status"].as_i64().unwrap_or(-1)) {
-            let folder_rows = match list_folder(g, &folder, 50).await {
-                Ok(rows) => Some(rows),
-                Err(err) if was_cached && !err.temporary && !matches!(err.status, 401 | 429) => {
-                    *g.folder.lock().await = None;
-                    if let Ok(fresh) = downloads_folder(g).await {
-                        if fresh != folder {
-                            folder = fresh;
-                            list_folder(g, &folder, 50).await.ok()
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                }
-                Err(_) => None,
-            };
-            if let Some(rows) = folder_rows {
-                if !completed_task_present(task, &rows) {
-                    let stale_id = id_text(&task["taskId"]);
-                    if !stale_id.is_empty() {
-                        stop_task(g, &stale_id).await?;
-                    }
-                    g.task_ids.lock().remove(&hash);
-                    g.progress.lock().remove(&hash);
-                    existing = None;
-                }
+            let listing = list_folder(g, &folder, 50).await?;
+            if !completed_task_present(task, listing.require_complete()?) {
+                return Err(Fail::new(409,"The completed task's file could not be confirmed. Check Cloud before saving again."));
             }
         }
     }
@@ -747,65 +988,57 @@ async fn offline_add(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
             json!({ "success": true, "duplicate": true, "hash": hash, "identity": Value::Null, "taskId": id_text(&task["taskId"]), "message": "Already in Guangyapan downloads" })
         }
     } else {
-        let mut answer = g
+        // Record ambiguity before dispatch, including cancellation between send and receipt.
+        g.operations
+            .lock()
+            .insert(operation.to_owned(), uncertain.clone());
+        let answer = match g
             .call(
                 "/cloudcollection/v1/create_task",
                 json!({ "url": normalized.magnet, "parentId": folder }),
                 30000,
             )
-            .await;
-        if let Err(ref e) = answer {
-            if was_cached && !matches!(e.status, 401 | 429 | 504) {
-                *g.folder.lock().await = None;
-                if let Ok(fresh) = downloads_folder(g).await {
-                    if fresh != folder {
-                        folder = fresh;
-                        answer = g
-                            .call(
-                                "/cloudcollection/v1/create_task",
-                                json!({ "url": normalized.magnet, "parentId": folder }),
-                                30000,
-                            )
-                            .await;
-                    }
-                }
+            .await
+        {
+            Ok(answer) => answer,
+            Err(e) if matches!(e.status, 401 | 429 | 409) => {
+                g.operations.lock().remove(operation);
+                return Err(e);
             }
-        }
-        let answer = match answer {
-            Ok(a) => a,
-            Err(e) if e.status == 401 || e.status == 429 => return Err(e),
-
-            Err(e) => {
-                return Ok((
-                    200,
-                    json!({ "success": false, "uncertain": e.status == 504, "hash": hash, "error": e.message }),
-                ))
-            }
+            Err(_) => return Ok((200, uncertain)),
         };
         let task_id = id_text(&answer["data"]["taskId"]);
-        if task_id.is_empty() {
-            return Ok((
-                200,
-                json!({ "success": false, "uncertain": true, "hash": hash, "error": "Guangyapan did not confirm the save. Check Cloud before trying again." }),
-            ));
+        if task_id.is_empty() || task_id == "0" {
+            return Ok((200, uncertain));
         }
         g.task_ids.lock().insert(hash.clone(), task_id.clone());
         json!({ "success": true, "duplicate": false, "hash": hash, "identity": Value::Null, "taskId": task_id, "message": "Saved to Guangyapan downloads" })
     };
     let mut receipt = receipt;
-    if receipt["success"] == json!(true) {
-        let identity = identity.await.ok().flatten();
-        if let (Some(engine), Some(account)) = (g.engine.upgrade(), g.session()) {
+    receipt["operationId"] = json!(operation);
+    g.check()?;
+    if receipt["success"] == true {
+        {
+            let mut ops = g.operations.lock();
+            ops.retain(|_, r| r["hash"] != hash || r["uncertain"] != true);
+            ops.insert(operation.to_owned(), receipt.clone());
+        }
+        if let (Some(engine), Some(account)) = (g.service.engine.upgrade(), g.current_account()) {
+            let identity =
+                crate::engine::cloud_posters::save_identity(&engine, body, &release).await;
+            g.check()?;
             let cache = crate::engine::cloud_posters::cache(&engine);
             if cache
                 .remember(
                     &account,
-                    &format!("gy-{hash}"),
-                    &hash,
-                    &folder,
-                    &release,
-                    vec![],
-                    identity.as_ref(),
+                    crate::engine::cloud_posters::SavedRelease {
+                        id: &format!("gy-{hash}"),
+                        hash: &hash,
+                        parent: &folder,
+                        name: &release,
+                        before_ids: vec![],
+                        identity: identity.as_ref(),
+                    },
                 )
                 .await
                 .is_err()
@@ -814,16 +1047,16 @@ async fn offline_add(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
                     "[Cloud posters] The saved search identity could not be retained locally.",
                 );
             }
+            receipt["identity"] = identity.unwrap_or(Value::Null);
+            g.operations
+                .lock()
+                .insert(operation.to_owned(), receipt.clone());
         }
-        receipt["identity"] = identity.unwrap_or(Value::Null);
-    }
-    if let Some(op) = operation {
-        g.operations.lock().insert(op, receipt.clone());
     }
     Ok((200, receipt))
 }
 
-async fn offline_downloads(g: &Guangya) -> Result<(u16, Value), Fail> {
+async fn offline_downloads(g: &Bound<'_>) -> Result<(u16, Value), Fail> {
     if g.token().is_none() {
         return Ok(error(401, "Sign in to Guangyapan to see downloads."));
     }
@@ -885,7 +1118,7 @@ async fn offline_downloads(g: &Guangya) -> Result<(u16, Value), Fail> {
     Ok((200, json!({ "ok": true, "tasks": tasks })))
 }
 
-async fn stop_task(g: &Guangya, task_id: &str) -> Result<(), Fail> {
+async fn stop_task(g: &Bound<'_>, task_id: &str) -> Result<(), Fail> {
     g.call(
         "/cloudcollection/v2/delete_task",
         json!({ "taskIds": [task_id], "deleteFile": false }),
@@ -914,7 +1147,7 @@ fn task_id_of(hash: &str, task: Option<&Value>) -> Option<String> {
         .or_else(|| hash.strip_prefix("gytask-").map(str::to_string))
 }
 
-async fn offline_remove(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
+async fn offline_remove(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> {
     let Some(hash) = hash_of(body) else {
         return Ok(error(400, "A valid BTIH hash is required."));
     };
@@ -949,7 +1182,7 @@ async fn offline_remove(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail>
     ))
 }
 
-async fn offline_cancel(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail> {
+async fn offline_cancel(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> {
     let Some(hash) = hash_of(body) else {
         return Ok(error(400, "A valid BTIH hash is required."));
     };
@@ -989,3 +1222,7 @@ async fn offline_cancel(g: &Guangya, body: &Value) -> Result<(u16, Value), Fail>
         json!({ "success": true, "hash": hash, "deletedFile": false, "taskCancelled": true, "cleanupPreserved": true, "warning": PRESERVED }),
     ))
 }
+
+#[cfg(test)]
+#[path = "safety_tests.rs"]
+mod safety_tests;

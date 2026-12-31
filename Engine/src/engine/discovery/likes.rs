@@ -19,8 +19,6 @@ pub struct FileStore {
     file: PathBuf,
     state: Mutex<Option<Arc<Vec<Title>>>>,
     write: Mutex<()>,
-    #[cfg(any())]
-    pub(super) fail_rename: std::sync::atomic::AtomicBool,
 }
 
 impl FileStore {
@@ -29,8 +27,6 @@ impl FileStore {
             file,
             state: Mutex::new(None),
             write: Mutex::new(()),
-            #[cfg(any())]
-            fail_rename: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -121,10 +117,6 @@ impl LikesStore for FileStore {
                 &temp,
                 serde_json::to_string(&next).unwrap_or_default() + "\n",
             )?;
-            #[cfg(any())]
-            if self.fail_rename.load(Ordering::SeqCst) {
-                return Err(std::io::Error::other("fixture rename failure"));
-            }
             std::fs::rename(&temp, &self.file)
         })();
         let _ = std::fs::remove_file(&temp);

@@ -282,6 +282,9 @@ impl Builder {
         };
         let raw = strip_accents(text).trim().to_string();
         add(raw.clone());
+        for alternative in crate::engine::native_shared::matching::title_variants(&raw) {
+            add(alternative);
+        }
         let letters = alnum_runs(&raw);
         if is_ascii_only(&raw)
             && letters.len() >= 2
@@ -403,8 +406,6 @@ fn roman_variant(text: &str) -> String {
 struct ScanCancellation {
     cancelled: AtomicBool,
     active: parking_lot::Mutex<Option<rusqlite::InterruptHandle>>,
-    #[cfg(any())]
-    progress_gate: parking_lot::Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl ScanCancellation {
@@ -429,19 +430,7 @@ impl ScanCancellation {
         }
 
         let cancellation = self.clone();
-        #[cfg(any())]
-        let mut progress_gate = self.progress_gate.lock().take();
-        connection.progress_handler(
-            1000,
-            Some(move || {
-                #[cfg(any())]
-                if let Some(gate) = progress_gate.take() {
-                    gate.wait();
-                    gate.wait();
-                }
-                cancellation.is_cancelled()
-            }),
-        )?;
+        connection.progress_handler(1000, Some(move || cancellation.is_cancelled()))?;
         *active = Some(connection.get_interrupt_handle());
         Ok(Some(ScanRegistration {
             connection,
@@ -491,8 +480,7 @@ impl OrderedScan {
         params: &SearchParams,
         max_rows: i64,
     ) -> Result<OrderedScan, String> {
-        let (mut sql, mut data_params) =
-            build_search_query(engine, db, params, SearchProjection::Ids).await?;
+        let (mut sql, mut data_params) = build_search_query(engine, db, params).await?;
         sql.push_str(" LIMIT ?");
         data_params.push(json!(max_rows.max(0)));
         Ok(Self::start(db, sql, data_params, max_rows.max(0) as usize))
@@ -656,28 +644,10 @@ fn hydrate_candidates(
     Ok(items)
 }
 
-#[derive(Clone, Copy)]
-enum SearchProjection {
-    #[cfg(any())]
-    Rows,
-    Ids,
-}
-
-impl SearchProjection {
-    fn columns(self) -> &'static str {
-        match self {
-            #[cfg(any())]
-            Self::Rows => "t.*",
-            Self::Ids => "t.id",
-        }
-    }
-}
-
 async fn build_search_query(
     engine: &Shared,
     db: &std::sync::Arc<crate::engine::db::Db>,
     params: &SearchParams,
-    projection: SearchProjection,
 ) -> Result<(String, Vec<Value>), String> {
     let parsed = params
         .parsed
@@ -685,8 +655,17 @@ async fn build_search_query(
         .unwrap_or_else(|| parse_query_operators(&params.query, &params.source));
     let category = canonicalize_category(&params.category);
     let timeframe = canonicalize_timeframe(&params.timeframe);
+    db.ready().await?;
     let has_cjk_input = cjk_detect(&parsed.clean_query);
-    let use_cjk_index = has_cjk_input && db.cjk_fts_ready.load(Ordering::SeqCst);
+    let translated = params
+        .filter_options
+        .as_ref()
+        .and_then(|o| o["translation"]["translated"].as_str())
+        .map(str::to_owned);
+    let use_cjk_index = (has_cjk_input
+        || translated.as_deref().is_some_and(cjk_detect)
+        || params.title_aliases.iter().any(|title| cjk_detect(title)))
+        && db.cjk_fts_ready.load(Ordering::SeqCst);
     let fts_table = if use_cjk_index {
         "torrents_cjk_fts"
     } else {
@@ -716,23 +695,30 @@ async fn build_search_query(
     }
 
     if !clean_query.is_empty() {
-        sql = format!("SELECT {}, f.rank as bm25_rank FROM {fts_table} f JOIN torrents t ON f.rowid = t.id WHERE f.title MATCH ?", projection.columns());
-        let mut fts_query = builder.query_variants(&clean_query);
+        sql = format!("SELECT t.id, f.rank as bm25_rank FROM {fts_table} f JOIN torrents t ON f.rowid = t.id WHERE f.title MATCH ?");
+        let mut fts_query = builder.query_variants(clean_query);
         let mut aliases: Vec<String> = Vec::new();
         for alias in &params.title_aliases {
             if !alias.trim().is_empty() && !aliases.contains(alias) {
                 aliases.push(alias.clone());
             }
         }
+        // Keep the bounded FTS expression representative of the selected title.
+        aliases.sort_by_key(|s| !(cjk_detect(s) || s.is_ascii()));
         aliases.truncate(24);
 
         let mut alias_queries: Vec<String> = Vec::new();
         for alias in &aliases {
             let stripped = strip_accents(alias);
-            let candidates = [Some(stripped.clone()), {
+            let mut candidates = vec![Some(stripped.clone()), {
                 let apos_free = drop_apostrophes(&stripped);
                 (apos_free != stripped).then_some(apos_free)
             }];
+            candidates.extend(
+                crate::engine::native_shared::matching::title_variants(alias)
+                    .into_iter()
+                    .map(Some),
+            );
             for candidate in candidates.into_iter().flatten() {
                 let words: Vec<&str> = re!(r"[\p{L}\p{M}\p{N}]+")
                     .find_iter(&candidate)
@@ -748,7 +734,7 @@ async fn build_search_query(
                     joined
                 };
                 let quoted = quote(&text);
-                if !alias_queries.contains(&quoted) {
+                if alias_queries.len() < 48 && !alias_queries.contains(&quoted) {
                     alias_queries.push(quoted);
                 }
             }
@@ -761,15 +747,24 @@ async fn build_search_query(
             parts.extend(alias_queries);
             fts_query = format!("({})", parts.join(" OR "));
         }
-        let roman = roman_variant(&clean_query);
+        let roman = roman_variant(clean_query);
         if roman != clean_query {
             let roman_query = builder.query_variants(&roman);
             if !roman_query.is_empty() {
                 fts_query = format!("({fts_query} OR {roman_query})");
             }
         }
+        // The route already resolved the exact identity. Never consult an
+        // unqualified title cache for another version of the same work.
+        let translation = if params.filter_options.is_some() {
+            translated
+        } else if has_cjk_input {
+            translate::english_translation(engine, clean_query).await
+        } else {
+            translate::chinese_translation(engine, clean_query).await
+        };
         if has_cjk_input {
-            if let Some(en) = translate::english_translation(engine, &clean_query).await {
+            if let Some(en) = translation {
                 let en_query = builder.query_variants(&en);
                 if !en_query.is_empty() {
                     fts_query = format!("({fts_query} OR {en_query})");
@@ -778,9 +773,15 @@ async fn build_search_query(
                     ));
                 }
             }
-        } else if let Some(zh) = translate::chinese_translation(engine, &clean_query).await {
-            translated_release_year =
-                requested_release_year.or_else(|| translate::translation_year(&clean_query));
+        } else if let Some(zh) = translation {
+            translated_release_year = requested_release_year.or_else(|| {
+                if let Some(options) = &params.filter_options {
+                    let year = &options["exactPickMeta"]["year"];
+                    year.as_i64().or_else(|| year.as_str()?.parse::<i64>().ok())
+                } else {
+                    translate::translation_year(clean_query)
+                }
+            });
             original_latin_query = Some(clean_query.to_lowercase());
 
             let mut candidates = vec![zh.clone()];
@@ -836,9 +837,17 @@ async fn build_search_query(
         }
         sql_params.push(json!(fts_query));
     } else {
-        sql = format!("SELECT {} FROM torrents t WHERE 1=1", projection.columns());
+        sql = String::from("SELECT t.id FROM torrents t WHERE 1=1");
     }
 
+    // Never merge old, unowned private rows with public search evidence.
+    let scope = crate::engine::credentials::alist_scope(engine);
+    sql.push_str(" AND (((COALESCE(t.alist_path,'')='' OR (t.alist_path GLOB 'seedhub:[0-9]*' AND substr(t.alist_path,9) NOT GLOB '*[^0-9]*' AND instr(','||replace(t.source,' ','')||',',',SeedHub,')>0)) AND COALESCE(t.source,'') NOT LIKE '%alist%' AND COALESCE(t.magnet_link,'') NOT LIKE 'pending:alist:%' AND COALESCE(t.magnet_link,'') NOT LIKE '/%') OR (t.source='AList' AND t.alist_path GLOB ? AND t.magnet_link='pending:alist:'||t.alist_path))");
+    sql_params.push(json!(if scope.is_empty() {
+        "disabled".to_owned()
+    } else {
+        format!("{scope}:*")
+    }));
     for quality in &parsed.extracted_qualities {
         let spellings = quality_spellings(quality.as_str());
         sql.push_str(&format!(
@@ -854,14 +863,7 @@ async fn build_search_query(
             vec!["t.source LIKE ? ESCAPE '\\'"; sources.len()].join(" OR ")
         ));
         sql_params.extend_from_slice(&patterns);
-        if db
-            .get(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrent_alt_magnets'",
-                vec![],
-            )
-            .await?
-            .is_some()
-        {
+        if db.has_alt_magnets() {
             let matches = vec!["a.source LIKE ? ESCAPE '\\'"; sources.len()].join(" OR ");
             sql.push_str(&format!(" OR EXISTS (SELECT 1 FROM torrent_alt_magnets a WHERE a.torrent_id=t.id AND ({matches}))"));
             sql_params.extend(patterns);
@@ -957,6 +959,8 @@ async fn build_search_query(
         };
         sql.push_str(&format!(" ORDER BY t.{sort} {order}"));
     }
+    // Equal sizes or scores must keep their relative order across window refreshes.
+    sql.push_str(", t.id ASC");
     let mut data_params = sql_params;
     data_params.extend(order_params);
     Ok((sql, data_params))

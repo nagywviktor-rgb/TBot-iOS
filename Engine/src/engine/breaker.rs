@@ -1,221 +1,266 @@
-use once_cell::sync::Lazy;
+//! TMDB failures are scoped to the service that observed them. A credentials
+//! change retires active probes, including completions that arrive afterwards.
+use super::Shared;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const OFFLINE_COOLDOWN: Duration = Duration::from_secs(10 * 60);
-const FAILURE_WINDOW: Duration = Duration::from_secs(2 * 60);
-const FAILURES_TO_TRIP: u32 = 3;
-
-struct DomainEntry {
-    count: u32,
-    last_failure: Instant,
-    tripped_at: Option<Instant>,
-}
-
-#[derive(Default)]
-struct Domains(HashMap<String, DomainEntry>);
-
-static DOMAINS: Lazy<Mutex<Domains>> = Lazy::new(Default::default);
-
-fn breaker_domain(url_or_domain: &str) -> String {
-    if url_or_domain.starts_with("http") {
-        if let Some(host) = url::Url::parse(url_or_domain)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-        {
-            return host;
-        }
-    }
-    url_or_domain.to_string()
-}
-
-tokio::task_local! {
-    static WARM_UP: ();
-}
+tokio::task_local! { static WARM_UP: (); }
 
 pub async fn warm_up<F: std::future::Future>(work: F) -> F::Output {
     WARM_UP.scope((), work).await
 }
-
 pub fn warming() -> bool {
     WARM_UP.try_with(|_| ()).is_ok()
 }
 
-pub fn domain_online(url_or_domain: &str) -> bool {
-    DOMAINS
-        .lock()
-        .online_at(&breaker_domain(url_or_domain), Instant::now())
+#[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
+pub enum Scope {
+    Suggestions,
+    Identity,
+    Translation,
+    Discovery,
 }
 
-pub fn mark_domain_failed(url_or_domain: &str) {
-    if warming() {
-        return;
+#[derive(Clone, Copy, Debug)]
+pub enum Outcome {
+    Success,
+    Timeout,
+    Hard,
+    RateLimited(Duration),
+    Neutral,
+}
+
+#[derive(Default)]
+struct State {
+    credentials: u64,
+    generation: u64,
+    first: Option<Instant>,
+    hard: u32,
+    timeouts: u32,
+    cooldown: Duration,
+    blocked_until: Option<Instant>,
+    probing: bool,
+    rate_until: Option<Instant>,
+}
+
+impl State {
+    fn blocked(&self, now: Instant) -> bool {
+        self.probing
+            || self.blocked_until.is_some_and(|until| until > now)
+            || self.rate_until.is_some_and(|until| until > now)
     }
-    DOMAINS
-        .lock()
-        .failed_at(breaker_domain(url_or_domain), Instant::now());
-}
 
-impl Domains {
-    fn online_at(&mut self, domain: &str, now: Instant) -> bool {
-        let Some(tripped) = self.0.get(domain).and_then(|e| e.tripped_at) else {
-            return true;
+    fn admit(&mut self, now: Instant) -> Option<(u64, bool)> {
+        if self.blocked(now) {
+            return None;
+        }
+        let probe = self.blocked_until.is_some();
+        if probe && warming() {
+            return None;
+        }
+        self.probing = probe;
+        Some((self.generation, probe))
+    }
+
+    fn reset(&mut self) {
+        *self = Self {
+            credentials: self.credentials.wrapping_add(1),
+            generation: self.generation.wrapping_add(1),
+            rate_until: self.rate_until,
+            ..Self::default()
         };
-        if now.duration_since(tripped) < OFFLINE_COOLDOWN {
-            return false;
+    }
+
+    fn record(&mut self, generation: u64, probe: bool, outcome: Outcome, now: Instant) {
+        if self.generation != generation {
+            return;
         }
-        self.0.remove(domain);
-        true
-    }
-
-    fn failed_at(&mut self, domain: String, now: Instant) {
-        let map = &mut self.0;
-        let reset = map
-            .get(&domain)
-            .map(|e| now.duration_since(e.last_failure) > FAILURE_WINDOW)
-            .unwrap_or(true);
-        if reset {
-            map.insert(
-                domain.clone(),
-                DomainEntry {
-                    count: 0,
-                    last_failure: now,
-                    tripped_at: None,
-                },
-            );
+        if probe {
+            self.probing = false;
         }
-        let entry = map.get_mut(&domain).expect("entry");
-        entry.count += 1;
-        entry.last_failure = now;
-        if entry.tripped_at.is_none() && entry.count >= FAILURES_TO_TRIP {
-            entry.tripped_at = Some(now);
-            crate::log::log(format!("[Circuit Breaker] Trip! Domain {domain} is marked offline after {} recent failures.", entry.count));
-        }
-    }
-}
-
-pub mod tmdb {
-    use super::*;
-
-    pub const HARD_FAILURES_TO_TRIP: u32 = 3;
-    pub const TIMEOUT_FAILURES_TO_TRIP: u32 = 4;
-    pub const TIMEOUT_MIN_STREAK: Duration = Duration::from_secs(8);
-    pub const FAILURE_WINDOW: Duration = Duration::from_secs(2 * 60);
-    pub const OPEN_INITIAL: Duration = Duration::from_secs(30);
-    pub const OPEN_MAX: Duration = Duration::from_secs(10 * 60);
-
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    pub enum Kind {
-        Hard,
-        Timeout,
-    }
-
-    #[derive(Default)]
-    struct State {
-        hard: u32,
-        timeouts: u32,
-        first_failure: Option<Instant>,
-        last_failure: Option<Instant>,
-        opened_at: Option<Instant>,
-        open_for: Duration,
-        consecutive_trips: u32,
-        half_open: bool,
-    }
-
-    static STATE: Lazy<Mutex<State>> = Lazy::new(|| Mutex::new(State::default()));
-
-    pub fn classify(error: &reqwest::Error) -> Option<Kind> {
-        if error.is_timeout() {
-            return Some(Kind::Timeout);
-        }
-        match error.status() {
-            Some(status) if status.as_u16() >= 500 => Some(Kind::Hard),
-            Some(_) => None,
-            None => Some(Kind::Hard),
-        }
-    }
-
-    pub fn is_open() -> bool {
-        STATE.lock().is_open_at(Instant::now())
-    }
-
-    pub fn online() -> bool {
-        STATE.lock().online_at(Instant::now())
-    }
-
-    pub fn failed(kind: Option<Kind>) -> bool {
-        let Some(kind) = kind.filter(|_| !warming()) else {
-            return false;
-        };
-        STATE.lock().failed_at(kind, Instant::now())
-    }
-
-    pub fn succeeded() {
-        *STATE.lock() = State::default();
-    }
-
-    impl State {
-        fn is_open_at(&self, now: Instant) -> bool {
-            self.opened_at
-                .map(|at| now.duration_since(at) < self.open_for)
-                .unwrap_or(false)
-        }
-
-        fn online_at(&mut self, now: Instant) -> bool {
-            let Some(opened) = self.opened_at else {
-                return true;
-            };
-            if now.duration_since(opened) < self.open_for {
-                return false;
+        match outcome {
+            Outcome::Neutral => return,
+            Outcome::RateLimited(delay) => {
+                let until = now + delay.min(Duration::from_secs(365 * 86400));
+                self.rate_until = Some(self.rate_until.map_or(until, |t| t.max(until)));
+                return;
             }
-            self.opened_at = None;
-            self.half_open = true;
-            self.hard = 0;
-            self.timeouts = 0;
-            self.first_failure = None;
-            true
-        }
-
-        fn failed_at(&mut self, kind: Kind, now: Instant) -> bool {
-            if self
-                .last_failure
-                .map(|at| now.duration_since(at) > FAILURE_WINDOW)
-                .unwrap_or(false)
-            {
+            Outcome::Success => {
+                // Other simultaneous requests remain valid until a trip/reset.
+                self.first = None;
                 self.hard = 0;
                 self.timeouts = 0;
-                self.first_failure = None;
+                self.cooldown = Duration::ZERO;
+                self.blocked_until = None;
+                return;
             }
-            let first = *self.first_failure.get_or_insert(now);
-            self.last_failure = Some(now);
-            match kind {
-                Kind::Hard => self.hard += 1,
-                Kind::Timeout => self.timeouts += 1,
-            }
-            if self.opened_at.is_some() {
-                return false;
-            }
-            let streak = now.duration_since(first);
-            let total = self.hard + self.timeouts;
-            let trip = self.half_open
-                || self.hard >= HARD_FAILURES_TO_TRIP
-                || (total >= TIMEOUT_FAILURES_TO_TRIP && streak >= TIMEOUT_MIN_STREAK);
-            if !trip {
-                return false;
-            }
-            self.consecutive_trips += 1;
-            let factor = 2u32.saturating_pow(self.consecutive_trips - 1);
-            self.open_for = OPEN_INITIAL.saturating_mul(factor).min(OPEN_MAX);
-            self.opened_at = Some(now);
-            self.half_open = false;
-            crate::log::log(format!(
-                "[Database Circuit Breaker] Trip! TMDb marked offline for {}s (trip #{}, last failure: {:?}).",
-                self.open_for.as_secs(),
-                self.consecutive_trips,
-                kind
-            ));
-            true
+            _ if warming() => return,
+            _ => {}
         }
+        if self
+            .first
+            .is_some_and(|first| now.duration_since(first) > Duration::from_secs(120))
+        {
+            self.first = None;
+            self.hard = 0;
+            self.timeouts = 0;
+        }
+        let first = *self.first.get_or_insert(now);
+        if matches!(outcome, Outcome::Timeout) {
+            self.timeouts += 1;
+        } else {
+            self.hard += 1;
+        }
+        if probe
+            || self.hard >= 3
+            || (self.hard + self.timeouts >= 4
+                && now.duration_since(first) >= Duration::from_secs(8))
+        {
+            self.cooldown =
+                (self.cooldown * 2).clamp(Duration::from_secs(30), Duration::from_secs(600));
+            self.blocked_until = Some(now + self.cooldown);
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Breakers(Mutex<HashMap<Scope, State>>);
+
+pub fn reset(engine: &Shared) {
+    if let Some(states) = engine.existing_ext::<Breakers>() {
+        for state in states.0.lock().values_mut() {
+            state.reset();
+        }
+    }
+}
+
+pub fn available(engine: &Shared, scope: Scope) -> bool {
+    engine.existing_ext::<Breakers>().is_none_or(|states| {
+        states
+            .0
+            .lock()
+            .get(&scope)
+            .is_none_or(|s| !s.blocked(Instant::now()))
+    })
+}
+
+pub struct Permit {
+    owner: Arc<Breakers>,
+    scope: Scope,
+    credentials: u64,
+    generation: u64,
+    probe: bool,
+}
+
+pub fn begin(engine: &Shared, scope: Scope) -> Option<Permit> {
+    let owner = engine.ext(Breakers::default);
+    let (credentials, generation, probe) = {
+        let mut states = owner.0.lock();
+        let state = states.entry(scope).or_default();
+        let (generation, probe) = state.admit(Instant::now())?;
+        (state.credentials, generation, probe)
+    };
+    Some(Permit {
+        owner,
+        scope,
+        credentials,
+        generation,
+        probe,
+    })
+}
+
+impl Permit {
+    pub fn finish(mut self, outcome: Outcome) -> bool {
+        let mut states = self.owner.0.lock();
+        let state = states.entry(self.scope).or_default();
+        // A circuit trip retires failure counters, not usable concurrent responses.
+        // Preserve server backoff even if another request tripped the circuit first.
+        let current = self.credentials == state.credentials;
+        if current {
+            if self.generation != state.generation && matches!(outcome, Outcome::RateLimited(_)) {
+                state.record(state.generation, false, outcome, Instant::now());
+            } else {
+                state.record(self.generation, self.probe, outcome, Instant::now());
+            }
+        }
+        self.probe = false;
+        current
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        // Dropping a cancelled recovery request releases the single trial slot.
+        if self.probe {
+            self.owner.0.lock().entry(self.scope).or_default().record(
+                self.generation,
+                true,
+                Outcome::Neutral,
+                Instant::now(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn trip_keeps_valid_responses_and_rate_limits_but_retires_old_credentials() {
+        use crate::engine::fixture;
+        let engine = fixture::engine().await;
+        let permit = || begin(&engine, Scope::Identity).unwrap();
+        let success = permit();
+        let rate = permit();
+        let stale = permit();
+        for _ in 0..3 {
+            assert!(permit().finish(Outcome::Hard));
+        }
+        assert!(!available(&engine, Scope::Identity));
+        assert!(success.finish(Outcome::Success));
+        assert!(!available(&engine, Scope::Identity));
+        assert!(rate.finish(Outcome::RateLimited(Duration::from_secs(60))));
+        reset(&engine);
+        assert!(!stale.finish(Outcome::Success));
+        assert!(!available(&engine, Scope::Identity));
+        assert!(available(&engine, Scope::Discovery));
+        fixture::close(engine).await;
+    }
+
+    #[test]
+    fn consecutive_failures_one_probe_token_reset_and_rate_limits() {
+        let mut s = State::default();
+        let now = Instant::now();
+        let at = |n| now + Duration::from_secs(n);
+        for t in [0, 110, 220] {
+            s.record(0, false, Outcome::Hard, at(t));
+        }
+        assert!(!s.blocked(at(220)));
+        s.record(0, false, Outcome::Hard, at(221));
+        s.record(0, false, Outcome::Success, at(222));
+        for t in [223, 224, 225] {
+            s.record(0, false, Outcome::Hard, at(t));
+        }
+        assert!(s.blocked(at(226)));
+        let (gen, probe) = s.admit(at(255)).unwrap();
+        assert!(probe && s.admit(at(256)).is_none());
+        s.record(gen, probe, Outcome::Neutral, at(257));
+        assert!(s.admit(at(257)).unwrap().1);
+        s.record(gen, true, Outcome::Success, at(258));
+        assert!(!s.admit(at(258)).unwrap().1);
+        s.record(
+            gen,
+            false,
+            Outcome::RateLimited(Duration::from_secs(90)),
+            at(259),
+        );
+        s.reset();
+        for _ in 0..3 {
+            s.record(gen, false, Outcome::Hard, at(348));
+        }
+        assert!(s.blocked(at(348)) && !s.blocked(at(349)));
+        assert_eq!(s.hard, 0);
     }
 }

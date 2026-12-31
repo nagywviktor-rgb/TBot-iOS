@@ -65,7 +65,8 @@ struct Channel {
     #[serde(default)]
     item: Vec<Item>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct Item {
     title: String,
     link: String,
@@ -78,7 +79,7 @@ fn invalid() -> CrawlError {
         .code("TBOT_INVALID_SOURCE_BODY")
 }
 
-fn parse(body: &str) -> CrawlResult<Vec<Row>> {
+fn parse(body: &str) -> CrawlResult<(Vec<Row>, usize)> {
     let mut reader = quick_xml::Reader::from_str(body);
     loop {
         match reader.read_event().map_err(|_| invalid())? {
@@ -90,61 +91,68 @@ fn parse(body: &str) -> CrawlResult<Vec<Row>> {
     }
     let feed: Feed = quick_xml::de::from_str(body).map_err(|_| invalid())?;
     let mut rows = Vec::new();
+    let received = feed.channel.item.len();
     for item in feed.channel.item {
-        let title = squash(&item.title);
-        let parts: Vec<&str> = crate::re!(r"(?i)<br\s*/?>")
-            .split(&item.description)
-            .collect();
-        let size = parts
-            .get(1)
-            .map(|s| s.trim())
-            .filter(|s| crate::re!(r"(?i)^[0-9]+(?:\.[0-9]+)?\s*[KMGT]i?B$").is_match(s))
-            .map(parse_size_to_bytes)
-            .filter(|s| *s > 0)
-            .ok_or_else(invalid)?;
-        let url = url::Url::parse(&item.link).map_err(|_| invalid())?;
-        if url.scheme() != "magnet" || title.is_empty() {
-            return Err(invalid());
+        if let Ok(row) = parse_item(item) {
+            rows.push(row);
         }
-        let hashes: Vec<String> = url
-            .query_pairs()
-            .filter(|(k, _)| k == "xt")
-            .map(|(_, v)| v.into_owned())
-            .collect();
-        if hashes.len() != 1 {
-            return Err(invalid());
-        }
-        let hash = crate::re!(r"(?i)^urn:btih:([a-f0-9]{40})$")
-            .captures(&hashes[0])
-            .map(|c| c[1].to_lowercase())
-            .ok_or_else(invalid)?;
-        if !parts
-            .get(3)
-            .is_some_and(|h| h.trim().eq_ignore_ascii_case(&hash))
-        {
-            return Err(invalid());
-        }
-        rows.push(row_of(json!({
-            "title": title, "info_hash": hash, "magnet_link": item.link,
-            "size_bytes": size, "size_text": format_bytes(size as f64),
-            "category": guess_category(&title), "source": SOURCE,
-
-            "seeders": 0, "leechers": 0,
-            "published_date": parse_date(&item.published).map(iso),
-        })));
     }
-    Ok(rows)
+    if received > 0 && rows.is_empty() {
+        return Err(invalid());
+    }
+    let rejected = received - rows.len();
+    Ok((rows, rejected))
+}
+
+fn parse_item(item: Item) -> CrawlResult<Row> {
+    let title = squash(&item.title);
+    let parts: Vec<&str> = crate::re!(r"(?i)<br\s*/?>")
+        .split(&item.description)
+        .collect();
+    let size = parts
+        .get(1)
+        .map(|s| s.trim())
+        .filter(|s| crate::re!(r"(?i)^[0-9]+(?:\.[0-9]+)?\s*[KMGT]i?B$").is_match(s))
+        .map(parse_size_to_bytes)
+        .filter(|s| *s > 0)
+        .ok_or_else(invalid)?;
+    let url = url::Url::parse(&item.link).map_err(|_| invalid())?;
+    if url.scheme() != "magnet" || title.is_empty() {
+        return Err(invalid());
+    }
+    let hashes: Vec<String> = url
+        .query_pairs()
+        .filter(|(k, _)| k == "xt")
+        .map(|(_, v)| v.into_owned())
+        .collect();
+    if hashes.len() != 1 {
+        return Err(invalid());
+    }
+    let hash = crate::re!(r"(?i)^urn:btih:([a-f0-9]{40})$")
+        .captures(&hashes[0])
+        .map(|c| c[1].to_lowercase())
+        .ok_or_else(invalid)?;
+    if !parts
+        .get(3)
+        .is_some_and(|h| h.trim().eq_ignore_ascii_case(&hash))
+    {
+        return Err(invalid());
+    }
+    Ok(row_of(json!({
+        "title": title, "info_hash": hash, "magnet_link": item.link,
+        "size_bytes": size, "size_text": format_bytes(size as f64),
+        "category": guess_category(&title), "source": SOURCE,
+
+        "seeders": 0, "leechers": 0,
+        "published_date": parse_date(&item.published).map(iso),
+    })))
 }
 
 fn endpoint(engine: &Shared) -> String {
-    #[cfg(any())]
-    if let Some(url) = engine.config.raw("TBOT_TEST_BT4G_URL") {
-        return url;
-    }
     let _ = engine;
     BASE.into()
 }
-async fn fetch(engine: &Shared, query: &str) -> CrawlResult<Vec<Row>> {
+async fn fetch(engine: &Shared, query: &str) -> CrawlResult<(Vec<Row>, usize)> {
     let req = Req::get(endpoint(engine))
         .query("q", query)
         .query("orderby", "size")
@@ -182,9 +190,11 @@ pub async fn search(
     let mut seen = HashSet::new();
     let mut fetched = 0;
     let mut capped = false;
+    let mut rejected = 0;
     for answer in answers {
         match answer {
-            Ok(items) => {
+            Ok((items, invalid)) => {
+                rejected += invalid;
                 fetched += 1;
 
                 capped |= items.len() >= 15;
@@ -203,9 +213,9 @@ pub async fn search(
     if let Some(report) = report {
         report(
             json!({"pagesRequested":requested,"pagesFetched":fetched,"listingLimit":capped,
-            "partial":!errors.is_empty(),
+            "partial":!errors.is_empty()||rejected>0||capped,"rejected":rejected,
             "reason":if !errors.is_empty() { "A BT4G query failed; results from answered queries were kept." }
-                else if capped { LISTING_NOTE } else { "" }}),
+                else if rejected>0 {"Some BT4G releases were malformed."}else if capped { LISTING_NOTE } else { "" }}),
         );
     }
     let limit = errors
@@ -222,4 +232,23 @@ pub async fn search(
         return Err(errors.remove(i));
     }
     Ok(saved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn malformed_release_does_not_destroy_feed() {
+        let h = "a".repeat(40);
+        let body=format!("<rss><channel><item><title>bad</title></item><item><title>Good</title><link>magnet:?xt=urn:btih:{h}</link><description><![CDATA[test<br>1 GB<br>other<br>{h}]]></description><pubDate>invalid</pubDate></item></channel></rss>");
+        let (rows, rejected) = parse(&body).unwrap();
+        assert_eq!((rows.len(), rejected), (1, 1));
+        assert!(rows[0]["published_date"].is_null());
+        assert!(parse("<html>error</html>").is_err());
+        assert!(parse("<rss><channel><item/></channel></rss>").is_err());
+        assert!(parse("<rss><channel></channel></rss>")
+            .unwrap()
+            .0
+            .is_empty());
+    }
 }

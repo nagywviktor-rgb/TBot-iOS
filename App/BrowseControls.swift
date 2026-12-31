@@ -4,17 +4,19 @@ import SwiftUI
 struct BrowseControls: ViewModifier {
     @Binding var compact: Bool
     let enabled: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    @State private var scrolling = false
-    @State private var travel: CGFloat = 0
+    @State private var tracking = BrowseTravel()
 
     private struct Position: Equatable {
         let top: CGFloat
+        let viewport: CGSize
+        let bottom: CGFloat
         let y: CGFloat
 
         init(_ geometry: ScrollGeometry) {
             top = geometry.contentInsets.top
+            viewport = geometry.containerSize
+            bottom = geometry.contentInsets.bottom
             let end = geometry.contentSize.height + top + geometry.contentInsets.bottom - geometry.containerSize.height
             y = max(0,min(end,geometry.contentOffset.y + top))
         }
@@ -22,33 +24,56 @@ struct BrowseControls: ViewModifier {
 
     func body(content:Content) -> some View {
         content
-            .scrollEdgeEffectHidden(compact,for:.top)
+            .scrollEdgeEffectHidden(true,for:.top)
             .onScrollPhaseChange { _,phase in
-                scrolling = phase == .interacting || phase == .decelerating
-                if !scrolling { travel = 0 }
+                tracking.scrolling = phase == .interacting || phase == .decelerating
             }
             .onScrollGeometryChange(for:Position.self) { Position($0) } action: { old,new in
-                guard enabled, !voiceOver, old.top == new.top else { return }
-                if new.y <= 5 {
-                    setCompact(false)
-                    return
+                guard enabled, !voiceOver else { return }
+                let layoutChanged = old.top != new.top || old.bottom != new.bottom || old.viewport != new.viewport
+                if let next = tracking.visibility(from:old.y,to:new.y,compact:compact,layoutChanged:layoutChanged) {
+                    compact = next
                 }
-                guard scrolling else { return }
-                let delta = new.y - old.y
-                if delta * travel < 0 { travel = 0 }
-                travel += delta
-                if compact && travel <= -14 { setCompact(false) }
-                else if !compact && new.y >= 38 && travel >= 34 { setCompact(true) }
             }
-            .onChange(of:enabled && !voiceOver) { _,canCollapse in
-                if !canCollapse { setCompact(false) }
+            .onChange(of:enabled && !voiceOver,initial:true) { _,canCollapse in
+                if !canCollapse { tracking.reset(); compact = false }
             }
+            .onDisappear { tracking.scrolling = false }
     }
+}
 
-    private func setCompact(_ value:Bool) {
-        travel = 0
-        guard value != compact else { return }
-        withAnimation(reduceMotion ? nil : Motion.browse(compact:value)) { compact = value }
+// This inset is present at the same height in both states. Only its visual
+// contents move, so neither navigation nor a reversal changes the scroll origin.
+struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
+    let compact: Bool
+    @ViewBuilder let leading: () -> Leading
+    @ViewBuilder let heading: () -> Heading
+    @ViewBuilder let trailing: () -> Trailing
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
+    var body: some View {
+        ZStack {
+            heading().font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+                .accessibilityAddTraits(.isHeader).padding(.horizontal,56)
+            HStack {
+                leading()
+                Spacer()
+                trailing()
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
+            .controlSize(.large)
+            .tint(.primary)
+        }
+        .padding(.horizontal,18)
+        .frame(maxWidth:.infinity,minHeight:56)
+        .background(.regularMaterial,ignoresSafeAreaEdges:.top)
+        .opacity(compact ? 0 : 1)
+        .offset(y:compact && !reduced ? -14 : 0)
+        .animation(reduced ? nil : Motion.browse(compact:compact),value:compact)
+        .allowsHitTesting(!compact)
+        .accessibilityHidden(compact)
     }
 }
 
@@ -76,5 +101,36 @@ struct TBotWordmark: Shape {
         block(50.9,23.3,12.1,4.3)
         return path.applying(CGAffineTransform(translationX:rect.minX,y:rect.minY)
             .scaledBy(x:rect.width / 91,y:rect.height / 27.6))
+    }
+}
+
+// Keep an edge-back gesture on systems that disable interactive pop when the
+// navigation bar is hidden. Native navigation gestures get first refusal.
+struct CloudBackSwipe: UIGestureRecognizerRepresentable {
+    let rightToLeft: Bool
+    let goBack: () -> Void
+    func makeCoordinator(converter:CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+    func makeUIGestureRecognizer(context:Context) -> UIScreenEdgePanGestureRecognizer {
+        let edge = UIScreenEdgePanGestureRecognizer()
+        edge.edges = rightToLeft ? .right : .left
+        edge.delegate = context.coordinator
+        return edge
+    }
+    func handleUIGestureRecognizerAction(_ pan:UIScreenEdgePanGestureRecognizer,context:Context) {
+        guard pan.state == .ended else { return }
+        let sign: CGFloat = rightToLeft ? -1 : 1
+        var delta = pan.translation(in:nil)
+        delta.x *= sign
+        if DetailSwipePolicy.completes(delta,velocity:pan.velocity(in:nil).x * sign,width:pan.view?.bounds.width ?? 390) {
+            goBack()
+        }
+    }
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRequireFailureOf other:UIGestureRecognizer) -> Bool {
+            other is UIScreenEdgePanGestureRecognizer && other.isEnabled
+        }
+        func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith other:UIGestureRecognizer) -> Bool {
+            other.view is UIScrollView
+        }
     }
 }

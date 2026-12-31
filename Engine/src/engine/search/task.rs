@@ -75,8 +75,53 @@ impl From<&str> for CrawlError {
 
 pub type CrawlResult<T> = Result<T, CrawlError>;
 
+// Verification is user time. Charge it to a separate, bounded allowance on the
+// affected page, source and request, without pausing unrelated sources.
+const VERIFY_ALLOWANCE: Duration = Duration::from_secs(90);
+#[derive(Clone, Copy)]
+struct Clock {
+    since: tokio::time::Instant,
+    excluded: Duration,
+    paused_at: Option<tokio::time::Instant>,
+    pauses: u32,
+}
+impl Default for Clock {
+    fn default() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            excluded: Duration::ZERO,
+            paused_at: None,
+            pauses: 0,
+        }
+    }
+}
+impl Clock {
+    fn excluded(&self) -> Duration {
+        (self.excluded + self.paused_at.map(|at| at.elapsed()).unwrap_or_default())
+            .min(VERIFY_ALLOWANCE)
+    }
+    fn elapsed(&self) -> Duration {
+        self.since.elapsed().saturating_sub(self.excluded())
+    }
+}
+pub struct VerificationPause(Vec<Signal>);
+impl Drop for VerificationPause {
+    fn drop(&mut self) {
+        for s in &self.0 {
+            s.clock.send_modify(|c| {
+                c.pauses = c.pauses.saturating_sub(1);
+                if c.pauses == 0 {
+                    c.excluded = c.excluded();
+                    c.paused_at = None;
+                }
+            });
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Signal {
+    clock: tokio::sync::watch::Sender<Clock>,
     token: CancellationToken,
     reason: Arc<Mutex<Option<CrawlError>>>,
     parent: Option<Arc<Signal>>,
@@ -91,6 +136,7 @@ impl Default for Signal {
 impl Signal {
     pub fn new() -> Self {
         Signal {
+            clock: tokio::sync::watch::channel(Clock::default()).0,
             token: CancellationToken::new(),
             reason: Arc::new(Mutex::new(None)),
             parent: None,
@@ -99,9 +145,50 @@ impl Signal {
 
     pub fn child(&self) -> Signal {
         Signal {
+            clock: tokio::sync::watch::channel(Clock::default()).0,
             token: self.token.child_token(),
             reason: Arc::new(Mutex::new(None)),
             parent: Some(Arc::new(self.clone())),
+        }
+    }
+
+    pub(crate) fn verification_elapsed(&self) -> Duration {
+        self.clock.borrow().excluded()
+    }
+    pub fn pause_verification(&self) -> VerificationPause {
+        let mut chain = Vec::new();
+        let mut current = Some(self);
+        while let Some(s) = current {
+            s.clock.send_modify(|c| {
+                if c.pauses == 0 {
+                    c.paused_at = Some(tokio::time::Instant::now());
+                }
+                c.pauses += 1;
+            });
+            chain.push(s.clone());
+            current = s.parent.as_deref();
+        }
+        VerificationPause(chain)
+    }
+
+    pub async fn wait_budget(&self, budget: Duration) {
+        let mut clock = self.clock.subscribe();
+        let until = clock.borrow_and_update().elapsed() + budget;
+        loop {
+            let current = *clock.borrow_and_update();
+            let left = until.saturating_sub(current.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            let pause = if current.paused_at.is_some() {
+                VERIFY_ALLOWANCE.saturating_sub(current.excluded())
+            } else {
+                Duration::ZERO
+            };
+            tokio::select! {
+                _=tokio::time::sleep(left+pause)=>{},
+                _=clock.changed()=>{},
+            }
         }
     }
 
@@ -170,13 +257,13 @@ pub async fn with_fetch_progress_timeout<T>(
     FETCH_PROGRESS.scope(progress, async {
         tokio::pin!(work);
         loop {
-            let deadline = *updates.borrow_and_update() + Duration::from_millis(timeout_ms);
+            let _ = updates.borrow_and_update();
             tokio::select! {
                 biased;
                 _ = signal.cancelled() => return Err(signal.reason()),
                 result = &mut work => return result,
                 _ = updates.changed() => {},
-                _ = tokio::time::sleep_until(deadline) => {
+                _ = signal.wait_budget(Duration::from_millis(timeout_ms)) => {
                     let error = CrawlError::new(format!("{source} hard-timeout after {}s without fetch progress", timeout_ms as f64 / 1000.0)).code("TBOT_CRAWL_DEADLINE");
                     signal.abort(error.clone());
                     return Err(error);
@@ -239,24 +326,19 @@ where
         None => Signal::new(),
     };
     signal.throw_if_aborted()?;
-    let timer = if timeout_ms > 0 {
-        let s = signal.clone();
-        let message = format!(
-            "{source} hard-timeout after {}s",
-            crate::engine::search::util::number_string(timeout_ms as f64 / 1000.0)
-        );
-        Some(tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
-            s.abort(CrawlError::new(message).code("TBOT_CRAWL_DEADLINE"));
-        }))
-    } else {
-        None
-    };
-    let result = with_signal(signal.clone(), signal.race(work(signal.clone()))).await;
-    if let Some(timer) = timer {
-        timer.abort();
+    let work = with_signal(signal.clone(), signal.race(work(signal.clone())));
+    if timeout_ms == 0 {
+        return work.await;
     }
-    result
+    tokio::select! {
+        biased;
+        _=signal.wait_budget(Duration::from_millis(timeout_ms))=>{
+            let err=CrawlError::new(format!("{source} hard-timeout after {}s",timeout_ms as f64/1000.)).code("TBOT_CRAWL_DEADLINE");
+            signal.abort(err.clone());
+            Err(err)
+        }
+        result=work=>result,
+    }
 }
 
 pub async fn delay(ms: u64) -> CrawlResult<()> {

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -21,13 +21,14 @@ struct Inner {
     path: PathBuf,
     budgets: [i64; 2],
     connection: Mutex<Option<Open>>,
-    disabled: AtomicBool,
+    retry_at: Mutex<Option<std::time::Instant>>,
     saving: AtomicUsize,
     saved: tokio::sync::Notify,
 }
 struct Open {
     c: Connection,
     used: [Option<i64>; 2],
+    touched: std::collections::HashSet<(i64, String)>,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Saved {
@@ -44,16 +45,29 @@ impl DiskCache {
             path,
             budgets,
             connection: Mutex::new(None),
-            disabled: AtomicBool::new(false),
+            retry_at: Mutex::new(None),
             saving: AtomicUsize::new(0),
             saved: tokio::sync::Notify::new(),
         }))
     }
     fn with<T>(&self, work: impl FnOnce(&mut Open) -> rusqlite::Result<T>) -> Option<T> {
-        if self.0.disabled.load(Ordering::Relaxed) {
+        if self
+            .0
+            .retry_at
+            .lock()
+            .is_some_and(|at| at > std::time::Instant::now())
+        {
             return None;
         }
         let mut slot = self.0.connection.lock();
+        if self
+            .0
+            .retry_at
+            .lock()
+            .is_some_and(|at| at > std::time::Instant::now())
+        {
+            return None;
+        }
         let result = (|| {
             if slot.is_none() {
                 if let Some(parent) = self.0.path.parent() {
@@ -68,16 +82,23 @@ impl DiskCache {
                 *slot = Some(Open {
                     c,
                     used: [None, None],
+                    touched: Default::default(),
                 });
             }
             work(slot.as_mut().unwrap())
         })();
         match result {
             Ok(value) => Some(value),
-            Err(_) => {
-                if !self.0.disabled.swap(true, Ordering::Relaxed) {
-                    crate::log::log("[Discovery cache] Disk cache is unavailable; continuing with memory and network.");
-                }
+            Err(error) => {
+                use rusqlite::ErrorCode::*;
+                let wait = match error.sqlite_error_code() {
+                    Some(DatabaseBusy | DatabaseLocked) if slot.is_some() => return None,
+                    Some(DatabaseBusy | DatabaseLocked) => Duration::from_millis(300),
+                    // Preserve the file and keep fallback memory/network access.
+                    Some(DatabaseCorrupt | NotADatabase) => Duration::from_secs(300),
+                    _ => Duration::from_secs(2),
+                };
+                *self.0.retry_at.lock() = Some(std::time::Instant::now() + wait);
                 *slot = None;
                 None
             }
@@ -85,9 +106,11 @@ impl DiskCache {
     }
     async fn read(&self, kind: i64, key: String) -> Option<(Vec<u8>, String, i64)> {
         let this = self.clone();
-        tokio::task::spawn_blocking(move || this.with(|Open { c, .. }| {
+        tokio::task::spawn_blocking(move || this.with(|Open { c, touched, .. }| {
             let row = c.query_row("SELECT body,mime,at FROM entries_v1 WHERE kind=?1 AND key=?2 AND length(body)<=?3", params![kind,key,ENTRY_LIMIT as i64], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-            if row.is_some() { c.execute("UPDATE entries_v1 SET used=?3 WHERE kind=?1 AND key=?2",params![kind,key,chrono::Utc::now().timestamp_millis()])?; }
+            // Reading a hit never needs SQLite's write lock. Apply recent
+            // touches in a bounded batch on the next successful insert.
+            if row.is_some() && touched.len()<256 {touched.insert((kind,key));}
             Ok(row)
         }).flatten()).await.ok().flatten()
     }
@@ -96,9 +119,14 @@ impl DiskCache {
             return;
         }
         let this = self.clone();
-        let _ = tokio::task::spawn_blocking(move || this.with(|Open { c, used }| {
+        let _ = tokio::task::spawn_blocking(move || this.with(|Open { c, used, touched }| {
             let slot = &mut used[kind as usize];
             let tx = c.transaction()?;
+            if !touched.is_empty() {
+                let now=chrono::Utc::now().timestamp_millis();
+                let mut touch=tx.prepare_cached("UPDATE entries_v1 SET used=?3 WHERE kind=?1 AND key=?2 AND used<?3-60000")?;
+                for (kind,key) in touched.iter() {touch.execute(params![kind,key,now])?;}
+            }
             let mut total = match *slot {
                 Some(total) => total,
                 None => tx.query_row("SELECT COALESCE(SUM(length(body)),0) FROM entries_v1 WHERE kind=?1",[kind],|r|r.get(0))?,
@@ -115,6 +143,7 @@ impl DiskCache {
                 total -= length;
             }
             tx.commit()?;
+            touched.clear();
 
             *slot = Some(total);
             Ok(())
@@ -129,7 +158,12 @@ impl DiskCache {
     }
 
     pub fn save_image_later(&self, key: String, bytes: Bytes, mime: String) {
-        if self.0.disabled.load(Ordering::Relaxed) {
+        if self
+            .0
+            .retry_at
+            .lock()
+            .is_some_and(|at| at > std::time::Instant::now())
+        {
             return;
         }
         self.0.saving.fetch_add(1, Ordering::SeqCst);
@@ -148,6 +182,7 @@ impl DiskCache {
             }
         });
     }
+    #[cfg(test)]
     pub async fn flush(&self, limit: Duration) {
         let _ = tokio::time::timeout(limit, async {
             loop {
@@ -177,4 +212,32 @@ pub(super) fn metadata_key(endpoint: &str, params: &serde_json::Map<String, Valu
     (params.contains_key("append_to_response")
         && crate::re!(r"^/(?:movie|tv|person)/[1-9][0-9]*$").is_match(endpoint))
         || crate::re!(r"^/collection/[1-9][0-9]*$").is_match(endpoint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn cached_image_remains_readable_while_another_writer_is_busy() {
+        let root = std::env::temp_dir().join(format!("tbot-disk-{:032x}", rand::random::<u128>()));
+        let file = root.join("disk.sqlite");
+        let disk = DiskCache::new(file.clone());
+        disk.write(0, "cover".into(), vec![1, 2, 3], "image/png".into(), 1)
+            .await;
+        let lock = Connection::open(&file).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            disk.image("cover".into()).await.unwrap().0.as_ref(),
+            &[1, 2, 3]
+        );
+        disk.save_metadata("other".into(), &serde_json::json!({"id":1}), 2)
+            .await;
+        assert!(disk.image("cover".into()).await.is_some());
+        lock.execute_batch("ROLLBACK").unwrap();
+        disk.save_metadata("other".into(), &serde_json::json!({"id":2}), 3)
+            .await;
+        assert_eq!(disk.metadata("other".into()).await.unwrap().value["id"], 2);
+        drop((lock, disk));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

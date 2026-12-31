@@ -3,7 +3,7 @@ use super::progress::{
 };
 use super::SearchObj;
 use crate::engine::search::library::write::{
-    with_context, AliasWatch, LiveContext, Observed, ObservedFn,
+    with_context, LiveContext, Observed, ObservedFn, Stats,
 };
 use crate::engine::search::scheduler::{is_rate_limit_error, Hooks, SnapshotHook, SCHEDULER};
 use crate::engine::search::sources;
@@ -25,7 +25,8 @@ pub(super) fn source_timeout_ms(source: &str) -> u64 {
         "Mini4k" => 45_000,
         "BitSearch API" => 30_000,
         "BT4G" => 12_000,
-        "LimeTorrents" => 25_000,
+        // Up to three sequential listing pages plus room for a slow retry.
+        "LimeTorrents" => 50_000,
         "SeedHub" => 35_000,
         "Torrent Claw (VIP)" => 25_000,
         "WatchSoMuch" => 35_000,
@@ -95,6 +96,7 @@ pub(super) fn found_count_from_log(message: &str) -> Option<i64> {
 
 struct Failure {
     message: String,
+    cancelled: bool,
     not_configured: bool,
     rate_limited: bool,
     timed_out: bool,
@@ -104,6 +106,7 @@ impl Failure {
     fn of(err: &CrawlError) -> Self {
         let message = err.message.clone();
         Failure {
+            cancelled: err.code_is("TBOT_CANCELLED"),
             not_configured: crate::re!(r"(?i)not configured").is_match(&message),
 
             rate_limited: is_rate_limit_error(err)
@@ -158,13 +161,38 @@ fn finished_status(src: &mut Row) -> &'static str {
     }
 }
 
+fn storage_observer(
+    obj: Option<Arc<SearchObj>>,
+    source: String,
+) -> Arc<dyn Fn(Stats) + Send + Sync> {
+    Arc::new(move |stats| {
+        let Some(obj) = obj.as_ref() else { return };
+        let mut state = obj.state.lock();
+        if state.is_cancelled || state.is_finished {
+            return;
+        }
+        let src = ensure_source(&mut state, &source);
+        for (key, n) in [
+            ("validated", stats.inserted + stats.known + stats.failed),
+            ("alreadyKnown", stats.known),
+            ("committed", stats.inserted + stats.updated),
+            ("rejected", stats.rejected),
+            ("storageFailed", stats.failed),
+        ] {
+            let total = num_of(src, key) + n as f64;
+            src.insert(key.into(), f64_json(total));
+        }
+    })
+}
+
 fn settle(obj: &SearchObj, source: &str, saved: usize, failure: Option<Failure>) {
     let mut state = obj.state.lock();
+    if state.is_cancelled || state.is_finished {
+        return;
+    }
     state.completed_tasks += 1;
 
-    if failure.is_none() || !state.is_cancelled {
-        state.new_torrents += saved as i64;
-    }
+    state.new_torrents += saved as i64;
 
     let Some(src) = state.sources.get_mut(source) else {
         return;
@@ -172,6 +200,24 @@ fn settle(obj: &SearchObj, source: &str, saved: usize, failure: Option<Failure>)
     let active = num_of(src, "activeTasks") - 1.0;
     src.insert("activeTasks".into(), f64_json(active));
     let last = active <= 0.0;
+    if num_of(src, "storageFailed") > 0.0 {
+        let partial = num_of(src, "found") > 0.0;
+        src.insert("partial".into(), json!(partial));
+        src.insert(
+            "error".into(),
+            json!("Some results could not be stored on this device. Check free space and retry."),
+        );
+        src.insert("lastErrorKind".into(), json!("local_storage"));
+        if last {
+            src.insert(
+                "status".into(),
+                json!(if partial { "completed" } else { "failed" }),
+            );
+            src.insert("finishedAt".into(), json!(iso_now()));
+            refresh_rate(src);
+        }
+        return;
+    }
     let Some(failure) = failure else {
         if last {
             let status = finished_status(src);
@@ -181,6 +227,14 @@ fn settle(obj: &SearchObj, source: &str, saved: usize, failure: Option<Failure>)
         }
         return;
     };
+    if failure.cancelled {
+        if last {
+            src.insert("status".into(), json!("cancelled"));
+            src.insert("finishedAt".into(), json!(iso_now()));
+            refresh_rate(src);
+        }
+        return;
+    }
     let found = num_of(src, "found") > 0.0;
     if last {
         let status = if failure.not_configured {
@@ -227,7 +281,6 @@ pub(super) async fn run_task(
     engine: Shared,
     obj: Option<Arc<SearchObj>>,
     task: PlannedTask,
-    alias: AliasWatch,
 ) -> usize {
     let source = task.name.clone();
     if obj.as_ref().is_some_and(|o| o.is_cancelled()) {
@@ -305,13 +358,12 @@ pub(super) async fn run_task(
             committed_inserts.clone(),
         );
         move |signal: Signal| -> BoxFuture<'static, CrawlResult<usize>> {
-            let (run, obj, source, engine, log, alias, inserted) = (
+            let (run, obj, source, engine, log, inserted) = (
                 run.clone(),
                 obj.clone(),
                 source.clone(),
                 engine.clone(),
                 log.clone(),
-                alias.clone(),
                 inserted.clone(),
             );
             async move {
@@ -322,6 +374,10 @@ pub(super) async fn run_task(
                 let cancel_obj = obj.clone();
                 let cancel_signal = signal.clone();
                 let context = Arc::new(LiveContext {
+                    checkpoints: obj
+                        .as_ref()
+                        .map(|o| o.checkpoints.clone())
+                        .unwrap_or_default(),
                     source: source.clone(),
                     affected_hashes: Mutex::new(HashSet::new()),
                     holding: obj
@@ -343,7 +399,24 @@ pub(super) async fn run_task(
                         signal.clone(),
                         inserted,
                     )),
-                    alias,
+                    on_partial: {
+                        let (obj, name) = (obj.clone(), source.clone());
+                        Arc::new(move |reason| {
+                            if let Some(obj) = &obj {
+                                let mut state = obj.state.lock();
+                                if state.is_cancelled || state.is_finished {
+                                    return;
+                                }
+                                let src = ensure_source(&mut state, &name);
+                                src.insert("partial".into(), json!(true));
+                                src.insert(
+                                    "coverage".into(),
+                                    json!({"partial":true,"reason":reason}),
+                                );
+                            }
+                        })
+                    },
+                    on_storage: storage_observer(obj.clone(), source.clone()),
                 });
                 let work = run(log, signal.clone());
                 let count = if progressive {
@@ -375,24 +448,19 @@ pub(super) async fn run_task(
         }
     };
 
-    let asked = std::time::Instant::now();
     let result = SCHEDULER.run(&source, Arc::new(attempt), hooks).await;
-    crate::engine::search::request_log::profile(|| {
-        format!(
-            "task source={source:?} ms={} ok={}",
-            asked.elapsed().as_millis(),
-            result.is_ok()
-        )
-    });
     let committed = committed_inserts.lock().len();
     let (saved, failure) = match result {
         Ok(count) => (count.max(committed), None),
         Err(err) => {
-            crate::log::log(format!(
-                "[On-Demand Search] Task for {source} failed: {}",
-                err.message
-            ));
-            (committed, Some(Failure::of(&err)))
+            let failure = Failure::of(&err);
+            if !failure.cancelled {
+                crate::log::log(format!(
+                    "[On-Demand Search] Task for {source} failed: {}",
+                    err.message
+                ));
+            }
+            (committed, Some(failure))
         }
     };
     if let Some(obj) = &obj {

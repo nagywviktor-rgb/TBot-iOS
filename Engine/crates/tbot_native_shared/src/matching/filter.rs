@@ -1,3 +1,4 @@
+use super::decisions::Verdict;
 mod recovery;
 use super::super::resources::{identity, kind as resource_kind};
 use super::{evidence, grammar::*, lexical::*, normalize_words, policy::*, size, text, truthy};
@@ -442,6 +443,12 @@ fn overlay(tor: &Value, mut d: Value, opts: &Value) -> Value {
             .collect::<Vec<_>>()
             .join(" ")
     };
+    if !year_text.is_empty() && kind(opts) == "movie" && recovery::shortened_article(&s, opts) {
+        d["keep"] = json!(false);
+        d["reason"] = json!("year_conflict");
+        d["yearConflict"] = json!(true);
+        return d;
+    }
     let common = evidence::non_feature_reason(&json!(s), opts);
     if !common.is_empty() {
         d["keep"] = json!(false);
@@ -690,12 +697,13 @@ pub fn diagnose(tor: &Value, q: &[String], zh: &[String], opts: &Value) -> Resul
                 return Ok(d);
             }
         }
-        for found in [subtitle(&surfaces, opts), main_title(&surfaces, opts)] {
-            if let Some((alias, tokens)) = found {
-                let d = derived(tor, opts, alias, &tokens)?;
-                if truthy(&d["keep"]) {
-                    return Ok(d);
-                }
+        for (alias, tokens) in [subtitle(&surfaces, opts), main_title(&surfaces, opts)]
+            .into_iter()
+            .flatten()
+        {
+            let d = derived(tor, opts, alias, &tokens)?;
+            if truthy(&d["keep"]) {
+                return Ok(d);
             }
         }
     }
@@ -759,6 +767,8 @@ pub fn item_parts(opts: &Value) -> (Vec<String>, Vec<String>) {
     )
 }
 pub fn listing(input: &Value, opts: &Value) -> Result<bool, String> {
+    let enriched = super::variants::with_aliases(opts);
+    let opts = enriched.as_ref();
     if !truthy(opts) {
         return Ok(true);
     }
@@ -819,6 +829,7 @@ pub(super) fn lenient(opts: &Value) -> bool {
 fn unmarked(mut row: Value) -> Value {
     if let Some(o) = row.as_object_mut() {
         o.remove("less_certain");
+        o.remove("uncertainty_reason");
     }
     row
 }
@@ -909,12 +920,16 @@ fn into_arr(v: Value) -> Vec<Value> {
     }
 }
 pub fn explain(raw: &Value, opts: &Value) -> Result<Value, String> {
+    let enriched = super::variants::with_aliases(opts);
+    let opts = enriched.as_ref();
     if truthy(raw) && !raw.is_array() {
         return Err("rawItems must be an array".into());
     }
     let _batch = super::policy::batch();
     let (rest, side) = prepared(raw);
-    let list = into_arr(merge(&Value::Array(rest))?);
+    let list = into_arr(merge(&Value::Array(
+        rest.into_iter().map(unmarked).collect(),
+    ))?);
     let (q, zh) = item_parts(opts);
     let passthrough = q.is_empty() && zh.is_empty();
     let mut kept = vec![];
@@ -930,10 +945,22 @@ pub fn explain(raw: &Value, opts: &Value) -> Result<Value, String> {
         for (k, v) in d.as_object().unwrap() {
             row[k] = v.clone()
         }
-        if truthy(&row["keep"]) {
-            kept.push(row)
-        } else {
-            dropped.push(row)
+        match verdict(tor, &q, &zh, opts, None, lenient(opts))? {
+            Verdict::Keep => {
+                row["verdict"] = json!("recommended");
+                kept.push(row)
+            }
+            Verdict::LessCertain(reason) => {
+                row["initialReason"] = row["reason"].clone();
+                row["reason"] = json!(reason);
+                row["keep"] = json!(true);
+                row["verdict"] = json!("less_certain");
+                kept.push(row)
+            }
+            Verdict::Drop => {
+                row["verdict"] = json!("dropped");
+                dropped.push(row)
+            }
         }
     }
     Ok(
@@ -962,6 +989,9 @@ fn rescue_allowed(tor: &Value, diagnosis: Value, opts: &Value) -> bool {
     if resource_kind::describe(tor)["kind"] == "cloud" {
         title = resource_kind::matching_title(&title)
     }
+    if recovery::ambiguous_fragment(&title, opts) {
+        return false;
+    }
     if diagnosis["reason"] == "no_title_match" && !recovery_title(&title, opts) {
         return false;
     }
@@ -978,6 +1008,8 @@ pub(super) fn keep_projections(
     input_ids: &[String],
     opts: &Value,
 ) -> Result<Vec<identity::Projection>, String> {
+    let enriched = super::variants::with_aliases(opts);
+    let opts = enriched.as_ref();
     let _batch = super::policy::batch();
     let (rows, ids): (Vec<Value>, Vec<String>) = repaired(raw)
         .into_iter()
@@ -1001,7 +1033,8 @@ pub(super) fn keep_projections(
     for (mut p, v) in merged.into_iter().zip(verdicts) {
         match v? {
             Verdict::Keep => kept.push(p),
-            Verdict::LessCertain => {
+            Verdict::LessCertain(reason) => {
+                p.item["uncertainty_reason"] = json!(reason);
                 p.item["less_certain"] = json!(true);
                 kept.push(p)
             }
@@ -1010,12 +1043,7 @@ pub(super) fn keep_projections(
     }
     Ok(kept)
 }
-enum Verdict {
-    Keep,
-    LessCertain,
-    Drop,
-}
-const JUDGED: [&str; 6] = [
+pub(super) const JUDGED: [&str; 6] = [
     "title",
     "clean_title",
     "category",
@@ -1023,7 +1051,7 @@ const JUDGED: [&str; 6] = [
     "magnetLink",
     "alist_path",
 ];
-pub(super) fn judged(item: &Value) -> Value {
+fn judged(item: &Value) -> Value {
     match item.as_object() {
         Some(o) => Value::Object(
             JUDGED
@@ -1062,39 +1090,37 @@ fn verdict(
     if q.is_empty() && zh.is_empty() {
         return Ok(Verdict::Keep);
     }
-    let row = judged(item);
-    let mut diagnosis = None;
-    if super::decisions::keep(options, &row, || {
-        let d = judge(item, &row, q, zh, opts)?;
-        let keep = truthy(&d["keep"]);
-        diagnosis = Some(d);
-        Ok(keep)
-    })? {
-        return Ok(Verdict::Keep);
-    }
-
-    if forgiving
-        && super::decisions::rescue(options, &row, || {
-            let d = match diagnosis.take() {
-                Some(d) => d,
-                None => judge(item, &row, q, zh, opts)?,
-            };
-            let reason = text(&d["reason"]);
-            let allowed = rescue_allowed(&row, d.clone(), opts);
-            if super::cross_checking() {
-                assert_eq!(
-                    allowed,
-                    rescue_allowed(item, d, opts),
-                    "a less-certain check read a row field outside JUDGED"
-                )
+    super::decisions::cached(options, item, || {
+        let row = judged(item);
+        let diagnosis = judge(item, &row, q, zh, opts)?;
+        if truthy(&diagnosis["keep"]) {
+            let title = text(&row["title"]);
+            if truthy(&opts["lessCertain"]) && season_conflict(&title, opts) {
+                return Ok(Verdict::LessCertain("season_outside_known_range"));
             }
-            Ok(allowed.then_some(reason))
-        })?
-        .is_some()
-    {
-        return Ok(Verdict::LessCertain);
-    }
-    Ok(Verdict::Drop)
+            if forgiving && recovery::shortened_article(&title, opts) {
+                return Ok(Verdict::LessCertain("shortened_title"));
+            }
+            return Ok(Verdict::Keep);
+        }
+        if forgiving {
+            let allowed = if super::cross_checking() {
+                let projected = rescue_allowed(&row, diagnosis.clone(), opts);
+                assert_eq!(
+                    projected,
+                    rescue_allowed(item, diagnosis, opts),
+                    "a less-certain check read a row field outside JUDGED"
+                );
+                projected
+            } else {
+                rescue_allowed(&row, diagnosis, opts)
+            };
+            if allowed {
+                return Ok(Verdict::LessCertain("alternate_title"));
+            }
+        }
+        Ok(Verdict::Drop)
+    })
 }
 const ROWS_PER_WORKER: usize = 32;
 fn each_row<T: Send>(rows: &[identity::Projection], decide: impl Fn(&Value) -> T + Sync) -> Vec<T> {

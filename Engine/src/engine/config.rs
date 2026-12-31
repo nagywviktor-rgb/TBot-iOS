@@ -92,6 +92,7 @@ impl Config {
         usable_secret(&self.raw(key).unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub fn set(&self, key: &str, value: &str) {
         self.values
             .write()

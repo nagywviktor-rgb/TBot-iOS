@@ -90,6 +90,37 @@ pub fn non_feature_reason(input: &Value, opts: &Value) -> &'static str {
     let e = content_text(&json!(body), opts);
     let video =
         video_evidence(&body) || test(r"\bs\d{1,2}[ ._-]*e\d+\b|\b\d{1,2}x\d{2,3}\b", &e, true);
+    // These are format/package markers in the remainder after title removal.
+    // "Movie + Extras", a video with subtitles and a movie named Game are valid.
+    if test(
+        r"\b(?:ps[345]|xbox(?: one| 360)?|nintendo switch|playstation [345]) (?:video )?game\b",
+        &e,
+        true,
+    ) {
+        return "non_video";
+    }
+    if test(r"\b(?:subtitles?|subs) only\b|\bsub ?pack\b", &e, true) {
+        // Subtitle availability is also a common language/track label on a video.
+        let tracks = test(r"\.(?:mkv|mp4|avi|mov|m2ts|iso)\s*$", &body, true)
+            && test(
+                r"\b(?:audio|full movie|with subs|with subtitles|[ehx][ .]?26[45]|[0-9]{3,4}p|blu ?ray|web ?dl)\b",
+                &e,
+                true,
+            );
+        if !tracks {
+            return "non_video";
+        }
+    }
+    if test(
+        r"\b(?:extras?|bonus(?: material| content| features?)?) only\b",
+        &e,
+        true,
+    ) || (test(r"(?:^| )花絮(?:合集|集锦|集錦)?(?: |$)", &e, false)
+        && !test(r"正片|完整电影|完整電影|(?:电影|電影) ?花絮", &e, false)
+        && !test(r"[+＋含]\s*花絮", &body, false))
+    {
+        return "extra_content";
+    }
     if test(
         r"\.(?:epub|mobi|srt|ass|ssa|nfo|txt|exe|msi|dmg|apk|deb|rpm)\s*$",
         &body,
@@ -123,7 +154,7 @@ pub fn non_feature_reason(input: &Value, opts: &Value) -> &'static str {
         return "non_video";
     }
     if test(
-        r"\b(?:trailers?|teasers?|featurettes?|sample|deleted scenes?|behind the scenes|making of|on the set|bonus features?|bonus (?:discs?|dvds?|bd)|special features?|appendices)\b|预告片|先导预告|幕后花絮",
+        r"\b(?:trailers?|teasers?|previews?|outtakes?|scene packs?|featurettes?|sample|deleted scenes?|behind the scenes|making of|on the set|bonus features?|bonus (?:discs?|dvds?|bd)|special features?|appendices)\b|预告片|預告片|先导预告|幕后花絮|幕後花絮|制作特辑|製作特輯",
         &e,
         true,
     ) {
@@ -148,9 +179,7 @@ pub fn non_feature_reason(input: &Value, opts: &Value) -> &'static str {
             return "extra_content";
         }
     }
-    if test(r"(?:^|\s)花絮(?=\s|$)", &body, false) {
-        return "extra_content";
-    }
+
     ""
 }
 pub fn listing_fields(input: &Value) -> Value {

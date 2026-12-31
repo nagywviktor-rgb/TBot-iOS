@@ -521,13 +521,13 @@ fn compute_extra_latin(s: &str, q: &[String]) -> Vec<String> {
         tag(&w[i])
             && (!language_word(&w[i])
                 || (i > 0 && tag(&w[i - 1]))
-                || w.get(i + 1).is_some_and(|t| tag(t)))
+                || w.get(i + 1).is_some_and(&tag))
     };
     let at = w.iter().position(|t| q.contains(t) && !generic(t));
     let mut start = 0;
     if let Some(at) = at {
-        for i in 0..at {
-            if scene(&w[i]) && !q.contains(&w[i]) && lead(i) {
+        for (i, word) in w.iter().enumerate().take(at) {
+            if scene(word) && !q.contains(word) && lead(i) {
                 start = i + 1
             }
         }
@@ -661,12 +661,21 @@ fn compute_leftover(s: &str, zh: &[String]) -> Vec<String> {
         "",
         false,
     );
-    let mut noise = CJK_EDITION_NOISE.to_vec();
-    noise.sort_by_key(|s| std::cmp::Reverse(s.encode_utf16().count()));
+    static NOISE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let noise = NOISE.get_or_init(|| {
+        let mut table = CJK_EDITION_NOISE.to_vec();
+        table.sort_by_key(|s| std::cmp::Reverse(s.encode_utf16().count()));
+        table
+    });
     loop {
         let old = blob.clone();
-        for s in &noise {
-            blob = blob.replace(s, "")
+        for &s in noise {
+            if blob.is_empty() {
+                return vec![];
+            }
+            if blob.contains(s) {
+                blob = blob.replace(s, "");
+            }
         }
         if blob.is_empty() || old == blob {
             break;
@@ -840,8 +849,8 @@ pub fn alternate(leaf: &str, q: &[String], year: &str) -> bool {
     };
     let end = at + q.len();
     let name: Vec<&String>;
-    let after: &[String];
-    if at == 0 {
+
+    let after: &[String] = if at == 0 {
         if !matches!(w.get(end).map(String::as_str), Some("\u{1}" | "\u{2}")) {
             return false;
         }
@@ -850,7 +859,7 @@ pub fn alternate(leaf: &str, q: &[String], year: &str) -> bool {
             return false;
         };
         name = rest[..stop].iter().filter(|t| !mark(t)).collect();
-        after = &rest[stop..]
+        &rest[stop..]
     } else {
         let sep = w[at - 1].as_str();
         if !matches!(sep, "\u{1}" | "\u{2}")
@@ -862,8 +871,8 @@ pub fn alternate(leaf: &str, q: &[String], year: &str) -> bool {
         if name.iter().any(|t| mark(t) || scene(t)) {
             return false;
         }
-        after = &w[end..]
-    }
+        &w[end..]
+    };
     !name.is_empty()
         && !name.iter().any(|t| {
             t.chars().any(|c| c.is_ascii_digit()) || matches!(t.as_str(), "the" | "of" | "and")

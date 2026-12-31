@@ -18,7 +18,7 @@ jobs:
   build:
     if: github.event.repository.private == false && github.ref == 'refs/heads/main'
     runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '26.0'
       LIBRARY: Engine/target/aarch64-apple-ios/release/libtbot_mobile.a
@@ -27,52 +27,72 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Identify the compiler and SDK used by the native libraries
+        id: toolchain
+        run: |
+          set -euo pipefail
+          rustc -Vv
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          fingerprint="$({ rustc -Vv; cargo -V; xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version; xcrun --sdk macosx --show-sdk-version; } | shasum -a 256 | cut -d ' ' -f 1)"
+          echo "version=$fingerprint" >> "$GITHUB_OUTPUT"
+          echo "host=$(rustc -vV | awk '/^host:/ {print $2}')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         id: engine
         with:
           path: ${{ env.LIBRARY }}
-          key: iphone-lib-v2-${{ hashFiles('Engine/Cargo.*', 'Engine/crates/**/Cargo.toml', 'Engine/src/**', 'Engine/crates/**/src/**') }}
+          key: iphone-lib-v4-${{ runner.arch }}-${{ steps.toolchain.outputs.version }}-aarch64-apple-ios-${{ env.IPHONEOS_DEPLOYMENT_TARGET }}-release-staticlib-${{ hashFiles('Engine/Cargo.lock', 'Engine/Cargo.toml', 'Engine/**/Cargo.toml', 'Engine/.cargo/**', 'Engine/**/build.rs', 'Engine/src/**', 'Engine/crates/**/src/**') }}
       - name: Check Swift before compiling engine
-        if: steps.engine.outputs.cache-hit != 'true'
         run: |
-          xcodebuild -version
           xcrun --sdk iphoneos swiftc -typecheck -parse-as-library -swift-version 5 -target arm64-apple-ios26.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -import-objc-header App/Engine.h App/*.swift
       - name: Test presentation logic with offline fixtures
         run: |
           MACOSX_DEPLOYMENT_TARGET=14.0 xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library \
-            App/SearchResults.swift App/CloudModels.swift App/MiniAccount.swift App/DetailSwipe.swift App/DetailTransition.swift \
+            App/AsyncWork.swift App/BrowseTravel.swift App/SearchResults.swift App/CloudModels.swift App/MiniAccount.swift App/DetailSwipe.swift App/DetailTransition.swift \
             Tests/PresentationTests.swift Tests/DetailRendering.swift -o "$RUNNER_TEMP/presentation-tests"
           "$RUNNER_TEMP/presentation-tests"
       - uses: actions/cache/restore@v4
         id: cargo
-        if: steps.engine.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            Engine/target/debug/.fingerprint
+            Engine/target/debug/deps
+            Engine/target/debug/build
             Engine/target/aarch64-apple-ios/release/.fingerprint
             Engine/target/aarch64-apple-ios/release/deps
             Engine/target/aarch64-apple-ios/release/build
             Engine/target/release/.fingerprint
             Engine/target/release/deps
             Engine/target/release/build
-          key: iphone-cargo-v3-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock', 'Engine/crates/**/Cargo.toml', 'Engine/crates/**/src/**') }}
+          key: iphone-cargo-v5-${{ runner.arch }}-${{ steps.toolchain.outputs.version }}-host-test-ios-${{ env.IPHONEOS_DEPLOYMENT_TARGET }}-release-${{ hashFiles('Engine/Cargo.lock', 'Engine/Cargo.toml', 'Engine/**/Cargo.toml', 'Engine/.cargo/**') }}
           restore-keys: |
-            iphone-cargo-v3-${{ runner.arch }}-${{ hashFiles('Engine/Cargo.lock') }}-
-            iphone-cargo-v3-${{ runner.arch }}-
+            iphone-cargo-v5-${{ runner.arch }}-${{ steps.toolchain.outputs.version }}-host-test-ios-${{ env.IPHONEOS_DEPLOYMENT_TARGET }}-release-
+      - name: Test Rust workspace with offline fixtures
+        run: |
+          targets=(--target "${{ steps.toolchain.outputs.host }}")
+          if [[ "${{ steps.engine.outputs.cache-hit }}" != true ]]; then
+            rustup target add aarch64-apple-ios
+            targets+=(--target aarch64-apple-ios)
+          fi
+          cargo fetch --manifest-path Engine/Cargo.toml --locked "${targets[@]}"
+          cargo test --manifest-path Engine/Cargo.toml --workspace --locked --offline
       - name: Compile on-device engine
         if: steps.engine.outputs.cache-hit != 'true'
         run: |
-          rustup target add aarch64-apple-ios
-          cargo rustc --manifest-path Engine/Cargo.toml --release --locked --target aarch64-apple-ios --lib --crate-type staticlib
+          cargo rustc --manifest-path Engine/Cargo.toml --release --locked --offline --target aarch64-apple-ios --lib --crate-type staticlib
       - uses: actions/cache/save@v4
-        if: steps.engine.outputs.cache-hit != 'true' && steps.cargo.outputs.cache-hit != 'true'
+        if: steps.cargo.outputs.cache-hit != 'true'
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
+            Engine/target/debug/.fingerprint
+            Engine/target/debug/deps
+            Engine/target/debug/build
             Engine/target/aarch64-apple-ios/release/.fingerprint
             Engine/target/aarch64-apple-ios/release/deps
             Engine/target/aarch64-apple-ios/release/build

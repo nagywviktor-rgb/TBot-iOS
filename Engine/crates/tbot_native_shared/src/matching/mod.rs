@@ -9,8 +9,10 @@ mod policy;
 mod size;
 mod sort;
 mod tables;
+mod variants;
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
+pub use variants::title_variants;
 fn truthy(v: &Value) -> bool {
     super::truthy(v)
 }
@@ -198,7 +200,7 @@ fn dispatch_inner(function: &str, args: &[Value]) -> Option<Result<Value, String
         "search-query.hasCjkChars" => json!(text(a(0)).chars().any(
             |c| matches!(c,'\u{3400}'..='\u{9fff}'|'\u{3040}'..='\u{30ff}'|'\u{ac00}'..='\u{d7af}')
         )),
-        "search-query.meetsMinQueryLength" => json!(trim(&text(a(0))).encode_utf16().count() >= 2),
+        "search-query.meetsMinQueryLength" => json!(trim(&text(a(0))).chars().count() >= 2),
         "stack-match.normalizeWords" => json!(normalize_words(&text(a(0)))),
         "stack-match.stripTrailingReleaseGroup" => json!(strip_trailing_release_group(&text(a(0)))),
         "stack-match.phraseMatch" => {

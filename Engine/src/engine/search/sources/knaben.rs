@@ -4,8 +4,8 @@ use crate::engine::search::library::write::save_torrents;
 use crate::engine::search::sources::runtime::row_of;
 use crate::engine::search::task::{CrawlError, CrawlResult};
 use crate::engine::search::util::{
-    encode_uri_component, format_bytes, int_or_zero, iso, iso_now, js_string, number_or_zero,
-    parse_date, truthy, truthy_opt, Row,
+    encode_uri_component, format_bytes, int_or_zero, iso, js_string, number_or_zero, parse_date,
+    Row,
 };
 use crate::engine::search::{Log, ReportFn};
 use crate::engine::shared;
@@ -28,27 +28,18 @@ pub(crate) async fn source_meta(source: &str, seeders: Value, leechers: Value) -
     }
 }
 
-pub(crate) fn js_date_iso(value: &Value) -> CrawlResult<String> {
-    let ms = match value {
-        Value::Number(n) => n
-            .as_f64()
-            .filter(|f| f.is_finite())
-            .map(|f| f.trunc() as i64),
-        Value::Bool(b) => Some(*b as i64),
-        Value::Null => Some(0),
-        other => parse_date(&js_string(Some(other))),
-    };
-
-    ms.filter(|ms| ms.unsigned_abs() <= 8_640_000_000_000_000)
-        .map(iso)
-        .ok_or_else(|| CrawlError::new("Invalid time value"))
+pub(crate) fn publication_date(value: Option<&Value>) -> Option<String> {
+    let ms = match value? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => parse_date(s),
+        _ => None,
+    }?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .filter(|d| d.timestamp() > 0)
+        .map(|_| iso(ms))
 }
 
 fn endpoint(engine: &Shared) -> String {
-    #[cfg(any())]
-    if let Some(url) = engine.config.raw("TBOT_TEST_KNABEN_URL") {
-        return url;
-    }
     let _ = engine;
     KNABEN_API.to_string()
 }
@@ -56,36 +47,37 @@ fn endpoint(engine: &Shared) -> String {
 async fn rows_from_hits(hits: &[Value]) -> CrawlResult<Vec<Row>> {
     let mut rows = Vec::new();
     for h in hits {
-        if !(truthy_opt(h.get("hash")) && truthy_opt(h.get("title")) && truthy_opt(h.get("bytes")))
-        {
+        let Some(title) = h
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if number_or_zero(h.get("bytes")) <= 0.0 {
             continue;
         }
-        let title = js_string(h.get("title"));
         let info_hash = js_string(h.get("hash")).to_lowercase();
         if !crate::re!(r"^[0-9a-f]{40}$").is_match(&info_hash) {
             continue;
         }
 
         let listed = js_string(h.get("magnetUrl"));
-        let listed_matches = listed.to_ascii_lowercase().starts_with("magnet:")
-            && crate::re!(r"(?i)xt=urn:btih:([0-9a-f]{40})")
-                .captures(&listed)
-                .is_some_and(|c| c[1].eq_ignore_ascii_case(&info_hash));
+        let listed_matches =
+            crate::engine::search::crawl_utils::magnet_btih(&listed).as_ref() == Some(&info_hash);
         let magnet = if listed_matches {
             listed
         } else {
             format!(
                 "magnet:?xt=urn:btih:{info_hash}&dn={}&tr=udp://tracker.opentrackr.org:1337/announce&tr=udp://tracker.openbittorrent.com:80/announce&tr=udp://tracker.coppersurfer.tk:6969/announce",
-                encode_uri_component(&title)
+                encode_uri_component(title)
             )
         };
         let bytes = h.get("bytes").cloned().unwrap_or(Value::from(0));
         let seeders = h.get("seeders").cloned().unwrap_or(Value::Null);
         let peers = h.get("peers").cloned().unwrap_or(Value::Null);
-        let published = match h.get("date") {
-            Some(date) if truthy(date) => js_date_iso(date)?,
-            _ => iso_now(),
-        };
+        let published = publication_date(h.get("date"));
         let mut row = row_of(json!({
             "title": title,
             "info_hash": info_hash,
@@ -94,7 +86,7 @@ async fn rows_from_hits(hits: &[Value]) -> CrawlResult<Vec<Row>> {
             "size_text": format_bytes(number_or_zero(Some(&bytes))),
             "seeders": int_or_zero(Some(&seeders)),
             "leechers": int_or_zero(Some(&peers)),
-            "category": guess_category(&title),
+            "category": guess_category(title),
             "source": SOURCE,
             "published_date": published,
         }));
@@ -151,10 +143,6 @@ async fn category_hits(engine: &Shared, keyword: &str, category: u32) -> CrawlRe
     .await
 }
 
-pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<usize> {
-    search_with_report(engine, keyword, log, None).await
-}
-
 pub async fn search_with_report(
     engine: &Shared,
     keyword: &str,
@@ -164,12 +152,8 @@ pub async fn search_with_report(
     log(&format!("Querying Knaben API for \"{keyword}\"..."));
     let result = async {
         let (movies, tv) = tokio::join!(category_hits(engine, keyword, MOVIES), category_hits(engine, keyword, TV));
-        if let Some(report) = &report {
-            let answered = usize::from(movies.is_ok()) + usize::from(tv.is_ok());
-            report(json!({"pagesRequested":2,"pagesFetched":answered,"partial":answered<2,
-                "reason":if answered<2 { "A Knaben category failed; movie/TV coverage is incomplete." } else { "" }}));
-        }
-
+        let answered=usize::from(movies.is_ok())+usize::from(tv.is_ok());
+        let limited=[movies.as_ref().err(),tv.as_ref().err()].into_iter().flatten().find(|err|crate::engine::search::scheduler::is_rate_limit_error(err)).cloned();
         let (movies, tv) = match (movies, tv) {
             (Ok(movies), Ok(tv)) => (movies, tv),
             (Ok(movies), Err(err)) => {
@@ -188,15 +172,39 @@ pub async fn search_with_report(
             }
         };
 
-        let film_hashes: std::collections::HashSet<String> = movies.iter().map(|h| js_string(h.get("hash")).to_lowercase()).collect();
-        let hits: Vec<Value> = movies.into_iter().chain(tv.into_iter().filter(|h| !film_hashes.contains(&js_string(h.get("hash")).to_lowercase()))).collect();
-        let rows = rows_from_hits(&hits).await?;
+        let mut rows=rows_from_hits(&movies).await?;
+        let mut shows=rows_from_hits(&tv).await?;
+        let rejected=movies.len()+tv.len()-rows.len()-shows.len();
+        rows.append(&mut shows);
+        rows=crate::engine::search::crawl_utils::dedupe_torrent_rows(rows);
+        if let Some(report)=&report {
+            report(json!({"pagesRequested":2,"pagesFetched":answered,"rejected":rejected,"partial":answered<2||rejected>0,
+                "reason":if answered<2 {"A Knaben category failed."}else if rejected>0 {"Some Knaben rows were malformed."}else{""}}));
+        }
+        if rows.is_empty() && rejected>0{return Err(limited.unwrap_or_else(||CrawlError::new("Invalid Knaben results.")));}
         log(&format!("Knaben search: Found {} results. Saving...", rows.len()));
-        save_torrents(engine, rows).await.map_err(CrawlError::new)
+        let saved=save_torrents(engine, rows).await.map_err(CrawlError::new)?;
+        if let Some(err)=limited {return Err(err);}
+        Ok(saved)
     }
     .await;
     if let Err(err) = &result {
         log(&format!("Knaben on-demand search failed: {}", err.message));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn bad_optional_date_is_unknown() {
+        let hits = vec![
+            json!({"title":"Example","hash":"a".repeat(40),"bytes":500,"date":"not a date"}),
+            json!({"title":"Other","bytes":2,"hash":"invalid"}),
+        ];
+        let rows = rows_from_hits(&hits).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0]["published_date"].is_null());
+    }
 }

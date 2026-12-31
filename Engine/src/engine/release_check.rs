@@ -114,7 +114,7 @@ impl Record {
         {
             return false;
         }
-        if self.upcoming.iter().filter(same_digital).any(|e| future(e)) {
+        if self.upcoming.iter().filter(same_digital).any(&future) {
             return true;
         }
 
@@ -386,21 +386,15 @@ fn parse_releases(v: &Value, today: NaiveDate) -> Result<(Vec<Evidence>, Vec<Evi
 struct Store {
     path: PathBuf,
     connection: Arc<Mutex<Option<Connection>>>,
-    #[cfg(any())]
-    opens: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Store {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
             connection: Arc::default(),
-            #[cfg(any())]
-            opens: Arc::default(),
         }
     }
     fn open(&self) -> Result<Connection, String> {
-        #[cfg(any())]
-        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|_| "Could not create the release cache.".to_string())?;
@@ -519,6 +513,7 @@ type Fetch = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Value, Failure>> + 
 struct Cache {
     memory: IndexMap<String, Record>,
     pending: HashMap<String, u64>,
+    forced_at: HashMap<String, i64>,
     generation: u64,
     token_digest: String,
 }
@@ -536,12 +531,20 @@ impl Cache {
             self.memory.shift_remove_index(0);
         }
     }
-    fn admit(&mut self, key: &str, record: &Record, now: i64) -> Option<u64> {
-        if record.fresh_for(now, &self.token_digest)
+    fn admit(&mut self, key: &str, record: &Record, now: i64, force: bool) -> Option<u64> {
+        if (!force && record.fresh_for(now, &self.token_digest))
             || self.pending.contains_key(key)
             || self.pending.len() >= MAX_PENDING
         {
             return None;
+        }
+        if force {
+            self.forced_at
+                .retain(|_, ts| now >= *ts && now.saturating_sub(*ts) < 10);
+            if self.forced_at.contains_key(key) || self.forced_at.len() >= MAX_PENDING {
+                return None;
+            }
+            self.forced_at.insert(key.to_string(), now);
         }
         self.generation = self.generation.wrapping_add(1);
         self.pending.insert(key.to_string(), self.generation);
@@ -550,6 +553,7 @@ impl Cache {
     fn select(
         &mut self,
         titles: &[Title],
+        forced: &HashSet<String>,
         mut records: HashMap<String, Record>,
         now: i64,
     ) -> Selection {
@@ -570,7 +574,7 @@ impl Cache {
             if record.fresh_for(now, &self.token_digest) {
                 self.remember(key.clone(), record.clone());
             }
-            if let Some(generation) = self.admit(&key, &record, now) {
+            if let Some(generation) = self.admit(&key, &record, now, forced.contains(&key)) {
                 selected
                     .launches
                     .push((key.clone(), generation, record.clone()));
@@ -594,12 +598,6 @@ struct Service {
     commits: tokio::sync::Mutex<()>,
 
     token: Mutex<Option<String>>,
-    #[cfg(any())]
-    before_load: Mutex<Option<Arc<LoadBarrier>>>,
-    #[cfg(any())]
-    after_load: Mutex<Option<Arc<LoadBarrier>>>,
-    #[cfg(any())]
-    disk_loads: std::sync::atomic::AtomicUsize,
 }
 impl Service {
     fn new(path: PathBuf, fetch: Fetch) -> Arc<Self> {
@@ -612,12 +610,6 @@ impl Service {
             cooldown: Mutex::new(None),
             commits: tokio::sync::Mutex::new(()),
             token: Mutex::new(None),
-            #[cfg(any())]
-            before_load: Mutex::new(None),
-            #[cfg(any())]
-            after_load: Mutex::new(None),
-            #[cfg(any())]
-            disk_loads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
     async fn sync_token(&self, token: &str) {
@@ -639,6 +631,7 @@ impl Service {
                 }
             }
             cache.pending.clear();
+            cache.forced_at.clear();
         }
         let _ = self.store.expire_incomplete().await;
 
@@ -774,14 +767,28 @@ impl Service {
         }
         r
     }
-    async fn batch(self: &Arc<Self>, titles: Vec<Title>) -> Result<Value, String> {
+    async fn batch(
+        self: &Arc<Self>,
+        titles: Vec<Title>,
+        forced: HashSet<String>,
+    ) -> Result<Value, String> {
+        // A manual refresh bypasses freshness only, never the provider's backoff.
+        let forced = if self
+            .cooldown
+            .lock()
+            .is_some_and(|until| until > Instant::now())
+        {
+            HashSet::new()
+        } else {
+            forced
+        };
         let resident = {
             let mut cache = self.cache.lock();
             if titles
                 .iter()
                 .all(|title| cache.memory.contains_key(&title.key()))
             {
-                Some(cache.select(&titles, HashMap::new(), Utc::now().timestamp()))
+                Some(cache.select(&titles, &forced, HashMap::new(), Utc::now().timestamp()))
             } else {
                 None
             }
@@ -789,14 +796,6 @@ impl Service {
         let selected = match resident {
             Some(selected) => selected,
             None => {
-                #[cfg(any())]
-                {
-                    let barrier = self.before_load.lock().take();
-                    if let Some(barrier) = barrier {
-                        barrier.entered.notify_one();
-                        barrier.resume.notified().await;
-                    }
-                }
                 let _publication = self.commits.lock().await;
 
                 let mut records: HashMap<String, Record> = {
@@ -812,24 +811,13 @@ impl Service {
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
-                    #[cfg(any())]
-                    self.disk_loads
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     for (key, record) in self.store.load(missing).await? {
                         records.entry(key).or_insert(record);
-                    }
-                    #[cfg(any())]
-                    {
-                        let barrier = self.after_load.lock().take();
-                        if let Some(barrier) = barrier {
-                            barrier.entered.notify_one();
-                            barrier.resume.notified().await;
-                        }
                     }
                 }
 
                 let mut cache = self.cache.lock();
-                cache.select(&titles, records, Utc::now().timestamp())
+                cache.select(&titles, &forced, records, Utc::now().timestamp())
             }
         };
         for (key, generation, record) in selected.launches {
@@ -882,6 +870,10 @@ impl Service {
 struct ReleaseState(Arc<Service>);
 
 fn state(engine: &Shared) -> Arc<Service> {
+    if let Some(state) = engine.existing_ext::<ReleaseState>() {
+        return state.0.clone();
+    }
+    // Subscribe before entering ext(), which holds the extension map lock.
     let mut changes = credentials::subscribe(engine);
     let initial_token = credentials::tmdb_read_token(engine);
     engine
@@ -985,9 +977,12 @@ fn state(engine: &Shared) -> Arc<Service> {
 #[serde(deny_unknown_fields)]
 struct Batch {
     titles: Vec<Title>,
+    #[serde(default, rename = "forceKeys")]
+    force_keys: Vec<String>,
 }
 async fn batch(State(engine): State<Shared>, Json(body): Json<Batch>) -> Response {
     if body.titles.is_empty()
+        || body.force_keys.len() > body.titles.len()
         || body.titles.len() > MAX_BATCH
         || body.titles.iter().any(|t| !t.valid())
     {
@@ -1002,11 +997,20 @@ async fn batch(State(engine): State<Shared>, Json(body): Json<Batch>) -> Respons
         .into_iter()
         .filter(|t| seen.insert(t.key()))
         .collect();
+    if body.force_keys.iter().any(|key| !seen.contains(key)) {
+        return json_error(
+            http::StatusCode::BAD_REQUEST,
+            "Refresh keys must belong to the requested titles.",
+        );
+    }
     let service = state(&engine);
     service
         .sync_token(&credentials::tmdb_read_token(&engine))
         .await;
-    match service.batch(titles).await {
+    match service
+        .batch(titles, body.force_keys.into_iter().collect())
+        .await
+    {
         Ok(value) => Json(value).into_response(),
         Err(_) => json_error(
             http::StatusCode::SERVICE_UNAVAILABLE,
@@ -1016,4 +1020,55 @@ async fn batch(State(engine): State<Shared>, Json(body): Json<Batch>) -> Respons
 }
 pub fn routes() -> Router<Shared> {
     Router::new().route("/api/release-check/batch", post(batch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn force_only_selected_keys_once_and_respect_pending() {
+        let titles = [
+            Title {
+                id: 1,
+                media_type: "tv".to_owned(),
+            },
+            Title {
+                id: 2,
+                media_type: "tv".to_owned(),
+            },
+        ];
+        let mut cache = Cache::default();
+        let now = 1700000000;
+        for title in &titles {
+            let mut record = Record::empty(title.clone());
+            record.complete = true;
+            record.checked_at = now;
+            assert!(record.fresh_for(now + 5, ""));
+            cache.remember(title.key(), record);
+        }
+        let forced = HashSet::from([titles[1].key()]);
+        assert!(cache
+            .select(&titles, &HashSet::new(), HashMap::new(), now + 5)
+            .launches
+            .is_empty());
+        let batch = cache.select(&titles, &forced, HashMap::new(), now + 5);
+        assert_eq!(batch.launches.len(), 1);
+        assert_eq!(batch.launches[0].0, titles[1].key());
+        assert!(cache
+            .select(&titles, &forced, HashMap::new(), now + 6)
+            .launches
+            .is_empty());
+        cache.pending.clear();
+        assert!(cache
+            .select(&titles, &forced, HashMap::new(), now + 7)
+            .launches
+            .is_empty());
+        assert_eq!(
+            cache
+                .select(&titles, &forced, HashMap::new(), now + 21)
+                .launches
+                .len(),
+            1
+        );
+    }
 }

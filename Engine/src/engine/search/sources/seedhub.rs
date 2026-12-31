@@ -23,6 +23,25 @@ use std::time::Duration;
 
 const SOURCE: &str = "SeedHub";
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+// Only elapsed search time pauses. Site embargoes always use wall time.
+fn search_now() -> i64 {
+    let paused = crate::engine::search::task::current_signal()
+        .map(|s| s.verification_elapsed().as_millis() as i64)
+        .unwrap_or(0);
+    now_ms().saturating_sub(paused)
+}
+static VERIFIED_UNTIL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+fn verified(started: i64) {
+    waf::verified_session(SOURCE, started);
+    VERIFIED_UNTIL.store(
+        now_ms() + 5 * 60 * 1000,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+fn verified_session() -> bool {
+    crate::web::uses_session(SOURCE)
+        && VERIFIED_UNTIL.load(std::sync::atomic::Ordering::Relaxed) > now_ms()
+}
 const OVERALL_DEADLINE_MS: i64 = 30_000;
 pub const AXIOS_BLOCKED_TTL_MS: i64 = 30 * 60 * 1000;
 
@@ -63,7 +82,7 @@ async fn admit(
         crate::engine::search::task::throw_if_cancelled()?;
         let now = now_ms();
         let deadline = deadline_at.unwrap_or(i64::MAX);
-        if now >= deadline {
+        if search_now() >= deadline {
             return Err(CrawlError::new(
                 "SeedHub: overall search deadline exceeded while waiting for a rate-limit slot",
             ));
@@ -71,11 +90,12 @@ async fn admit(
         let wait = {
             let mut l = limiter.lock();
             if now < l.cooldown_until {
-                return Err(CrawlError::new(
-                    "SeedHub is cooling down after a rate limit; try later.",
-                )
-                .status(429)
-                .rate_limited());
+                let mut err =
+                    CrawlError::new("SeedHub is cooling down after a rate limit; try later.")
+                        .status(429)
+                        .rate_limited();
+                err.retry_after = Some(((l.cooldown_until - now + 999) / 1000).to_string());
+                return Err(err);
             } else if (!reserve_slot || l.in_flight < MAX_IN_FLIGHT) && now >= l.next_allowed {
                 if reserve_slot {
                     l.in_flight += 1;
@@ -88,7 +108,7 @@ async fn admit(
                 } else {
                     (l.next_allowed - now).max(20)
                 };
-                w.min((deadline - now).max(0))
+                w.min((deadline - search_now()).max(0))
             }
         };
         crate::engine::search::task::delay(wait.max(0) as u64).await?;
@@ -104,15 +124,10 @@ async fn acquire(deadline_at: Option<i64>) -> CrawlResult<Slot> {
     acquire_on(LIMITER.clone(), deadline_at).await
 }
 
-fn cooldown(ms: i64) {
-    let mut l = LIMITER.lock();
-    l.cooldown_until = l.cooldown_until.max(now_ms() + ms);
-}
-
 fn check_waf_response(html: &str, log: &dyn Fn(&str)) -> bool {
     let blocked = waf::check_waf_response(SOURCE, html, log);
     if blocked {
-        cooldown(60_000);
+        VERIFIED_UNTIL.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     blocked
 }
@@ -187,22 +202,19 @@ async fn budgeted<T, F: std::future::Future<Output = CrawlResult<T>>>(
     desired_ms: i64,
     work: impl FnOnce(u64) -> F,
 ) -> CrawlResult<T> {
-    let remaining = clamp_to_deadline(desired_ms, deadline_at, now_ms());
+    let remaining = clamp_to_deadline(desired_ms, deadline_at, search_now());
     if remaining <= 0 {
         return Err(
             CrawlError::new("SeedHub: overall search deadline exceeded").code("ECONNABORTED")
         );
     }
     crate::engine::search::task::guarded(None, async {
-        tokio::time::timeout(
-            Duration::from_millis(remaining as u64),
-            work(remaining as u64),
-        )
-        .await
-        .map_err(|_| {
-            CrawlError::new(format!("SeedHub: timeout of {remaining}ms exceeded"))
-                .code("ECONNABORTED")
-        })?
+        let signal=crate::engine::search::task::current_signal().unwrap_or_default();
+        tokio::select!{
+            page=work(remaining as u64)=>page,
+            _=signal.wait_budget(Duration::from_millis(remaining as u64))=>
+                Err(CrawlError::new(format!("SeedHub: timeout of {remaining}ms exceeded")).code("ECONNABORTED"))
+        }
     })
     .await
 }
@@ -211,20 +223,21 @@ fn parent_element<'a>(el: &ElementRef<'a>) -> Option<ElementRef<'a>> {
     el.parent().and_then(ElementRef::wrap)
 }
 
+fn magnet_count(doc: &Html) -> Option<usize> {
+    doc.select(&sel("a.seed-tab")).find_map(|tab| {
+        let text = text_of(&tab);
+        re!(r"磁力\s*[(（]\s*([0-9]+)\s*[)）]")
+            .captures(&text)
+            .and_then(|c| c[1].parse().ok())
+    })
+}
+
 pub fn has_complete_magnet_list(html: &str) -> bool {
     if html.is_empty() {
         return false;
     }
     let doc = Html::parse_document(html);
-    let count = doc
-        .select(&sel("a.seed-tab"))
-        .next()
-        .map(|e| text_of(&e))
-        .and_then(|t| {
-            re!(r"磁力\s*\(([0-9]+)\)")
-                .captures(&t)
-                .and_then(|c| c[1].parse::<usize>().ok())
-        });
+    let count = magnet_count(&doc);
     let links: Vec<ElementRef> = doc
         .select(&sel(r#".seed-list a[href*="link_start"]"#))
         .collect();
@@ -347,8 +360,22 @@ async fn apply_listing_filter(
     Ok(kept)
 }
 
-fn parse_detail(html: &str, keyword: &str) -> Vec<Row> {
+fn explicit_empty(html: &str) -> bool {
+    re!(r"(?i)暂无资源|没有找到|未找到相关|暂无搜索结果|没有相关|no (?:matching )?(?:results|resources)(?: were)? found|磁力\s*[(（]0[)）]").is_match(&Html::parse_document(html).root_element().text().collect::<String>())
+}
+fn validated_listing(html: &str) -> CrawlResult<Vec<Value>> {
+    if let Some(error) = resolution_page_error(html) {
+        return Err(error);
+    }
+    let cards = collect_movie_cards(html);
+    if cards.is_empty() && !explicit_empty(html) {
+        return Err(CrawlError::new("Unrecognized SeedHub listing layout.").code("TBOT_LAYOUT"));
+    }
+    Ok(cards)
+}
+fn parse_detail(html: &str, keyword: &str) -> CrawlResult<(Vec<Row>, bool)> {
     let doc = Html::parse_document(html);
+    let expected = magnet_count(&doc);
     let page_title = doc
         .select(&sel("h1"))
         .next()
@@ -438,13 +465,14 @@ fn parse_detail(html: &str, keyword: &str) -> Vec<Row> {
         row.insert("leechers".into(), json!(0));
         row.insert("category".into(), json!(guess_category(&clean)));
         row.insert("source".into(), json!(SOURCE));
-        row.insert(
-            "published_date".into(),
-            json!(chrono::Utc::now().format("%Y-%m-%d").to_string()),
-        );
+        row.insert("published_date".into(), Value::Null);
         rows.push(row);
     }
-    rows
+    if rows.is_empty() && expected != Some(0) && (expected.is_some() || !explicit_empty(html)) {
+        return Err(CrawlError::new("Unrecognized SeedHub detail layout.").code("TBOT_LAYOUT"));
+    }
+    let incomplete = expected.is_some_and(|n| rows.len() < n);
+    Ok((rows, incomplete))
 }
 
 async fn fetch_html(engine: &Shared, url: &str, timeout_ms: i64) -> CrawlResult<String> {
@@ -471,8 +499,10 @@ pub async fn search(
     log(&format!("Querying SeedHub for \"{keyword}\"..."));
     let result = run(engine, keyword, log, shared_seen, listing_filter, report).await;
     if let Err(err) = &result {
-        check_waf_response(&err.message, &log_fn);
-        log(&format!("SeedHub search failed: {}", err.message));
+        if !err.code_is("TBOT_CANCELLED") {
+            check_waf_response(&err.message, &log_fn);
+            log(&format!("SeedHub search failed: {}", err.message));
+        }
     }
     result
 }
@@ -487,8 +517,9 @@ async fn run(
 ) -> CrawlResult<usize> {
     let log_fn = |m: &str| log(m);
     let list_url = format!("https://sidhub.cc/s/{}/", encode_uri_component(keyword));
-    let deadline_at = now_ms() + OVERALL_DEADLINE_MS;
-    let search_timeout = clamp_to_deadline(22_000, deadline_at, now_ms());
+    let started = now_ms();
+    let deadline_at = search_now() + OVERALL_DEADLINE_MS;
+    let search_timeout = clamp_to_deadline(22_000, deadline_at, search_now());
     if search_timeout <= 0 {
         return Err(CrawlError::new(
             "SeedHub: overall search deadline exceeded before the search page could be fetched",
@@ -514,7 +545,8 @@ async fn run(
                     return Err(err);
                 }
                 if html.len() > 500 && !waf::looks_like_waf_html(&html) {
-                    cards = collect_movie_cards(&html);
+                    cards =
+                        super::runtime::blocking(move || Ok(collect_movie_cards(&html))).await?;
                 }
             }
             Err(err) => {
@@ -550,12 +582,12 @@ async fn run(
         let content = rendered?;
         if check_waf_response(&content, &log_fn) {
             log("SeedHub: Cloudflare/WAF block detected on search page. Setting 60s cooldown.");
-            cooldown(60_000);
             return Err(CrawlError::new(
                 "SeedHub blocked the search page (Cloudflare). Try again in a minute.",
             ));
         }
-        cards = collect_movie_cards(&content);
+        cards = super::runtime::blocking(move || validated_listing(&content)).await?;
+        verified(started);
         if tried_axios && !cards.is_empty() {
             remember_browser_required();
         }
@@ -589,7 +621,12 @@ async fn run(
         "SeedHub: found {} new movie pages, fetching titles and sizes concurrently...",
         urls.len()
     ));
-    let torrents: Arc<Mutex<Vec<Row>>> = Arc::default();
+    let checkpoints =
+        crate::engine::search::library::write::current_context().map(|ctx| ctx.checkpoints.clone());
+    let saved_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unique = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let eligible = urls.len();
+    let listing_capped = eligible > 10;
     let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let throttled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -601,7 +638,9 @@ async fn run(
         .into_iter()
         .take(10)
         .map(|movie_url| {
-            let torrents = torrents.clone();
+            let checkpoints = checkpoints.clone();
+            let saved_count = saved_count.clone();
+            let unique = unique.clone();
             let blocked = blocked.clone();
             let throttled = throttled.clone();
             let other_failed = other_failed.clone();
@@ -610,8 +649,14 @@ async fn run(
             let engine = engine.clone();
             let keyword = keyword.to_string();
             move || async move {
+                if checkpoints
+                    .as_ref()
+                    .is_some_and(|c| c.lock().seed.contains(&movie_url))
+                {
+                    return;
+                }
                 let outcome: CrawlResult<()> = async {
-                    let timeout = clamp_to_deadline(16_000, deadline_at, now_ms());
+                    let timeout = clamp_to_deadline(16_000, deadline_at, search_now());
                     if timeout <= 0 {
                         return Err(CrawlError::new("SeedHub: overall search deadline exceeded")
                             .code("ECONNABORTED"));
@@ -642,7 +687,18 @@ async fn run(
                             return Err(err);
                         }
                     }
-                    if !from_browser && !has_complete_magnet_list(&content) {
+                    let complete = if from_browser {
+                        true
+                    } else {
+                        let (html, ready) = super::runtime::blocking(move || {
+                            let ready = has_complete_magnet_list(&content);
+                            Ok((content, ready))
+                        })
+                        .await?;
+                        content = html;
+                        ready
+                    };
+                    if !complete {
                         crate::engine::search::task::throw_if_cancelled()?;
                         let slot = acquire(Some(deadline_at)).await?;
                         let rendered = budgeted(deadline_at, 16_000, |timeout| {
@@ -652,6 +708,7 @@ async fn run(
                         drop(slot);
                         match rendered {
                             Ok(rendered) => content = rendered,
+                            Err(err) if err.code_is("TBOT_CANCELLED") => return Err(err),
                             Err(err) => log(&format!(
                                 "SeedHub: {} ({}); using the HTTP page as delivered",
                                 err.message, movie_url
@@ -661,17 +718,49 @@ async fn run(
                     let log_fn = |m: &str| log(m);
                     if check_waf_response(&content, &log_fn) {
                         log("SeedHub: hit Cloudflare rate-limit/WAF page — global cooldown 60s");
-                        cooldown(60_000);
                         blocked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         throttled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
-                    torrents.lock().extend(parse_detail(&content, &keyword));
+                    let (rows, incomplete) =
+                        super::runtime::blocking(move || parse_detail(&content, &keyword)).await?;
+                    let rows = rows
+                        .into_iter()
+                        .filter(|row| {
+                            row.get("magnet_link")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| unique.lock().insert(s.to_string()))
+                        })
+                        .collect();
+                    let saved = save_torrents(&engine, rows)
+                        .await
+                        .map_err(|e| CrawlError::new(e).code("TBOT_STORAGE"))?;
+                    saved_count.fetch_add(saved, std::sync::atomic::Ordering::Relaxed);
+                    if incomplete {
+                        // Keep the usable rows, but do not mark an unfinished page as done.
+                        return Err(
+                            CrawlError::new("SeedHub returned an incomplete magnet list.")
+                                .code("TBOT_LAYOUT"),
+                        );
+                    }
+                    if let Some(checkpoints) = &checkpoints {
+                        let mut pages = checkpoints.lock();
+                        if pages.seed.len() < 64 {
+                            pages.seed.insert(movie_url.clone());
+                        }
+                    }
                     Ok(())
                 }
                 .await;
                 if let Err(err) = outcome {
+                    if err.code_is("TBOT_CANCELLED") {
+                        return;
+                    }
                     if is_rate_limit_error(&err) {
+                        if !err.message.contains("cooling down") {
+                            resolution_cooldown(&LIMITER, &err);
+                        }
+                        first_error.lock().replace(err.clone());
                         throttled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     } else {
                         other_failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -706,8 +795,14 @@ async fn run(
         }
         return Err(err);
     }
-    if let (true, Some(report)) = (total_failed > 0, &report) {
-        let reason = if throttled > 0 && other_failed > 0 {
+    if let Some(report) = &report {
+        let reason = if total_failed == 0 {
+            if listing_capped {
+                format!("Checked the first {attempted} of {eligible} eligible pages.")
+            } else {
+                String::new()
+            }
+        } else if throttled > 0 && other_failed > 0 {
             format!("SeedHub rate-limited {throttled} and failed {other_failed} of {attempted} result pages, so some releases may be missing.")
         } else if throttled > 0 {
             format!("SeedHub rate-limited {throttled} of {attempted} result pages, so some releases may be missing.")
@@ -715,28 +810,17 @@ async fn run(
             format!("SeedHub failed to load {other_failed} of {attempted} result pages, so some releases may be missing.")
         };
         report(
-            json!({ "partial": true, "pagesRequested": attempted, "pagesFetched": attempted.saturating_sub(total_failed),
+            json!({ "partial": total_failed>0||listing_capped, "listingLimit":listing_capped,"eligible":eligible, "pagesRequested": attempted, "pagesFetched": attempted.saturating_sub(total_failed),
             "reason": reason }),
         );
     }
-    let mut seen = HashSet::new();
-    let deduped: Vec<Row> = torrents
-        .lock()
-        .drain(..)
-        .filter(|t| {
-            let key = t
-                .get("info_hash")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .or_else(|| t.get("magnet_link").and_then(Value::as_str))
-                .unwrap_or("")
-                .to_string();
-            !key.is_empty() && seen.insert(key)
-        })
-        .collect();
-    let saved = save_torrents(engine, deduped)
-        .await
-        .map_err(CrawlError::new)?;
+    if throttled > 0 {
+        return Err(first_error
+            .lock()
+            .clone()
+            .unwrap_or_else(|| CrawlError::new("SeedHub rate limited.").rate_limited()));
+    }
+    let saved = saved_count.load(std::sync::atomic::Ordering::Relaxed);
     log(&format!("SeedHub: saved {saved} torrents."));
     Ok(saved)
 }
@@ -798,10 +882,6 @@ fn link_from_link_start(body: &str) -> Option<String> {
         return Some(found);
     }
     re!(r"(?i)(https?://(?:pan\.quark\.cn|pan\.baidu\.com|aliyun\.com|aliyundrive\.com|pan\.xunlei\.com|drive\.uc\.cn)/s/[a-zA-Z0-9]+)").captures(body).map(|c| c[1].to_string())
-}
-
-pub fn link_in_page(body: &str) -> Option<String> {
-    link_from_link_start(body)
 }
 
 fn link_from_scripts(html: &str) -> Option<String> {
@@ -890,11 +970,13 @@ pub async fn resolve_magnet(
     link_url: &str,
     log: Option<&Log>,
 ) -> CrawlResult<String> {
-    if waf::is_waf_cooldown(SOURCE, &|message| {
-        if let Some(log) = log {
-            log(message);
-        }
-    }) {
+    if !verified_session()
+        && waf::is_waf_cooldown(SOURCE, &|message| {
+            if let Some(log) = log {
+                log(message);
+            }
+        })
+    {
         return Err(CrawlError::new(
             "SeedHub is temporarily blocked by Cloudflare. Try again in a minute.",
         )
@@ -916,7 +998,9 @@ pub async fn resolve_magnet(
     )
     .await;
     if let (Err(err), Some(log)) = (&result, log) {
-        log(&format!("SeedHub resolution failed: {}", err.message));
+        if !err.code_is("TBOT_CANCELLED") {
+            log(&format!("SeedHub resolution failed: {}", err.message));
+        }
     }
     result
 }
@@ -940,19 +1024,30 @@ async fn resolve_with(
     } else {
         link_url.to_string()
     };
-    let slot = acquire_on(limiter.clone(), Some(now_ms() + 8_000)).await?;
-    let start_host = url::Url::parse(&url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    if !url::Url::parse(&url).ok().is_some_and(|u| on_seedhub(&u)) {
+        return Err(CrawlError::new("Invalid SeedHub URL"));
+    }
+    let slot = acquire_on(limiter.clone(), Some(search_now() + 8_000)).await?;
+    if verified_session() && url.contains("/link_start/") {
+        let result = capture(url).await;
+        if let Err(err) = &result {
+            if is_rate_limit_error(err) {
+                resolution_cooldown(&limiter, err);
+            }
+        }
+        return result?.ok_or_else(|| {
+            CrawlError::new("SeedHub did not provide a magnet link.").code("TBOT_MISSING_LINK")
+        });
+    }
     let result: CrawlResult<Option<String>> = async {
-        let deadline = now_ms() + 8_000;
+        let deadline = search_now() + 8_000;
         for hop in 0..6 {
             if hop != 0 {
                 slot.next_request(Some(deadline)).await?;
             }
             let parsed =
                 url::Url::parse(&url).map_err(|_| CrawlError::new("Invalid SeedHub URL"))?;
-            let timeout = clamp_to_deadline(8_000, deadline, now_ms());
+            let timeout = clamp_to_deadline(8_000, deadline, search_now());
             if timeout <= 0 {
                 return Err(CrawlError::new("SeedHub HTTP request timed out.").code("ETIMEDOUT"));
             }
@@ -975,8 +1070,7 @@ async fn resolve_with(
                 let next = parsed
                     .join(&location)
                     .map_err(|_| CrawlError::new("Invalid redirect"))?;
-                let same_host = next.host_str().map(str::to_ascii_lowercase) == start_host;
-                if !same_host && !on_seedhub(&next) {
+                if !on_seedhub(&next) {
                     say("SeedHub redirected to another site; not following it.");
                     return Err(CrawlError::new(
                         "SeedHub redirected to another site; resolution stopped.",
@@ -1040,21 +1134,30 @@ async fn resolve_with(
         Err(err) => return Err(err),
         Ok(None) => {}
     }
-    slot.next_request(Some(now_ms() + 8_000)).await?;
+    slot.next_request(Some(search_now() + 8_000)).await?;
     let result = capture(url).await.and_then(|found| {
-        found.ok_or_else(|| CrawlError::new("SeedHub did not provide a magnet link."))
+        found.ok_or_else(|| {
+            CrawlError::new("SeedHub did not provide a magnet link.").code("TBOT_MISSING_LINK")
+        })
     });
     if let Err(err) = &result {
-        if err.rate_limited {
+        if is_rate_limit_error(err) {
             resolution_cooldown(&limiter, err);
         }
-        say(&format!("SeedHub browser resolution: {}", err.message));
+        if !err.code_is("TBOT_CANCELLED") {
+            say(&format!("SeedHub browser resolution: {}", err.message));
+        }
     } else {
         say("SeedHub magnet resolved through the browser.");
     }
     result
 }
 
+#[test]
+fn seedhub_rejects_unknown_pages() {
+    assert!(validated_listing("<title>Internal error</title>").is_err());
+    assert!(validated_listing("<p>暂无搜索结果</p>").unwrap().is_empty());
+}
 #[test]
 fn seedhub_listing_and_detail_markup() {
     let cards = collect_movie_cards(
@@ -1066,11 +1169,13 @@ fn seedhub_listing_and_detail_markup() {
     );
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["url"], "https://sidhub.cc/movies/42/");
-    let rows = parse_detail(
+    let (rows, incomplete) = parse_detail(
         r#"<li><a href="/link_start/?seed_id=42&amp;movie_title=测试的磁力"
         title="Test File">Test...</a> / <code class="size">1.5GB</code></li>"#,
         "Test",
-    );
+    )
+    .unwrap();
+    assert!(!incomplete);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["title"], "Test File");
     assert_eq!(rows[0]["size_bytes"], 1610612736);
@@ -1080,22 +1185,39 @@ fn seedhub_listing_and_detail_markup() {
         .starts_with("pending:seedhub:42:"));
 }
 
+#[test]
+fn seedhub_short_tabs_retain_valid_rows_without_becoming_complete() {
+    let tab = r#"<a class="seed-tab">Other</a><a class="seed-tab">磁力（ 2 ）</a>"#;
+    assert!(parse_detail(tab, "Test")
+        .unwrap_err()
+        .code_is("TBOT_LAYOUT"));
+    let part = format!(
+        r#"{tab}<li><a href="/link_start/?seed_id=42&amp;type=magnet" title="Test">Test</a><code class="size">1.5GB</code></li>"#
+    );
+    let (rows, incomplete) = parse_detail(&part, "Test").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(incomplete);
+    let (rows, incomplete) = parse_detail(&tab.replace("2", "0"), "Test").unwrap();
+    assert!(rows.is_empty() && !incomplete);
+}
+
 #[tokio::test]
-#[ignore = "Replay a captured search card and detail rows through the mobile browser bridge"]
 async fn seedhub_bridge_replay() {
-    let fixture = std::fs::read_to_string(std::env::var("SEEDHUB_REPLAY").unwrap()).unwrap();
-    let (listing, detail) = fixture.split_once('\n').unwrap();
+    use crate::engine::fixture;
+    let _bridge = crate::web::BRIDGE.lock().await;
+    // CI stays offline. An optional capture can still exercise newer markup locally.
+    let input = match std::env::var_os("SEEDHUB_REPLAY") {
+        Some(path) => std::fs::read_to_string(path).unwrap(),
+        None => r#"<a href="/movies/42/" title="Test">Test</a>
+            <li><a href="/link_start/?seed_id=42&amp;movie_title=Test磁力" title="Test.1080p.mkv">Test</a><code class="size">1.5GB</code></li>
+            <li><a href="/link_start/?seed_id=43&amp;movie_title=Test磁力" title="Test.2160p.mkv">Test</a><code class="size">2.5GB</code></li>"#.into(),
+    };
+    let (listing, detail) = input.split_once('\n').unwrap();
     let card = collect_movie_cards(listing);
     assert_eq!(card.len(), 1);
     let expected = detail.matches("class=\"size\"").count();
     assert!(expected > 0);
-    let paths =
-        crate::paths::Paths::new(std::env::temp_dir().join(format!("tbot-seed-{}", now_ms())));
-    paths.ensure();
-    std::fs::create_dir_all(&paths.engine).unwrap();
-    let engine = crate::engine::Engine::new(paths);
-    engine.db.open_in_background();
-    engine.db.ready().await.unwrap();
+    let engine = fixture::engine().await;
     crate::web::use_session("SeedHub");
     let log: Log = Arc::new(|line| eprintln!("{line}"));
     let driver = async {
@@ -1124,5 +1246,16 @@ async fn seedhub_bridge_replay() {
     })
     .await
     .expect("expected mobile browser jobs");
+    let total = engine
+        .db
+        .get(
+            "SELECT COUNT(*) AS n FROM torrents WHERE source = 'SeedHub'",
+            vec![],
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    fixture::close(engine).await;
     assert_eq!(result.unwrap(), expected);
+    assert_eq!(total["n"], expected);
 }

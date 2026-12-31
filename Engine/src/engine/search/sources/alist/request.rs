@@ -83,8 +83,13 @@ fn allowed_api_target(host: &str, target: &url::Url) -> bool {
         .any(|path| url::Url::parse(&format!("{base}{path}")).as_ref() == Ok(target))
 }
 
-pub(super) async fn alist_send(engine: &Shared, req: Req) -> CrawlResult<Resp> {
+pub(super) async fn alist_send(engine: &Shared, mut req: Req) -> CrawlResult<Resp> {
     throw_if_cancelled()?;
+    req.max_bytes = Some(if req.method == reqwest::Method::POST {
+        4 * 1024 * 1024
+    } else {
+        crate::engine::search::crawl_utils::MAX_METADATA_BYTES
+    });
     let full = req.full_url();
     let url = url::Url::parse(&full)
         .map_err(|_| CrawlError::new("Invalid AList address").code("ERR_INVALID_URL"))?;
@@ -92,9 +97,7 @@ pub(super) async fn alist_send(engine: &Shared, req: Req) -> CrawlResult<Resp> {
         let route = crate::engine::net::Route::Lan;
         let client = if req.method == reqwest::Method::POST {
             if !allowed_api_target(&super::host(engine), &url) {
-                return Err(
-                    CrawlError::new("Invalid AList address.").code("ERR_INVALID_URL")
-                );
+                return Err(CrawlError::new("Invalid AList address.").code("ERR_INVALID_URL"));
             }
             engine
                 .net
@@ -294,6 +297,7 @@ pub(super) async fn alist_request(
     let state = state(engine);
     let owner = capture_owner(engine, &state);
 
+    super::check_scope(&owner.account.scope)?;
     if !url.starts_with(&format!("{}/", owner.account.host)) {
         return Err(changed());
     }

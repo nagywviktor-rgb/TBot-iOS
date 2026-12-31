@@ -69,10 +69,12 @@ fn valid_range_tail(tail: &str) -> bool {
             }
         }
     }
-    if bytes.len() >= 2 && bytes[0] == b'.' && (bytes[1] == b'0' || bytes[1] == b'1') {
-        if !bytes.get(2).is_some_and(u8::is_ascii_digit) {
-            return false;
-        }
+    if bytes.len() >= 2
+        && bytes[0] == b'.'
+        && (bytes[1] == b'0' || bytes[1] == b'1')
+        && !bytes.get(2).is_some_and(u8::is_ascii_digit)
+    {
+        return false;
     }
     true
 }
@@ -84,9 +86,9 @@ fn range(v: &Value) -> Value {
     {
         let end = c.get(4).unwrap().end();
         if valid_range_tail(&s[end..]) {
-            let same_season = c.get(3).map_or(true, |s2| {
-                c[1].parse::<u32>().ok() == s2.as_str().parse::<u32>().ok()
-            });
+            let same_season = c
+                .get(3)
+                .is_none_or(|s2| c[1].parse::<u32>().ok() == s2.as_str().parse::<u32>().ok());
             if same_season {
                 let a = c[2].parse::<u32>().unwrap();
                 let b = c[4].parse::<u32>().unwrap();

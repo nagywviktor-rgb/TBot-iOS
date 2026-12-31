@@ -5,8 +5,7 @@ use super::{
     revision, state, ResolutionGuard, ResolutionWork, Resolved, State, SEED_ROOT,
 };
 use crate::engine::search::crawl_utils::{
-    assert_torrent_payload, get_torrent_content_size, get_torrent_info_hash,
-    limit_concurrency_with_pacing,
+    assert_torrent_payload, limit_concurrency_with_pacing, torrent_metadata,
 };
 use crate::engine::search::http::Req;
 use crate::engine::search::task::{
@@ -278,11 +277,11 @@ pub(super) async fn resolve_pending_sizes_in_background(
                             return Ok(());
                         }
                         let started_revision = revision(&shared_state);
-                        let resolved = match resolve_magnet(&engine, &clean_path, &title, None).await {
+                        let resolved = match resolve_priority(&engine, &clean_path, &title, None,false).await {
                             Ok(resolved) => resolved,
                             Err(err) => {
 
-                                if throw_if_cancelled().is_ok() && !err.code_is("ALIST_CREDENTIALS_CHANGED") {
+                                if throw_if_cancelled().is_ok() && !err.code_is("ALIST_CREDENTIALS_CHANGED") && !err.code_is("ALIST_PREEMPTED") {
                                     remember_failed_size(&shared_state, started_revision, &clean_path);
                                 }
                                 return Err(err);
@@ -292,7 +291,7 @@ pub(super) async fn resolve_pending_sizes_in_background(
                             throw_if_cancelled()?;
                             engine
                                 .db
-                                .run("UPDATE torrents SET size_bytes = ?, size_text = ? WHERE id = ?", vec![json!(resolved.size_bytes), json!(format_bytes(resolved.size_bytes as f64)), db_row.get("id").cloned().unwrap_or(Value::Null)])
+                                .run("UPDATE torrents SET size_bytes = ?, size_text = ? WHERE id = ? AND alist_path = ?", vec![json!(resolved.size_bytes), json!(format_bytes(resolved.size_bytes as f64)), db_row.get("id").cloned().unwrap_or(Value::Null),json!(clean_path)])
                                 .await
                                 .map_err(CrawlError::new)?;
                             log(&format!("AList background: updated size for \"{title}\" to {}", format_bytes(resolved.size_bytes as f64)));
@@ -322,18 +321,72 @@ pub async fn resolve_magnet(
     title: &str,
     log: Option<&Log>,
 ) -> CrawlResult<Resolved> {
+    resolve_priority(engine, file_path, title, log, true).await
+}
+
+async fn resolve_priority(
+    engine: &Shared,
+    file_path: &str,
+    title: &str,
+    log: Option<&Log>,
+    foreground: bool,
+) -> CrawlResult<Resolved> {
     throw_if_cancelled()?;
     let state = state(engine);
-    if let Some(resolved) = cached_resolution(&state, file_path, title) {
+    let owner = capture_owner(engine, &state);
+    let file_path = super::scoped_path(file_path, &owner.account.scope)?;
+    let result = super::EXPECTED_SCOPE
+        .scope(
+            owner.account.scope.clone(),
+            resolve_scoped(engine, &state, file_path, title, log, foreground),
+        )
+        .await?;
+    ensure_owner(engine, &state, &owner)?;
+    Ok(result)
+}
+
+async fn resolve_scoped(
+    engine: &Shared,
+    state: &Arc<State>,
+    file_path: &str,
+    title: &str,
+    log: Option<&Log>,
+    foreground: bool,
+) -> CrawlResult<Resolved> {
+    if let Some(resolved) = cached_resolution(state, file_path, title) {
         return Ok(resolved);
     }
-    let key = (revision(&state), file_path.to_string());
+    let key = (revision(state), file_path.to_string());
+    // Never drop the last Arc under the map lock. Its guard removes the entry.
+    let mut preempted = Vec::new();
     let joined = {
         let mut pending = state.resolving.lock();
-        if let Some(work) = pending.get(&key).and_then(|(_, work)| work.upgrade()) {
+        if foreground {
+            for (other, (_, work)) in pending.iter() {
+                if other != &key {
+                    if let Some(work) = work.upgrade() {
+                        if !work.priority.load(Ordering::Acquire) {
+                            work.cancel.abort(
+                                CrawlError::new("Size check yielded to Save.")
+                                    .code("ALIST_PREEMPTED"),
+                            );
+                        }
+                        preempted.push(work);
+                    }
+                }
+            }
+        }
+        let prior = pending.get(&key).and_then(|(_, work)| work.upgrade());
+        let usable = prior.as_ref().is_some_and(|work| !work.cancel.aborted());
+        if usable {
+            let work = prior.unwrap();
+            if foreground {
+                work.priority.store(true, Ordering::Release);
+            }
             work
         } else {
-            if let Some(resolved) = cached_resolution(&state, file_path, title) {
+            preempted.extend(prior);
+            if let Some(resolved) = cached_resolution(state, file_path, title) {
                 return Ok(resolved);
             }
             let id = state.next_resolution.fetch_add(1, Ordering::Relaxed);
@@ -355,32 +408,44 @@ pub async fn resolve_magnet(
                 }) as Log
             });
             let started_revision = key.0;
+            let cancel = Signal::new();
+            let inner = cancel.clone();
+            let scope = super::EXPECTED_SCOPE.with(Clone::clone);
             let result = async move {
                 let _guard = guard;
 
-                with_signal(
-                    Signal::new(),
-                    resolve_unshared(
-                        &engine,
-                        &state,
-                        &path,
-                        &title,
-                        log.as_ref(),
-                        started_revision,
-                    ),
-                )
-                .await
+                super::EXPECTED_SCOPE
+                    .scope(
+                        scope,
+                        with_signal(
+                            inner.clone(),
+                            inner.race(resolve_unshared(
+                                &engine,
+                                &state,
+                                &path,
+                                &title,
+                                log.as_ref(),
+                                started_revision,
+                            )),
+                        ),
+                    )
+                    .await
             }
             .boxed()
             .shared();
-            let work = Arc::new(ResolutionWork { result });
+            let work = Arc::new(ResolutionWork {
+                priority: std::sync::atomic::AtomicBool::new(foreground),
+                cancel,
+                result,
+            });
             pending.insert(key.clone(), (id, Arc::downgrade(&work)));
             work
         }
     };
+    drop(preempted);
     let resolved = guarded(None, joined.result.clone()).await?;
-    capture_owner(engine, &state);
-    ensure_revision(&state, key.0)?;
+    capture_owner(engine, state);
+    ensure_revision(state, key.0)?;
     Ok(Resolved {
         magnet_link: magnet_for(&resolved.info_hash, title),
         ..resolved
@@ -397,6 +462,7 @@ async fn resolve_unshared(
 ) -> CrawlResult<Resolved> {
     let _slot = guarded(None, async { Ok(state.download_lock.lock().await) }).await?;
     let owner = capture_owner(engine, state);
+    super::check_scope(&owner.account.scope)?;
     ensure_revision(state, started_revision)?;
 
     if let Some(resolved) = cached_resolution(state, file_path, title) {
@@ -423,11 +489,15 @@ async fn resolve_unshared(
                     ));
                 }
 
+                if crate::engine::search::scheduler::is_rate_limit_error(&err) {
+                    return Err(err);
+                }
                 if [
                     "ALIST_IDENTITY_UNVERIFIED",
                     "ALIST_AUTH_FAILED",
                     "ALIST_LOGIN_FAILED",
                     "UNSUPPORTED_TORRENT_VERSION",
+                    "TBOT_INVALID_SOURCE_BODY",
                     "ECONNREFUSED",
                     "ENOTFOUND",
                 ]
@@ -485,17 +555,66 @@ async fn resolve_once(engine: &Shared, file_path: &str, title: &str) -> CrawlRes
     let buffer = &response.body[..];
     assert_torrent_payload(buffer, &response.content_type(), "AList torrent download")?;
 
-    let info_hash = get_torrent_info_hash(buffer)?;
-    if info_hash.is_empty() {
-        return Err(CrawlError::new(
-            "Failed to parse infohash from torrent file",
-        ));
-    }
-
-    let content_size = get_torrent_content_size(buffer);
+    let (info_hash, content_size) =
+        super::super::runtime::blocking(move || torrent_metadata(&response.body)).await?;
     Ok(Resolved {
         magnet_link: magnet_for(&info_hash, title),
         info_hash,
         size_bytes: content_size,
     })
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    use crate::engine::{credentials, fixture};
+
+    #[tokio::test]
+    async fn saves_share_matching_downloads_and_preempt_unrelated_size_checks() {
+        let engine = fixture::engine().await;
+        credentials::save(
+            &engine,
+            "alist",
+            &json!({"host":"https://example.invalid/","username":"user","password":"fixture"}),
+        )
+        .await
+        .unwrap();
+        let st = state(&engine);
+        let scope = credentials::alist_scope(&engine);
+        let a = format!("{scope}:/a.torrent");
+        let b = format!("{scope}:/b.torrent");
+        // Keep every operation queued, without depending on network or timing.
+        let slot = st.download_lock.lock().await;
+        let mut size = Box::pin(resolve_priority(&engine, &a, "a", None, false));
+        assert!(futures::poll!(size.as_mut()).is_pending());
+        let signal = st
+            .resolving
+            .lock()
+            .values()
+            .next()
+            .unwrap()
+            .1
+            .upgrade()
+            .unwrap()
+            .cancel
+            .clone();
+        let mut save = Box::pin(resolve_magnet(&engine, &a, "a", None));
+        assert!(futures::poll!(save.as_mut()).is_pending());
+        assert_eq!(st.resolving.lock().len(), 1);
+        drop(size);
+        assert!(!signal.aborted());
+        drop(save);
+        assert!(signal.aborted());
+        assert!(st.resolving.lock().is_empty());
+
+        let mut size = Box::pin(resolve_priority(&engine, &a, "a", None, false));
+        assert!(futures::poll!(size.as_mut()).is_pending());
+        let mut save = Box::pin(resolve_magnet(&engine, &b, "b", None));
+        assert!(futures::poll!(save.as_mut()).is_pending());
+        assert!(size.await.err().unwrap().code_is("ALIST_PREEMPTED"));
+        drop(save);
+        assert!(st.resolving.lock().is_empty());
+        drop(slot);
+        fixture::close(engine).await;
+    }
 }

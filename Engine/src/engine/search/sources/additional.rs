@@ -51,11 +51,7 @@ pub fn search_keywords(keywords: &[String], identity: Option<&Value>) -> Vec<Str
             .chars()
             .filter(|c| c.is_alphanumeric())
             .collect();
-        if value.is_empty()
-            || crate::engine::search::util::has_cjk(&value)
-            || key.is_empty()
-            || !seen.insert(key)
-        {
+        if value.is_empty() || key.is_empty() || !seen.insert(key) {
             continue;
         }
         out.push(value);
@@ -504,7 +500,15 @@ pub async fn search_source(
         plan.media_type.clone(),
         signal.clone(),
     ));
+    let requested_year = options
+        .listing_filter
+        .as_ref()
+        .and_then(|f| f.get("query"))
+        .and_then(Value::as_str)
+        .and_then(|q| crate::re!(r"\b(?:19|20)[0-9]{2}\b").find_iter(q).last())
+        .map(|m| m.as_str().to_owned());
     let opts = AdapterOpts {
+        requested_year,
         signal,
         filter: Some(filter),
         on_rows: Some(sink.on_rows()),
@@ -556,7 +560,7 @@ where
     let mut failures: Vec<CrawlError> = Vec::new();
     let mut completed = 0;
     let concurrent = source.overlaps_title_queries();
-    let concurrency = if concurrent { queries.len().max(1) } else { 1 };
+    let concurrency = if concurrent { 2 } else { 1 };
     let pending: Vec<_> = queries
         .iter()
         .cloned()
@@ -602,6 +606,9 @@ where
             Ok(()) => completed += 1,
             Err(err) => {
                 cancellation(signal.as_ref())?;
+                if err.code_is("TBOT_CANCELLED") {
+                    return Err(err);
+                }
                 coverage.report(&query, json!({ "partial": true, "reason": err.message }));
                 log(&format!("{name}: {}", err.message));
                 let stop = stops_alias_loop(&err);
@@ -618,6 +625,12 @@ where
             }
         }
     }
+    if let Some(error) = failures.iter().find(|e| {
+        crate::engine::search::scheduler::is_rate_limit_error(e)
+            || matches!(e.status, Some(401 | 403))
+    }) {
+        return Err(error.clone());
+    }
     if completed == 0 && !failures.is_empty() && sink.found() == 0 {
         return Err(failures.remove(0));
     }
@@ -628,7 +641,8 @@ where
     Ok(sink.saved())
 }
 
-fn stops_alias_loop(err: &CrawlError) -> bool {
+pub(super) fn stops_alias_loop(err: &CrawlError) -> bool {
+    crate::engine::search::scheduler::is_rate_limit_error(err) || err.code_is("TBOT_REQUEST_LIMIT") || err.code_is("TBOT_SOURCE_BLOCKED") ||
     [401, 403, 429].contains(&err.status.unwrap_or(0)) || crate::re!(r"(?i)unavailable|unreachable|could not be reached|all endpoints|challenge|captcha|timed? ?out|ECONN|ENOTFOUND|TLS").is_match(&err.message)
 }
 

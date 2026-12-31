@@ -2,22 +2,16 @@ import SwiftUI
 import CoreImage.CIFilterBuiltins
 
 extension CloudFile {
-    @MainActor private static var fetching = 0
-
-    @MainActor private static var artworkRequests = 0
+    @MainActor private static let sizes = WorkQueue(limit:2)
+    @MainActor private static let artwork = WorkQueue(limit:3)
 
     @MainActor func findArtwork() async -> CloudArt? {
-        while Self.artworkRequests >= 3 {
-            do { try await Task.sleep(for:.milliseconds(150)) } catch { return nil }
-        }
-        guard !Task.isCancelled else { return nil }
-        Self.artworkRequests += 1
-        defer { Self.artworkRequests -= 1 }
-        var params = ["name":name,"cloud":provider.rawValue]
-        if provider == .yun {
-            params["item"] = id
-            if folder { params["folder"] = id }
-        }
+        guard await Self.artwork.acquire() else { return nil }
+        defer { Self.artwork.release() }
+        guard !Task.isCancelled, needsArtwork else { return nil }
+        var params = ["name":name,"cloud":provider.rawValue,"cloudSession":session]
+        params["item"] = id
+        if provider == .yun && folder { params["folder"] = id }
         if !hash.isEmpty { params["hash"] = hash }
         var partial:CloudArt?
         for attempt in 0..<3 {
@@ -60,17 +54,15 @@ extension CloudFile {
     @MainActor func fetchSize() async {
         guard size == nil, !sizeFailed, !loadingSize else { return }
         guard folder, !id.isEmpty, !session.isEmpty else { sizeFailed = true; return }
-        while Self.fetching >= 2 {
-            do { try await Task.sleep(for:.milliseconds(200)) } catch { return }
-        }
+        guard await Self.sizes.acquire() else { return }
+        defer { Self.sizes.release() }
         guard !loadingSize, size == nil, !Task.isCancelled else { return }
         loadingSize = true
-        Self.fetching += 1
-        defer { loadingSize = false; Self.fetching -= 1 }
+        defer { loadingSize = false }
         if let data = try? await Engine.call(provider.base+"folder-size",["cid":id]),
            data.str("session") == session, let total = Int64(data.str("size")), total >= 0 {
             size = total
-        } else { sizeFailed = true }
+        } else if !Task.isCancelled { sizeFailed = true }
     }
 }
 
@@ -206,26 +198,84 @@ private struct CloudSkeleton: View {
     }
 }
 
+// Parse filenames and group series once per listing, outside the view update.
+private struct CloudListing {
+    let id = UUID()
+    let items: [CloudFile]
+    let groups: [CloudGroup]
+
+    init(_ files:[CloudFile] = []) {
+        items = files
+        groups = CloudGroup.collect(files)
+    }
+
+    static func fetch(_ provider:Provider,session:String) async throws -> CloudListing {
+        let result = try await Engine.call(provider.base+"yun-list",["readOnly":"1"])
+        guard !session.isEmpty, result.str("session") == session else {
+            throw Failure("The Cloud account changed. Refresh to continue.",status:409)
+        }
+        if provider == .guangya && result["complete"] as? Bool != true {
+            throw Failure("Guangyapan returned a partial listing. Refresh Cloud before making changes.")
+        }
+        let cached = await CloudArtCache.shared.snapshot()
+        try Task.checkCancellation()
+        let files = try result.rows("items").map { row in
+            try Task.checkCancellation()
+            return CloudFile(row,provider:provider,listing:result,art:cached)
+        }
+        return CloudListing(files)
+    }
+
+    // Filtering reads only immutable names, never the live size/artwork fields.
+    func matching(_ term:String) async throws -> [CloudGroup] {
+        try groups.filter {
+            try Task.checkCancellation()
+            return $0.matches(term)
+        }
+    }
+
+    func removing(_ key:String) async -> CloudListing {
+        CloudListing(items.filter { $0.key != key })
+    }
+}
+
 struct Cloud: View {
+    @Environment(Library.self) private var library
+    @State private var activeSession = ""
     @Binding var provider: Provider
     @Bindable var controls: CloudControls
     let editing: Bool
+    let goBack: () -> Void
+    @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var items = [CloudFile]()
+    @State private var listing = CloudListing()
+    private var items: [CloudFile] { listing.items }
+    @State private var filtered: (id:UUID,term:String,groups:[CloudGroup])?
     @State private var busy = true
     @State private var message = ""
     @State private var info: CloudFile?
     @State private var deletedKey: String?
     @State private var requestID = UUID()
 
-    private var groups: [CloudGroup] {
-        let term = controls.filter.trimmingCharacters(in:.whitespacesAndNewlines)
-        return CloudGroup.collect(items,filter:term)
-    }
-
     var body: some View {
         let waiting = busy && items.isEmpty
+        let term = controls.filter.trimmingCharacters(in:.whitespacesAndNewlines)
+        // Keep the current list mounted until its replacement is ready.
+        let hasFilter = !term.isEmpty && filtered?.id == listing.id && filtered?.term == term
+        let groups = term.isEmpty ? listing.groups : (hasFilter ? (filtered?.groups ?? []) : [])
         return ScrollView {
+            if !message.isEmpty && !items.isEmpty {
+                HStack {
+                    Label("Refresh failed. Showing previous files.",systemImage:"exclamationmark.triangle")
+                    Spacer()
+                    if controls.signedIn {
+                        Button("Retry") { Task { await load(provider) } }
+                    } else {
+                        Button("Sign In") { controls.login = provider }
+                    }
+                }
+                .font(.subheadline).padding().background(.regularMaterial)
+            }
             if waiting {
                 CloudSkeleton()
             } else {
@@ -252,57 +302,64 @@ struct Cloud: View {
                 }
             } else if items.isEmpty {
                 ContentUnavailableView("No Saved Files",systemImage:"icloud",description:Text("Items saved to \(provider.name) will appear here."))
-            } else if groups.isEmpty { ContentUnavailableView.search(text:controls.filter) }
+            } else if !term.isEmpty && !hasFilter { ProgressView("Filtering…") }
+            else if groups.isEmpty && hasFilter { ContentUnavailableView.search(text:controls.filter) }
         }
-        .safeAreaInset(edge:.top,spacing:0) {
-            if !message.isEmpty && !items.isEmpty {
-                HStack {
-                    Label("Refresh failed. Showing previous files.",systemImage:"exclamationmark.triangle")
-                    Spacer()
-                    if controls.signedIn {
-                        Button("Retry") { Task { await load(provider) } }
-                    } else {
-                        Button("Sign In") { controls.login = provider }
-                    }
-                }
-                .font(.subheadline).padding().background(.regularMaterial)
-            }
+        .task(id:listing.id.uuidString + term) { [listing] in
+            guard !term.isEmpty else { filtered = nil; return }
+            guard let matches = try? await listing.matching(term), !Task.isCancelled else { return }
+            guard controls.filter.trimmingCharacters(in:.whitespacesAndNewlines) == term else { return }
+            filtered = (listing.id,term,matches)
         }
         .navigationTitle("Cloud").navigationBarTitleDisplayMode(.inline)
-        .toolbar(controls.compact ? .hidden : .visible,for:.navigationBar)
+        .toolbar(.hidden,for:.navigationBar)
         .scrollDismissesKeyboard(.immediately)
         .contentMargins(.bottom, 74, for:.scrollContent)
-        .toolbar {
-            ToolbarItem(placement:.topBarTrailing) {
+        .safeAreaInset(edge:.top,spacing:0) {
+            BrowseHeader(compact:controls.compact) {
+                Button("Back",systemImage:"chevron.backward",action:goBack)
+            } heading: { Text("Cloud") } trailing: {
                 Button { Task { await load(provider) } } label: {
                     if busy { ProgressView() } else { Image(systemName:"arrow.clockwise") }
                 }.accessibilityLabel("Refresh Cloud").disabled(busy)
             }
         }
+        .accessibilityAction(.escape,goBack)
+        .gesture(CloudBackSwipe(rightToLeft:direction == .rightToLeft,goBack:goBack))
         .sensoryFeedback(.selection,trigger:provider)
         .task(id:provider) {
             controls.compact = false
             controls.filter = ""
-            withAnimation(reduced ? nil : Motion.fade) { items = [] }
+            withAnimation(reduced ? nil : Motion.fade) { listing = CloudListing() }
             controls.signedIn = false
+            activeSession = ""
             await load(provider)
         }
         .refreshable { await load(provider) }
-        .task(id: controls.signedIn ? requestID : nil) {
-            guard controls.signedIn else { return }
+        .task(id: controls.signedIn ? activeSession + requestID.uuidString : nil) {
+            guard controls.signedIn, !activeSession.isEmpty else { return }
             let p = provider, current = requestID
             let response = try? await Engine.call(p.base+"storage")
             guard !Task.isCancelled, current == requestID, provider == p else { return }
-            controls.capacity = CloudCapacity(response)
+            controls.capacity = CloudCapacity(response?.str("session") == activeSession ? response : nil)
         }
-        .tbotSheet(item:$controls.login,onDismiss:{
-            items = []
-            Task { await load(provider) }
-        }) { CloudLogin(provider:$0) }
+        .tbotSheet(item:$controls.login) { requested in
+            CloudLogin(provider:requested) {
+                // A poll can finish after the sheet was dismissed. Recheck
+                // the actual account and never publish the old poll's data.
+                guard requested == provider else { return }
+                Task { await load(requested) }
+            }
+        }
         .tbotSheet(item:$info,onDismiss:{
             guard let key = deletedKey else { return }
             deletedKey = nil
-            withAnimation(reduced ? nil : Motion.disclosure) { items.removeAll { $0.key == key } }
+            Task {
+                let current = listing
+                let updated = await current.removing(key)
+                guard current.id == listing.id else { return }
+                withAnimation(reduced ? nil : Motion.disclosure) { listing = updated }
+            }
         }) { file in
             FileInfo(file:file,stale:!message.isEmpty || busy) {
                 deletedKey = file.key
@@ -311,7 +368,16 @@ struct Cloud: View {
         }
     }
 
+    private func selectedAccountChanged(_ p:Provider,session:String) {
+        activeSession = session
+        info = nil
+        filtered = nil
+        controls.filter = ""
+        library.receipts.activate(p,session:session)
+    }
+
     func load(_ p:Provider) async {
+        guard provider == p else { return }
         let id = UUID()
         requestID = id
         controls.capacity = .checking
@@ -321,19 +387,32 @@ struct Cloud: View {
         var authenticated = false
         do {
             let auth = try await Engine.call(p.base+"auth-status")
-            guard id == requestID, provider == p else { return }
-            if let first = items.first, first.provider != p || first.session != auth.str("session") {
-                items = []
+            guard !Task.isCancelled, id == requestID, provider == p else { return }
+            let session = auth.str("session")
+            guard !session.isEmpty else { throw Failure("Sign in to Cloud again.",status:401) }
+            if activeSession != session {
+                listing = CloudListing()
+                selectedAccountChanged(p,session:session)
             }
             authenticated = true
             controls.signedIn = true
-            let result = try await Engine.call(p.base+"yun-list",["readOnly":"1"])
-            let cached = await CloudArtCache.shared.snapshot()
+            let updated = try await CloudListing.fetch(p,session:session)
+            try Task.checkCancellation()
             if id == requestID && provider == p {
-                items = result.rows("items").map { CloudFile($0,provider:p,listing:result,art:cached) }
+                listing = updated
             }
+        } catch is CancellationError {
+            return
         } catch {
-            if id == requestID && provider == p {
+            if !Task.isCancelled && id == requestID && provider == p {
+                let issue = error as? Failure
+                if issue?.status == 401 || issue?.status == 409 ||
+                    (!authenticated && issue?.status == 200) ||
+                    (issue?.session != nil && issue?.session != activeSession) {
+                    listing = CloudListing()
+                    selectedAccountChanged(p,session:"")
+                    authenticated = false
+                }
                 controls.signedIn = authenticated
                 message = error.localizedDescription
             }
@@ -361,7 +440,7 @@ private struct CloudThumbnail: View {
             if loadedID == current, loaded != nil { return }
             let path = file.posterPath
             if let key = file.imageKey, let result = try? await Engine.call("/api/115/poster-image",["key":key]),
-               let data = Data(base64Encoded:result.str("image")), let image = UIImage(data:data) {
+               let image = try? await ArtworkLoader.shared.cloudImage(result.str("image")) {
                 guard !Task.isCancelled, current == identity else { return }
                 loaded = image
                 loadedID = current
@@ -371,8 +450,8 @@ private struct CloudThumbnail: View {
             guard relative.hasPrefix("/") else { return }
             for size in ["w342","w185"] {
                 guard !Task.isCancelled, let url = URL(string:artURL(relative,size:size)) else { return }
-                if let (data,response) = try? await URLSession.shared.data(for:URLRequest(url:url,cachePolicy:.returnCacheDataElseLoad,timeoutInterval:8)),
-                   (response as? HTTPURLResponse)?.statusCode == 200, let image = UIImage(data:data) {
+                if let image = try? await ArtworkLoader.shared.image(at:url,pixels:360,timeout:8,
+                                                                    cachePolicy:.returnCacheDataElseLoad) {
                     guard !Task.isCancelled, current == identity else { return }
                     loaded = image
                     loadedID = current
@@ -389,6 +468,8 @@ private struct PosterPicker: View {
     @State private var query: String
     @State private var titles = [Title]()
     @State private var searching = true
+    @State private var saving = false
+    @State private var saveFailed = false
     init(files:[CloudFile]) {
         self.files = files
         _query = State(initialValue:files.first?.release.title ?? "")
@@ -398,21 +479,26 @@ private struct PosterPicker: View {
             List(titles) { title in
                 Button {
                     Task {
+                        guard !saving else { return }
+                        saving = true
+                        defer { saving = false }
                         let art = CloudArt(title:title.name,poster:title.poster,mediaType:title.media,
                                            mediaID:title.tmdbID.map { String($0) },selected:true)
+                        do { try await CloudArtCache.shared.choose(art,for:files.map(\.key)) }
+                        catch { saveFailed = true; return }
                         for item in files {
                             item.needsArtwork = false
                             item.imageKey = nil
                             item.posterPath = title.poster
-                            await CloudArtCache.shared.store(art,for:item.key)
                         }
                         dismiss()
                     }
                 } label: {
                     HStack(spacing:12) {
-                        AsyncImage(url:URL(string:title.poster)) { image in image.resizable().scaledToFill() }
-                            placeholder: { Color.secondary.opacity(0.1) }
-                            .frame(width:58,height:87).clippedSurface(.rect(cornerRadius:8))
+                        Artwork(url:URL(string:title.poster),pixels:270) { phase in
+                            if let image = phase.image { image.resizable().scaledToFill() }
+                            else { Color.secondary.opacity(0.1) }
+                        }.frame(width:58,height:87).clippedSurface(.rect(cornerRadius:8))
                         VStack(alignment:.leading,spacing:4) {
                             Text(title.name).font(.headline)
                             Text(title.caption).font(.subheadline).foregroundStyle(.secondary)
@@ -424,6 +510,8 @@ private struct PosterPicker: View {
                 if searching { ProgressView() }
                 else if titles.isEmpty { ContentUnavailableView.search(text:query) }
             }
+            .disabled(saving)
+            .alert("Couldn’t save this poster. Try again.",isPresented:$saveFailed) { Button("OK") {} }
             .searchable(text:$query,prompt:"Movie or TV show")
             .navigationTitle("Choose Poster").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement:.cancellationAction) { Close() } }
@@ -450,6 +538,11 @@ private struct CloudCard: View {
     @State private var choosingPoster = false
     private var file: CloudFile { group.first }
     private var multiple: Bool { group.files.count > 1 }
+    private struct GroupWork:Equatable {
+        let ids:[ObjectIdentifier]
+        let expanded:Bool
+    }
+    private var work:GroupWork { GroupWork(ids:group.fileIDs,expanded:expanded) }
     private var artwork: CloudFile {
         group.files.first { $0.imageKey != nil } ?? group.files.first { !$0.posterPath.isEmpty } ?? file
     }
@@ -463,7 +556,7 @@ private struct CloudCard: View {
                         .frame(width:76,height:112).background(.quaternary).clippedSurface(.rect(cornerRadius:12))
                     VStack(alignment:.leading,spacing:7) {
                         Text(file.displayName).font(.headline).lineLimit(3)
-                        Text(group.bytes).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                        Text(group.bytesForDisplay(expanded:expanded)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         if multiple {
                             Label(group.summary,systemImage:"rectangle.stack").font(.subheadline).foregroundStyle(.tint)
                         } else if let ep = file.episode {
@@ -499,16 +592,18 @@ private struct CloudCard: View {
         .padding(12).background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:22))
         .sensoryFeedback(.selection,trigger:expanded)
         .tbotSheet(isPresented:$choosingPoster) { PosterPicker(files:group.files) }
-        .task(id:group.files.map { ObjectIdentifier($0) }) {
+        .task(id:work) {
             do { try await Task.sleep(for:.milliseconds(120)) } catch { return }
-            for row in group.files {
+            for row in group.files.prefix(expanded ? group.files.count : 1) {
                 guard !Task.isCancelled else { return }
                 await row.fetchSize()
             }
         }
-        .task(id:group.files.map { ObjectIdentifier($0) }) {
+        .task(id:work) {
             do { try await Task.sleep(for:.milliseconds(220)) } catch { return }
-            for item in group.files where item.needsArtwork {
+            // Only the representative thumbnail is displayed when collapsed.
+            let candidates = expanded ? group.files : [artwork]
+            for item in candidates where item.needsArtwork {
                 guard !Task.isCancelled else { return }
                 if let art = await item.findArtwork(), !Task.isCancelled, item.needsArtwork {
                     if !art.poster.isEmpty || item.posterPath.isEmpty {
@@ -601,7 +696,9 @@ private struct FileInfo: View {
         error = ""
         do {
             let result = try await Engine.call(file.provider.base+"delete",post:body)
-            guard result["success"] as? Bool == true else {
+            let receipt = CloudReceipt(result,session:file.session)
+            if receipt == .pending { throw Failure("Deletion pending. Refresh Cloud to check.") }
+            guard receipt == .confirmed else {
                 throw Failure("Deletion wasn’t confirmed. Refresh Cloud to check.")
             }
             onDeleted()
@@ -610,8 +707,21 @@ private struct FileInfo: View {
     }
 }
 
+private enum LoginCode {
+    static func render(_ value:String) async throws -> UIImage {
+        guard !value.isEmpty else { throw Failure("No sign-in code returned.") }
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(value.utf8)
+        guard let image = filter.outputImage,let render = CIContext().createCGImage(image,from:image.extent) else {
+            throw Failure("Unable to draw code.")
+        }
+        return UIImage(cgImage:render)
+    }
+}
+
 struct CloudLogin: View {
     let provider: Provider
+    let reconcile: () -> Void
     @Environment(\.dismiss) var dismiss
     @State private var qr: UIImage?
     @State private var message = ""
@@ -629,27 +739,42 @@ struct CloudLogin: View {
                     Button("New Code") { attempt += 1 }.buttonStyle(.glass)
                 }
             }.padding().navigationTitle("Sign In").toolbar { Close() }
-            .task(id:attempt) { await signIn() }
+            .task(id:attempt) { [attempt] in await signIn(attempt) }
         }
     }
-    func signIn() async {
+    func signIn(_ expected:Int) async {
         qr = nil
         message = ""
         do {
             let token = try await Engine.call(provider.base+"qr/token")
-            let filter = CIFilter.qrCodeGenerator()
-            guard !token.str("qrcodeUrl").isEmpty else { throw Failure("No sign-in code returned.") }
-            filter.message = Data(token.str("qrcodeUrl").utf8)
-            guard let image = filter.outputImage,let render = CIContext().createCGImage(image,from:image.extent) else { throw Failure("Unable to draw code.") }
-            qr = UIImage(cgImage:render)
+            guard !Task.isCancelled, expected == attempt else { return }
+            let image = try await LoginCode.render(token.str("qrcodeUrl"))
+            guard !Task.isCancelled, expected == attempt else { return }
+            qr = image
             let query = ["uid":token.str("uid"),"time":token.str("time"),"sign":token.str("sign")]
             for _ in 0..<55 {
                 try await Task.sleep(for:.seconds(2))
-                let state = try await Engine.call(provider.base+"qr/status",query)
-                if state["authenticated"] as? Bool == true { dismiss(); return }
+                let state:Object
+                do {
+                    state = try await Engine.call(provider.base+"qr/status",query)
+                } catch {
+                    // The device may have persisted a session before the poll failed.
+                    reconcile()
+                    throw error
+                }
+                if state["authenticated"] as? Bool == true {
+                    reconcile()
+                    if !Task.isCancelled && expected == attempt { dismiss() }
+                    return
+                }
+                guard !Task.isCancelled, expected == attempt else { return }
                 if state.str("status").hasPrefix("-") { break }
             }
             throw Failure("Sign-in code expired.")
-        } catch { qr = nil; message = error.localizedDescription }
+        } catch {
+            guard !Task.isCancelled, expected == attempt else { return }
+            qr = nil
+            message = error.localizedDescription
+        }
     }
 }

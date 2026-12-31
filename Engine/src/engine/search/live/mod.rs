@@ -49,51 +49,56 @@ const EARLY_CANCELLATION_TTL_MS: i64 = 32 * 60 * 1000;
 pub struct SearchState {
     pub query: String,
     pub category: String,
-    pub sources_param: String,
-    pub started_at: String,
     pub total_tasks: usize,
     pub completed_tasks: usize,
     pub torrents_found: i64,
     pub new_torrents: i64,
     pub is_finished: bool,
     pub is_cancelled: bool,
+    pub results_revision: u64,
     pub fetched_hashes: IndexMap<String, ()>,
     pub final_merged_items: Vec<Value>,
     pub sources: IndexMap<String, Row>,
     pub translation_info: Option<Value>,
     pub title_identity: Option<Value>,
+    pub alias: Alias,
     pub seen_by_source: HashMap<String, HashSet<String>>,
 }
 
 impl SearchState {
-    fn new(
-        query: &str,
-        category: &str,
-        sources_param: &str,
-        sources: IndexMap<String, Row>,
-    ) -> Self {
+    fn new(query: &str, category: &str, sources: IndexMap<String, Row>) -> Self {
         SearchState {
             query: query.to_string(),
             category: category.to_string(),
-            sources_param: sources_param.to_string(),
-            started_at: iso_now(),
             total_tasks: 0,
             completed_tasks: 0,
             torrents_found: 0,
             new_torrents: 0,
             is_finished: false,
             is_cancelled: false,
+            results_revision: 0,
             fetched_hashes: IndexMap::new(),
             final_merged_items: vec![],
             sources,
             translation_info: None,
             title_identity: None,
+            alias: Alias::default(),
             seen_by_source: HashMap::new(),
         }
     }
 }
 
+// A retry may reuse only validated pages from the same short-lived search.
+// These checkpoints are discarded with its registry entry, never persisted.
+#[derive(Default, Clone)]
+pub(crate) struct Checkpoints {
+    pub alist: Arc<Mutex<super::sources::alist::SearchBudget>>,
+    pub lime: HashMap<(String, usize), super::sources::limetorrents::Page>,
+    pub seed: HashSet<String>,
+}
 pub struct SearchObj {
+    checkpoints: Arc<Mutex<Checkpoints>>,
+    pub(crate) private_scope: Option<String>,
     pub id: String,
     pub state: Mutex<SearchState>,
     pub holding: Arc<Mutex<Vec<Row>>>,
@@ -115,7 +120,9 @@ impl SearchObj {
             let state = self.state.lock();
             (
                 state.final_merged_items.clone(),
-                !state.fetched_hashes.is_empty() || !self.holding.lock().is_empty(),
+                !state.fetched_hashes.is_empty()
+                    || !self.holding.lock().is_empty()
+                    || !self.pending.lock().is_empty(),
             )
         };
         if !finals.is_empty() {
@@ -137,7 +144,6 @@ impl SearchObj {
             state.is_finished
         };
         self.abort.abort(CrawlError::cancelled());
-        translate::unfreeze_network(Some(&self.id));
         self.holding.lock().clear();
         self.pending.lock().clear();
         finished
@@ -156,7 +162,30 @@ fn registry(engine: &Shared) -> Arc<Registry> {
 }
 
 pub fn get(engine: &Shared, id: &str) -> Option<Arc<SearchObj>> {
-    registry(engine).searches.lock().get(id).cloned()
+    let obj = registry(engine).searches.lock().get(id).cloned()?;
+    if obj
+        .private_scope
+        .as_ref()
+        .is_some_and(|s| *s != crate::engine::credentials::alist_scope(engine))
+    {
+        return None;
+    }
+    Some(obj)
+}
+
+pub(crate) fn invalidate_private(engine: &Shared) {
+    super::routes::windows::clear(engine);
+    if let Some(registry) = engine.existing_ext::<Registry>() {
+        let scope = crate::engine::credentials::alist_scope(engine);
+        registry.searches.lock().retain(|_, obj| {
+            if obj.private_scope.as_ref().is_some_and(|s| s != &scope) {
+                obj.stop();
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 fn remove_later(engine: &Shared, obj: &Arc<SearchObj>) {
@@ -177,39 +206,36 @@ fn remove_later(engine: &Shared, obj: &Arc<SearchObj>) {
 
 async fn live_search(
     State(engine): State<Shared>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(mut params): Query<HashMap<String, String>>,
 ) -> Response {
-    let search_id = params.get("searchId").cloned().filter(|s| !s.is_empty());
-    let task_engine = engine.clone();
-    let task_search_id = search_id.clone();
-    let handle = tokio::spawn(async move {
-        let result = run_live_search(&task_engine, params).await;
-        if let Err(message) = &result {
-            log(format!("[API Live Search] Error: {message}"));
-            finish_stopped(&task_engine, task_search_id.as_deref());
-        }
-        result
-    });
-    match handle.await {
-        Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(message)) => json_error(http::StatusCode::INTERNAL_SERVER_ERROR, &message),
-        Err(error) => {
-            log(format!(
-                "[API Live Search] The search stopped unexpectedly: {error}"
-            ));
-            finish_stopped(&engine, search_id.as_deref());
-            json_error(
-                http::StatusCode::INTERNAL_SERVER_ERROR,
-                "The search stopped unexpectedly. Try again.",
-            )
+    if params.get("searchId").is_none_or(|s| s.is_empty()) {
+        params.insert(
+            "searchId".into(),
+            format!("auto-{:032x}", rand::random::<u128>()),
+        );
+    }
+    match run_live_search(&engine, params).await {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => json_error(http::StatusCode::INTERNAL_SERVER_ERROR, &message),
+    }
+}
+
+// A dropped HTTP future is also a terminal event. Keep already committed rows
+// available for the last status read, and fence every outstanding child.
+struct SearchGuard<'a>(&'a Shared, Option<Arc<SearchObj>>);
+impl Drop for SearchGuard<'_> {
+    fn drop(&mut self) {
+        let Some(obj) = &self.1 else { return };
+        obj.checkpoints.lock().alist = Arc::default();
+        let timed_out = obj.abort.reason().code_is("TBOT_CRAWL_DEADLINE");
+        obj.abort.abort(CrawlError::cancelled());
+        if !obj.is_finished() && !obj.is_cancelled() {
+            finish_stopped(self.0, obj, timed_out);
         }
     }
 }
 
-fn finish_stopped(engine: &Shared, search_id: Option<&str>) {
-    let Some(obj) = search_id.and_then(|id| get(engine, id)) else {
-        return;
-    };
+fn finish_stopped(engine: &Shared, obj: &Arc<SearchObj>, timed_out: bool) {
     let mut state = obj.state.lock();
     finalize_undispatched(&mut state, |name| {
         format!("{name}: skipped, the search aborted before this source ran.")
@@ -217,16 +243,22 @@ fn finish_stopped(engine: &Shared, search_id: Option<&str>) {
     for src in state.sources.values_mut() {
         if matches!(
             src.get("status").and_then(Value::as_str),
-            Some("searching") | Some("queued")
+            Some("searching" | "queued" | "retrying" | "running" | "waiting")
         ) {
             src.insert("status".into(), json!("failed"));
-            src.insert("lastErrorKind".into(), json!("failed"));
+            src.insert(
+                "lastErrorKind".into(),
+                json!(if timed_out { "timeout" } else { "failed" }),
+            );
+            src.insert("timedOut".into(), json!(timed_out));
+            src.insert("activeTasks".into(), json!(0));
+            src.insert("partial".into(), json!(true));
             src.insert("finishedAt".into(), json!(iso_now()));
         }
     }
     state.is_finished = true;
     drop(state);
-    remove_later(engine, &obj);
+    remove_later(engine, obj);
 }
 
 async fn run_live_search(
@@ -237,7 +269,9 @@ async fn run_live_search(
     let parsed_query = parse_query_operators(&raw_query, "All");
     let query = parsed_query.title_with_year;
     if query.is_empty() {
-        return Ok(json!({ "newTorrents": 0, "message": "Query too short" }));
+        return Ok(
+            json!({ "newTorrents": 0, "message": "Query too short", "code":"query_too_short" }),
+        );
     }
     let category = {
         let c = sanitize_user_text(params.get("category").map(String::as_str).unwrap_or(""));
@@ -247,14 +281,19 @@ async fn run_live_search(
             c
         }
     };
+    let selected_pick =
+        search_pick(params.get("pick").map(String::as_str), &query, &category).await;
     let clean_query = query.trim().to_lowercase();
 
     let min_ok = shared::call("search-query.meetsMinQueryLength", json!([clean_query]))
         .await
         .map(|v| truthy(&v))
         .unwrap_or(clean_query.chars().count() >= 2);
-    if !min_ok {
-        return Ok(json!({ "newTorrents": 0, "message": "Query too short" }));
+    let selected = selected_pick["id"].as_i64().is_some_and(|id| id > 0);
+    if !min_ok && !selected {
+        return Ok(
+            json!({ "newTorrents": 0, "message": "Query too short", "code":"query_too_short" }),
+        );
     }
     let enabled = params
         .get("sources")
@@ -285,46 +324,50 @@ async fn run_live_search(
         None => None,
     };
 
+    let _lifetime = SearchGuard(engine, obj.clone());
+    if let (Some(obj), Some(previous)) =
+        (&obj, params.get("retryOf").and_then(|id| get(engine, id)))
+    {
+        let prior = previous.state.lock();
+        if prior.is_finished
+            && !prior.is_cancelled
+            && prior.query == query
+            && prior.category == category
+            && prior
+                .sources
+                .get(&sources_param)
+                .is_some_and(|src| src.get("partial") == Some(&json!(true)))
+        {
+            let saved = previous.checkpoints.lock();
+            let mut next = obj.checkpoints.lock();
+            match sources_param.as_str() {
+                "LimeTorrents" => next.lime.clone_from(&saved.lime),
+                "SeedHub" => next.seed.clone_from(&saved.seed),
+                _ => {}
+            }
+        }
+    }
     if sources_param.is_empty() {
         return match obj {
-            Some(obj) => finish(engine, &obj, &category, &sources_param, 0).await,
+            Some(obj) => finish(engine, &obj, 0).await,
             None => Ok(json!({ "newTorrents": 0 })),
         };
     }
 
-    let selected_pick =
-        search_pick(params.get("pick").map(String::as_str), &query, &category).await;
     if let Some(obj) = obj.as_ref().filter(|o| o.is_cancelled()) {
-        return finish(engine, obj, &category, &sources_param, 0).await;
+        return finish(engine, obj, 0).await;
     }
-    let identity_engine = engine.clone();
-    let identity_query = query.clone();
-    let identity_pick = selected_pick.clone();
-    let identity_abort = obj.as_ref().map(|o| o.abort.clone());
-    let identity_task = tokio::spawn(async move {
-        match identity_abort {
-            Some(signal) => {
-                if signal.aborted() {
-                    return Value::Null;
-                }
-                tokio::select! {
-                    biased;
-                    _ = signal.cancelled() => Value::Null,
-                    resolved = resolve_title_identity(&identity_engine, &identity_query, &identity_pick) => resolved,
-                }
-            }
-            None => resolve_title_identity(&identity_engine, &identity_query, &identity_pick).await,
-        }
-    });
+    if let Some(obj) = &obj {
+        obj.state.lock().title_identity = Some(selected_pick.clone());
+    }
     let cjk_input = is_cjk_query(&query);
     let for_translation = translation_input(&query);
     let filter = SourceFilter::new(&sources_param);
 
-    let (alias_decided, alias) = tokio::sync::watch::channel(None);
     let early: Vec<PlannedTask> = if cjk_input {
         vec![]
     } else {
-        let untranslated = Keywords::new(&query, &for_translation, false, None);
+        let untranslated = Keywords::new(&query, &for_translation, false, None, selected);
         plan_tasks(
             engine,
             &obj,
@@ -344,72 +387,80 @@ async fn run_live_search(
     let early_runs = futures::future::join_all(
         early
             .into_iter()
-            .map(|t| run_task(engine.clone(), obj.clone(), t, alias.clone())),
+            .map(|t| run_task(engine.clone(), obj.clone(), t)),
     );
     let other_runs = async {
-        if obj.as_ref().is_some_and(|o| o.is_cancelled()) {
-            identity_task.abort();
-            let _ = alias_decided.send(Some(Alias::default()));
-            return Vec::new();
-        }
-        translate::unfreeze_network(None);
-        let asked = std::time::Instant::now();
-        let translation =
-            translate_query(engine, obj.as_ref(), &query, &for_translation, cjk_input).await;
-        crate::engine::search::request_log::profile(|| {
-            format!("translation ms={}", asked.elapsed().as_millis())
-        });
-
-        match &obj {
-            Some(obj) => {
-                let state = obj.state.lock();
-                if !state.is_cancelled {
-                    translate::freeze_network(Some(&obj.id));
-                }
+        let bound = translate::identity_bound(&query, &selected_pick);
+        let lookup = async {
+            let identity = resolve_title_identity(engine, &query, &selected_pick);
+            if bound {
+                let identity = identity.await;
+                let translation = translate_query(
+                    engine,
+                    obj.as_ref(),
+                    &query,
+                    &for_translation,
+                    cjk_input,
+                    Some(&identity),
+                )
+                .await;
+                (identity, translation)
+            } else {
+                tokio::join!(
+                    identity,
+                    translate_query(
+                        engine,
+                        obj.as_ref(),
+                        &query,
+                        &for_translation,
+                        cjk_input,
+                        None
+                    )
+                )
             }
-            None => translate::freeze_network(None),
-        }
-        let keywords = Keywords::new(&query, &for_translation, cjk_input, translation.as_deref());
-        let release_year =
-            requested_release_year(&query, &for_translation, cjk_input, translation.is_some());
-        let _ = alias_decided.send(Some(Alias {
-            release_year: keywords.original_query.as_ref().and(release_year),
-            original_query: keywords.original_query.clone(),
-        }));
-        if obj.as_ref().is_some_and(|o| o.is_cancelled()) {
-            identity_task.abort();
-            return Vec::new();
-        }
-        let identity = if let Some(obj) = &obj {
-            let mut identity_task = identity_task;
+        };
+        // No detached identity fetch survives cancellation of the parent search.
+        let (identity, translation) = if let Some(obj) = &obj {
             tokio::select! {
                 biased;
-                _ = obj.abort.cancelled() => {
-                    identity_task.abort();
-                    return Vec::new();
-                }
-                res = &mut identity_task => res.unwrap_or(Value::Null),
+                _=obj.abort.cancelled()=>return Vec::new(),
+                result=lookup=>result,
             }
         } else {
-            identity_task.await.unwrap_or(Value::Null)
+            lookup.await
         };
         if obj.as_ref().is_some_and(|o| o.is_cancelled()) {
             return Vec::new();
         }
-        crate::engine::search::request_log::profile(|| {
-            format!(
-                "identity ms={} imdb={}",
-                asked.elapsed().as_millis(),
-                identity.get("imdbId").is_some_and(truthy)
-            )
-        });
+        let keywords = Keywords::new(
+            &query,
+            &for_translation,
+            cjk_input,
+            translation.as_deref(),
+            selected,
+        );
         let title_identity = if truthy(&identity) {
             identity
         } else {
-            selected_pick
+            selected_pick.clone()
+        };
+        let release_year = if bound {
+            title_identity["year"]
+                .as_str()
+                .and_then(|s| s.parse::<i64>().ok())
+                .filter(|n| (1800..=2200).contains(n))
+                .map(Value::from)
+        } else {
+            requested_release_year(&query, &for_translation, cjk_input, translation.is_some())
         };
         if let Some(obj) = &obj {
-            obj.state.lock().title_identity = Some(title_identity.clone());
+            let mut state = obj.state.lock();
+            state.results_revision += 1;
+            state.title_identity = Some(title_identity.clone());
+            state.alias = Alias {
+                release_year: keywords.original_query.as_ref().and(release_year),
+                original_query: keywords.original_query.clone(),
+            };
         }
         let listing_filter = json!({
             "query": query,
@@ -432,23 +483,19 @@ async fn run_live_search(
         futures::future::join_all(
             tasks
                 .into_iter()
-                .map(|t| run_task(engine.clone(), obj.clone(), t, alias.clone())),
+                .map(|t| run_task(engine.clone(), obj.clone(), t)),
         )
         .await
     };
-    let asked = std::time::Instant::now();
-    crate::engine::search::request_log::profile(|| format!("search start query={query:?}"));
+
     let (early_saved, other_saved) = futures::join!(early_runs, other_runs);
-    crate::engine::search::request_log::profile(|| {
-        format!("sources done ms={}", asked.elapsed().as_millis())
-    });
     let new_torrents: i64 = early_saved
         .iter()
         .chain(&other_saved)
         .map(|n| *n as i64)
         .sum();
     match &obj {
-        Some(obj) => finish(engine, obj, &category, &sources_param, new_torrents).await,
+        Some(obj) => finish(engine, obj, new_torrents).await,
         None => Ok(json!({ "newTorrents": new_torrents })),
     }
 }
@@ -467,7 +514,7 @@ fn register(
         let mut cancelled = registry.early_cancellations.lock();
         let now = now_ms();
         cancelled.retain(|_, at| now - *at < EARLY_CANCELLATION_TTL_MS);
-        if cancelled.contains_key(id) {
+        if cancelled.contains_key(id) || searches.contains_key(id) {
             return None;
         }
     }
@@ -512,11 +559,17 @@ fn register(
         }
     }
     let obj = Arc::new(SearchObj {
+        checkpoints: Arc::default(),
+        private_scope: sources
+            .contains_key("AList")
+            .then(|| crate::engine::credentials::alist_scope(engine)),
         id: id.to_string(),
-        state: Mutex::new(SearchState::new(query, category, sources_param, sources)),
+        state: Mutex::new(SearchState::new(query, category, sources)),
         holding: Arc::default(),
         pending: Arc::default(),
-        abort: Signal::new(),
+        abort: super::task::current_signal()
+            .map(|s| s.child())
+            .unwrap_or_default(),
     });
     searches.insert(id.to_string(), obj.clone());
     Some(obj)
@@ -528,24 +581,27 @@ async fn translate_query(
     query: &str,
     for_translation: &str,
     cjk_input: bool,
+    selected: Option<&Value>,
 ) -> Option<String> {
     let signal = obj.map(|o| &o.abort);
     if signal.is_some_and(|s| s.aborted()) {
         return None;
     }
 
-    let warm_wait = tokio::time::timeout(
-        std::time::Duration::from_secs(4),
-        translate::warm_finished(for_translation),
-    );
-    if let Some(signal) = signal {
-        tokio::select! {
-            biased;
-            _ = signal.cancelled() => return None,
-            _ = warm_wait => {}
+    if selected.is_none() {
+        let warm_wait = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            translate::warm_finished(for_translation),
+        );
+        if let Some(signal) = signal {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => return None,
+                _ = warm_wait => {}
+            }
+        } else {
+            let _ = warm_wait.await;
         }
-    } else {
-        let _ = warm_wait.await;
     }
     let direction = if cjk_input {
         DIRECTION_ZH_EN
@@ -553,6 +609,9 @@ async fn translate_query(
         DIRECTION_EN_ZH
     };
     let lookup = async {
+        if let Some(identity) = selected {
+            return translate::picked_translation(identity, cjk_input);
+        }
         if cjk_input {
             translate::english_translation(engine, for_translation).await
         } else {
@@ -576,6 +635,7 @@ async fn translate_query(
         if state.is_cancelled {
             return None;
         }
+        state.results_revision += 1;
         state.translation_info = Some(match &translation {
             Some(translated) if translated != query => {
                 json!({ "original": for_translation, "translated": translated, "direction": direction, "source": translate::translation_source(for_translation).unwrap_or_else(|| "tmdb".into()) })
@@ -614,13 +674,7 @@ fn all_queued(obj: &SearchObj, total: usize, query: &str) {
     });
 }
 
-async fn finish(
-    engine: &Shared,
-    obj: &Arc<SearchObj>,
-    category: &str,
-    sources_param: &str,
-    new_torrents: i64,
-) -> Result<Value, String> {
+async fn finish(engine: &Shared, obj: &Arc<SearchObj>, new_torrents: i64) -> Result<Value, String> {
     let cancelled = || {
         registry(engine).searches.lock().shift_remove(&obj.id);
         Ok(json!({ "newTorrents": 0, "cancelled": true }))
@@ -628,11 +682,8 @@ async fn finish(
     if obj.is_cancelled() {
         return cancelled();
     }
-    let asked = std::time::Instant::now();
+
     let merged = build_merged_holding_items(engine, obj).await;
-    crate::engine::search::request_log::profile(|| {
-        format!("finish merge ms={}", asked.elapsed().as_millis())
-    });
     {
         let mut state = obj.state.lock();
         if state.is_cancelled {
@@ -640,6 +691,7 @@ async fn finish(
             return cancelled();
         }
         state.final_merged_items = merged?;
+        state.results_revision += 1;
 
         finalize_undispatched(&mut state, |name| {
             format!("{name}: skipped, no search was dispatched for this source.")
@@ -648,10 +700,7 @@ async fn finish(
         state.completed_tasks = state.total_tasks;
         state.new_torrents = new_torrents;
     }
-    write_history(engine, obj, category, sources_param, new_torrents).await;
-    crate::engine::search::request_log::profile(|| {
-        format!("finish history ms={}", asked.elapsed().as_millis())
-    });
+    write_history(engine, obj);
 
     let release = {
         let mut state = obj.state.lock();
@@ -778,7 +827,8 @@ async fn status(
         "torrentsFound": state.torrents_found,
         "newTorrents": state.new_torrents,
         "sources": sources,
-        "mini4kPrefetch": mini4k_prefetch_items(&obj, &state),
+        "resultsRevision":state.results_revision,
+        "mini4kPrefetch": if params.get("compact").is_some_and(|s|s=="1"){Vec::new()}else{mini4k_prefetch_items(&obj, &state)},
         "translationInfo": state.translation_info.clone().unwrap_or(Value::Null),
         "titleIdentity": state.title_identity.clone().filter(truthy).unwrap_or(Value::Null),
     }))

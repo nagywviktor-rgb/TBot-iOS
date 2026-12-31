@@ -1,4 +1,4 @@
-use super::library::links::{get_alt_magnets, promote_pending_torrent};
+use super::library::links::promote_pending_torrent;
 use super::library::search::{
     canonicalize_category, canonicalize_timeframe, parse_query_operators, ParsedQuery, SearchParams,
 };
@@ -8,7 +8,7 @@ use super::sources;
 use super::task::CrawlError;
 use super::titles::clean_title_for_poster_lookup;
 use super::tmdb::{resolve_title_identity, sanitize_user_text, search_pick};
-use super::util::{encode_uri_component, has_cjk, parse_int, sha1_hex, truthy, Row};
+use super::util::{has_cjk, parse_int, sha1_hex, truthy, Row};
 use crate::engine::{json_error, shared, Shared};
 use crate::log::log;
 use axum::extract::{Path, Query, State};
@@ -17,18 +17,17 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::future::{BoxFuture, FutureExt, Shared as SharedFuture};
 use http::StatusCode;
-use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+pub(crate) mod windows;
 
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/torrents", get(torrents))
         .route("/api/torrents/{id}/resolve-magnet", post(resolve_magnet))
-        .route("/api/torrents/{id}/alt-magnets", get(alt_magnets))
-        .route("/api/torrents/{id}/resolve-alt", post(resolve_alt))
-        .route("/api/alist/resolve", post(alist_resolve))
 }
 
 type Params = HashMap<String, String>;
@@ -46,10 +45,10 @@ pub fn clamp_offset(raw: &str) -> i64 {
     parse_int(raw).unwrap_or(0).clamp(0, 5_000_000)
 }
 
-pub const DIRECTION_ZH_EN: &str = "zh\u{e2}\u{2020}\u{2019}en";
-pub const DIRECTION_EN_ZH: &str = "en\u{e2}\u{2020}\u{2019}zh";
+pub const DIRECTION_ZH_EN: &str = "zh→en";
+pub const DIRECTION_EN_ZH: &str = "en→zh";
 
-const DEDUP_PAGE_DEPTH: i64 = 5000;
+const LEGACY_FIRST_PAGE: i64 = 5000;
 const DEDUP_TOTAL_PROBE_ROWS: i64 = 2000;
 const DEDUP_MAX_RAW_SCAN: i64 = 40000;
 const DEDUP_MIN_CHUNK: i64 = 2500;
@@ -83,13 +82,12 @@ async fn relevant(rows: Vec<Value>, filter: &Option<Value>) -> Result<Vec<Value>
 }
 
 async fn merge_rows(rows: Vec<Value>) -> Result<Vec<Value>, String> {
-    Ok(rows_of(
-        shared::call(
-            "release-identity.mergeRows",
-            Value::Array(vec![Value::Array(rows)]),
-        )
-        .await?,
-    ))
+    shared::blocking(move || {
+        let mut merger = tbot_native_shared::resources::identity::ReleaseMerger::default();
+        merger.append(rows)?;
+        Ok(merger.finish())
+    })
+    .await
 }
 
 fn constrained_rows(rows: Vec<Value>, parsed: &ParsedQuery, explicit_source: &str) -> Vec<Value> {
@@ -126,18 +124,17 @@ pub(crate) async fn fetch_deduped_page_from(
     db: &std::sync::Arc<crate::engine::db::Db>,
     params: &SearchParams,
 ) -> Result<Page, String> {
-    let target = DEDUP_PAGE_DEPTH.min(params.offset + params.limit);
-    if params.offset >= DEDUP_PAGE_DEPTH {
+    let target = DEDUP_MAX_RAW_SCAN.min(params.offset + params.limit);
+    if params.offset >= DEDUP_MAX_RAW_SCAN {
         return Ok(Page {
             items: vec![],
-            total: DEDUP_PAGE_DEPTH,
+            total: DEDUP_MAX_RAW_SCAN,
             total_is_estimate: true,
             has_more: false,
             scan_limited: true,
         });
     }
-    let mut accepted: Vec<Value> = Vec::new();
-    let mut merged: Vec<Value> = Vec::new();
+    let mut merged = tbot_native_shared::resources::identity::ReleaseMerger::default();
     let mut raw_offset = 0i64;
     let mut exhausted = false;
     let parsed = params
@@ -168,15 +165,8 @@ pub(crate) async fn fetch_deduped_page_from(
             .max(probe_deficit)
             .max(DEDUP_MIN_CHUNK)
             .min(DEDUP_MAX_RAW_SCAN - raw_offset);
-        let stage = std::time::Instant::now();
+
         let rows = scan.next_chunk(want).await?;
-        crate::engine::search::request_log::profile(|| {
-            format!(
-                "library scan ms={} rows={}",
-                stage.elapsed().as_millis(),
-                rows.len()
-            )
-        });
         if rows.is_empty() {
             exhausted = true;
             break;
@@ -190,30 +180,16 @@ pub(crate) async fn fetch_deduped_page_from(
             &parsed,
             &params.source,
         );
-        accepted.extend(relevant(releases, &params.filter_options).await?);
-        crate::engine::search::request_log::profile(|| {
-            format!(
-                "library filter ms={} rows={}",
-                stage.elapsed().as_millis(),
-                accepted.len()
-            )
-        });
+        let accepted = relevant(releases, &params.filter_options).await?;
 
-        let rows = if exhausted || raw_offset >= DEDUP_MAX_RAW_SCAN {
-            std::mem::take(&mut accepted)
-        } else {
-            accepted.clone()
-        };
-        merged = merge_rows(rows).await?;
-        crate::engine::search::request_log::profile(|| {
-            format!(
-                "library merge ms={} rows={}",
-                stage.elapsed().as_millis(),
-                merged.len()
-            )
-        });
+        merged = shared::blocking(move || {
+            merged.append(accepted)?;
+            Ok(merged)
+        })
+        .await?;
     }
     drop(scan);
+    let mut merged = shared::blocking(move || Ok(merged.finish())).await?;
     let total = merged.len() as i64;
     let start = (params.offset as usize).min(merged.len());
     let end = (target as usize).min(merged.len()).max(start);
@@ -223,8 +199,8 @@ pub(crate) async fn fetch_deduped_page_from(
         total,
         total_is_estimate: !exhausted,
         scan_limited: (!exhausted && raw_offset >= DEDUP_MAX_RAW_SCAN)
-            || (target >= DEDUP_PAGE_DEPTH && total > target),
-        has_more: total > target && target < DEDUP_PAGE_DEPTH,
+            || (target >= DEDUP_MAX_RAW_SCAN && total > target),
+        has_more: total > target && target < DEDUP_MAX_RAW_SCAN,
     })
 }
 
@@ -277,7 +253,12 @@ async fn translation_info(engine: &Shared, query: &str) -> Value {
 }
 
 async fn torrents_inner(engine: &Shared, params: &Params) -> Result<Value, String> {
-    torrents_from(engine, &engine.db, params).await
+    let work = torrents_from(engine, &engine.db, params);
+    if params.contains_key("searchId") {
+        translate::cache_only(work).await
+    } else {
+        work.await
+    }
 }
 
 pub(crate) async fn torrents_from(
@@ -285,6 +266,16 @@ pub(crate) async fn torrents_from(
     db: &std::sync::Arc<crate::engine::db::Db>,
     params: &Params,
 ) -> Result<Value, String> {
+    let private_scope = crate::engine::credentials::alist_scope(engine);
+    let grouped = param(params, "grouped") == "1";
+    let group_limit = clamp_limit(param(params, "limit")).min(200) as usize;
+    if grouped && params.contains_key("cursor") {
+        let response = windows::next(engine, params, &private_scope, group_limit);
+        if private_scope != crate::engine::credentials::alist_scope(engine) {
+            return Ok(json!({"stale":true}));
+        }
+        return Ok(response);
+    }
     let query = sanitize_user_text(param(params, "query"));
     let category = {
         let c = canonicalize_category(&sanitize_user_text(param(params, "category")));
@@ -305,7 +296,11 @@ pub(crate) async fn torrents_from(
     let sort_by = or(sanitize_user_text(param(params, "sortBy")), "seeders");
     let order = or(sanitize_user_text(param(params, "order")), "DESC");
     let limit = clamp_limit(param(params, "limit"));
-    let offset = clamp_offset(param(params, "offset"));
+    let offset = if grouped {
+        0
+    } else {
+        clamp_offset(param(params, "offset"))
+    };
     let timeframe = canonicalize_timeframe(&sanitize_user_text(param(params, "timeframe")));
     let live_search = params
         .get("searchId")
@@ -320,17 +315,41 @@ pub(crate) async fn torrents_from(
         &category,
     )
     .await;
+    let live_metadata = live_search.as_ref().and_then(|obj| {
+        let state = obj.state.lock();
+        (!state.is_cancelled && state.query == title_query && state.category == category).then(
+            || {
+                (
+                    state.title_identity.clone().unwrap_or(Value::Null),
+                    state.translation_info.clone().unwrap_or(Value::Null),
+                )
+            },
+        )
+    });
     let identity_future = async {
+        if let Some((identity, _)) = &live_metadata {
+            return identity.clone();
+        }
         if title_query.is_empty() {
             Value::Null
         } else {
             resolve_title_identity(engine, &title_query, &selected_pick).await
         }
     };
+    let bound = translate::identity_bound(&title_query, &selected_pick);
     let translation_future = async {
+        if let Some((_, translation)) = &live_metadata {
+            return (
+                translation.clone(),
+                translation
+                    .get("degraded")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
+        }
         let mut info = Value::Null;
         let mut degraded = false;
-        if title_query.trim().chars().count() >= 2 {
+        if !bound && title_query.trim().chars().count() >= 2 {
             info = translation_info(engine, &title_query).await;
 
             if info.is_null() && !translate::translation_available(engine) {
@@ -339,11 +358,14 @@ pub(crate) async fn torrents_from(
         }
         (info, degraded)
     };
-    let stage = std::time::Instant::now();
-    let (identity, (translation, degraded)) = tokio::join!(identity_future, translation_future);
-    crate::engine::search::request_log::profile(|| {
-        format!("final identity ms={}", stage.elapsed().as_millis())
-    });
+
+    let (identity, (mut translation, degraded)) = tokio::join!(identity_future, translation_future);
+    if bound && translation.is_null() {
+        let cjk = has_cjk(&title_query);
+        if let Some(t) = translate::picked_translation(&identity, cjk) {
+            translation = json!({"original":title_query,"translated":t,"direction":if cjk {DIRECTION_ZH_EN}else{DIRECTION_EN_ZH},"source":"tmdb"});
+        }
+    }
     let title_identity = if truthy(&identity) {
         identity
     } else {
@@ -381,35 +403,41 @@ pub(crate) async fn torrents_from(
     };
 
     let all_cached = param(params, "allCached") == "1" && offset == 0;
-    let mut page = fetch_deduped_page_from(
-        engine,
-        db,
-        &SearchParams {
-            limit: if all_cached { DEDUP_PAGE_DEPTH } else { limit },
-            ..search.clone()
-        },
-    )
-    .await?;
-    crate::engine::search::request_log::profile(|| {
-        format!(
-            "final library ms={} rows={}",
-            stage.elapsed().as_millis(),
-            page.items.len()
+    let live_only = grouped && param(params, "liveOnly") == "1";
+    let mut page = if live_only {
+        if live_metadata.is_none() {
+            return Ok(json!({"stale":true}));
+        }
+        Page {
+            items: vec![],
+            total: 0,
+            total_is_estimate: false,
+            has_more: false,
+            scan_limited: false,
+        }
+    } else {
+        fetch_deduped_page_from(
+            engine,
+            db,
+            &SearchParams {
+                limit: if grouped {
+                    DEDUP_MAX_RAW_SCAN
+                } else if all_cached {
+                    LEGACY_FIRST_PAGE
+                } else {
+                    limit
+                },
+                ..search.clone()
+            },
         )
-    });
+        .await?
+    };
     let cached_has_more = !all_cached && page.has_more;
     let mut prepared = false;
 
-    if let Some(live) = &live_search {
+    if let Some(live) = live_search.as_ref().filter(|_| live_metadata.is_some()) {
         if !live.is_cancelled() && offset == 0 {
             let held = live.held_items(engine).await?;
-            crate::engine::search::request_log::profile(|| {
-                format!(
-                    "final held ms={} rows={}",
-                    stage.elapsed().as_millis(),
-                    held.len()
-                )
-            });
             if !held.is_empty() {
                 let mut all: Vec<Value> = std::mem::take(&mut page.items);
                 for item in constrained_rows(held, &parsed, &search.source) {
@@ -420,21 +448,7 @@ pub(crate) async fn torrents_from(
                     all.push(item);
                 }
                 let merged = merge_rows(all).await?;
-                crate::engine::search::request_log::profile(|| {
-                    format!(
-                        "final merge ms={} rows={}",
-                        stage.elapsed().as_millis(),
-                        merged.len()
-                    )
-                });
                 let items = relevant(merged, &filter_options).await?;
-                crate::engine::search::request_log::profile(|| {
-                    format!(
-                        "final relevant ms={} rows={}",
-                        stage.elapsed().as_millis(),
-                        items.len()
-                    )
-                });
                 prepared = true;
                 page = Page {
                     total: items.len() as i64,
@@ -452,6 +466,26 @@ pub(crate) async fn torrents_from(
     } else {
         relevant(page.items, &filter_options).await?
     };
+    if grouped {
+        if live_search.as_ref().is_some_and(|obj| obj.is_cancelled())
+            || private_scope != crate::engine::credentials::alist_scope(engine)
+        {
+            return Ok(json!({"stale":true}));
+        }
+        let response = windows::first(
+            engine,
+            params,
+            &private_scope,
+            response_items,
+            group_limit,
+            page.scan_limited,
+            live_search.as_ref().is_some_and(|l| l.is_finished()),
+        );
+        if private_scope != crate::engine::credentials::alist_scope(engine) {
+            return Ok(json!({"stale":true}));
+        }
+        return Ok(response);
+    }
     let items: Vec<Value> = response_items
         .into_iter()
         .map(|mut item| {
@@ -503,7 +537,7 @@ pub(crate) async fn torrents_from(
             )),
         }
     }
-    let mut answer = json!({
+    let answer = json!({
         "items": items,
         "total": (items.len() as i64).max(page.total),
         "totalIsEstimate": page.total_is_estimate,
@@ -520,8 +554,8 @@ pub(crate) async fn torrents_from(
         "mini4kStackPatterns": patterns,
     });
 
-    if param(params, "held") == "1" && offset == 0 && !cached_has_more {
-        answer["heldRows"] = json!(crate::engine::results::held::keep(items));
+    if private_scope != crate::engine::credentials::alist_scope(engine) {
+        return Err("The AList account changed. Refresh this search.".into());
     }
     Ok(answer)
 }
@@ -535,7 +569,11 @@ struct RouteError {
 impl From<CrawlError> for RouteError {
     fn from(err: CrawlError) -> Self {
         RouteError {
-            status: 500,
+            status: match err.code.as_deref() {
+                Some("TBOT_CANCELLED") => 499,
+                Some("TBOT_MISSING_LINK") => 422,
+                _ => 500,
+            },
             message: err.message,
         }
     }
@@ -604,21 +642,8 @@ fn describe_pending_link(value: &str) -> (bool, Option<String>, Option<String>) 
 
 fn hash_from_magnet(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed
-        .as_bytes()
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"magnet:"))
-    {
-        let raw = crate::re!(r"(?i)btih:([a-z0-9]{32,40})(?:[^a-z0-9]|$)").captures(trimmed)?[1]
-            .to_string();
-        if raw.len() == 40 && raw.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Some(raw);
-        }
-
-        if raw.len() == 32 && crate::re!(r"(?i)^[a-z2-7]{32}$").is_match(&raw) {
-            return super::crawl_utils::base32_to_hex(&raw);
-        }
-        return raw.chars().all(|c| c.is_ascii_hexdigit()).then_some(raw);
+    if let Some(hash) = super::crawl_utils::magnet_btih(trimmed) {
+        return Some(hash);
     }
     if trimmed
         .as_bytes()
@@ -815,28 +840,34 @@ async fn resolve_pending_link(
 }
 
 type Pending = SharedFuture<BoxFuture<'static, Result<Value, RouteError>>>;
-static ACTIVE: Lazy<Mutex<HashMap<i64, Pending>>> = Lazy::new(|| Mutex::new(HashMap::new()));
+type ResolutionKey = (i64, String);
+#[derive(Default)]
+struct Active(Mutex<HashMap<ResolutionKey, Pending>>);
 
-struct ResolutionGuard(i64);
+struct ResolutionGuard(Arc<Active>, ResolutionKey);
 impl Drop for ResolutionGuard {
     fn drop(&mut self) {
-        ACTIVE.lock().remove(&self.0);
+        self.0 .0.lock().remove(&self.1);
     }
 }
 
 async fn resolve_magnet(State(engine): State<Shared>, Path(id): Path<String>) -> Response {
-    let Some(torrent_id) = parse_int(&id) else {
+    let Some(torrent_id) = id.parse::<i64>().ok().filter(|id| *id > 0) else {
         return json_error(StatusCode::BAD_REQUEST, "Invalid torrent ID");
     };
 
+    let scope = crate::engine::credentials::alist_scope(&engine);
+    let key = (torrent_id, scope.clone());
+    let registry = engine.ext(Active::default);
     let pending = {
-        let mut active = ACTIVE.lock();
-        match active.get(&torrent_id) {
+        let mut active = registry.0.lock();
+        match active.get(&key) {
             Some(existing) => existing.clone(),
             None => {
                 let engine = engine.clone();
+                let guard = ResolutionGuard(registry.clone(), key.clone());
                 let handle = tokio::spawn(async move {
-                    let _active = ResolutionGuard(torrent_id);
+                    let _active = guard;
                     resolve_row(&engine, torrent_id).await
                 });
                 let future: BoxFuture<'static, Result<Value, RouteError>> = async move {
@@ -849,12 +880,18 @@ async fn resolve_magnet(State(engine): State<Shared>, Path(id): Path<String>) ->
                 }
                 .boxed();
                 let shared = future.shared();
-                active.insert(torrent_id, shared.clone());
+                active.insert(key, shared.clone());
                 shared
             }
         }
     };
     let result = pending.await;
+    if crate::engine::credentials::alist_scope(&engine) != scope {
+        return json_error(
+            StatusCode::CONFLICT,
+            "The account changed. Refresh Sources.",
+        );
+    }
     match result {
         Ok(value) => Json(value).into_response(),
         Err(err) => route_error(&err),
@@ -872,6 +909,12 @@ async fn resolve_row(engine: &Shared, id: i64) -> Result<Value, RouteError> {
             message: "Torrent not found".into(),
         });
     };
+    if !sources::alist::visible(&torrent, &crate::engine::credentials::alist_scope(engine)) {
+        return Err(RouteError {
+            status: 404,
+            message: "This result is no longer available. Refresh Sources.".into(),
+        });
+    }
     let link = lower_pending_scheme(
         torrent
             .get("magnet_link")
@@ -897,6 +940,13 @@ async fn resolve_row(engine: &Shared, id: i64) -> Result<Value, RouteError> {
         super::util::number_or_zero(torrent.get("size_bytes")),
     )
     .await?;
+    // A private download must never enrich or alias a public row sharing the same BTIH.
+    if link.starts_with("pending:alist:") {
+        let mut item = torrent;
+        item.insert("magnet_link".into(), json!(resolution.magnet));
+        item.insert("info_hash".into(), json!(resolution.hash));
+        return Ok(json!({"success":true,"merged":false,"resolvedId":id,"torrent":item}));
+    }
     Ok(promote_pending_torrent(
         engine,
         id,
@@ -907,248 +957,33 @@ async fn resolve_row(engine: &Shared, id: i64) -> Result<Value, RouteError> {
     .await?)
 }
 
-fn positive_id(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(n) => n.as_i64().filter(|v| *v > 0),
-        Value::Null => None,
-        other => {
-            let text = super::util::js_string(Some(other)).trim().to_string();
-            if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            text.parse::<i64>()
-                .ok()
-                .filter(|v| *v > 0 && *v <= 9_007_199_254_740_991)
-        }
-    }
-}
-
-async fn alt_magnets(State(engine): State<Shared>, Path(id): Path<String>) -> Response {
-    let Some(torrent_id) = positive_id(&json!(id)) else {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid torrent ID");
-    };
-    match engine
-        .db
-        .get(
-            "SELECT 1 FROM torrents WHERE id = ? LIMIT 1",
-            vec![json!(torrent_id)],
-        )
-        .await
-    {
-        Ok(None) => json_error(StatusCode::NOT_FOUND, "Torrent not found"),
-        Ok(Some(_)) => match get_alt_magnets(&engine, torrent_id).await {
-            Ok(alts) => Json(json!({ "alts": alts })).into_response(),
-            Err(message) => {
-                log(format!("[Alt magnets] Error: {message}"));
-                json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Failed to load alternate magnets.",
-                )
-            }
-        },
-        Err(message) => {
-            log(format!("[Alt magnets] Error: {message}"));
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to load alternate magnets.",
-            )
-        }
-    }
-}
-
-async fn resolve_alt(
-    State(engine): State<Shared>,
-    Path(id): Path<String>,
-    body: Option<Json<Value>>,
-) -> Response {
-    let body = body.map(|Json(b)| b).unwrap_or(Value::Null);
-    let Some(mut torrent_id) = positive_id(&json!(id)) else {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid torrent ID");
-    };
-    let pending_link = super::util::str_or_empty(body.get("magnet_link"));
-    if !lower_pending_scheme(&pending_link).starts_with("pending:") {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "magnet_link must be a pending:* link",
+#[test]
+fn link_identity_agrees_during_ingest_and_resolution() {
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let first = format!("xt=urn:btih:{hash}");
+    let wrong = "ab".repeat(20);
+    for bad in [
+        format!("magnet:?dn={first}"),
+        format!("magnet:?dn=foo?{first}"),
+        format!("magnet:?{first}&xt=urn:btih:{wrong}"),
+        format!("magnet:?xt=urn:btih:{}", &hash[..37]),
+        format!("magnet:?dn=foo#&{first}"),
+    ] {
+        assert!(hash_from_magnet(&bad).is_none(), "{bad}");
+        assert!(sources::runtime::info_hash(&bad).is_empty());
+        assert!(super::library::sanitize_magnet_link(Some(&json!(bad))).is_none());
+        assert!(
+            tbot_native_shared::resources::identity::keys(&json!({"magnet_link":bad})).is_empty()
         );
     }
-    let result: Result<Response, RouteError> = async {
-
-        let alt_id = body.get("altId").and_then(positive_id);
-        let alt = match alt_id {
-            Some(alt_id) => engine.db.get("SELECT id AS _altId, torrent_id, magnet_link, info_hash FROM torrent_alt_magnets WHERE id = ?", vec![json!(alt_id)]).await?,
-            None => get_alt_magnets(&engine, torrent_id).await?.into_iter().find(|a| a.get("magnet_link").and_then(Value::as_str) == Some(pending_link.as_str())),
-        };
-        let Some(alt) = alt else { return Ok(json_error(StatusCode::NOT_FOUND, "Alt link not found for this torrent")) };
-
-        if let Some(parent) = alt.get("torrent_id").and_then(Value::as_i64).filter(|v| *v != 0) {
-            torrent_id = parent;
-        }
-        let alt_link = alt.get("magnet_link").and_then(Value::as_str).unwrap_or("");
-        if alt_id.is_some() && alt_link.to_lowercase().starts_with("magnet:") {
-            return Ok(Json(json!({ "success": true, "magnet_link": alt_link, "info_hash": alt.get("info_hash").cloned().unwrap_or(Value::Null) })).into_response());
-        }
-        if alt_link != pending_link {
-            return Ok(json_error(StatusCode::NOT_FOUND, "Alt link changed. Refresh the results."));
-        }
-        let parent = engine.db.get("SELECT title FROM torrents WHERE id = ?", vec![json!(torrent_id)]).await?;
-        let title = parent.as_ref().and_then(|p| p.get("title")).and_then(Value::as_str).unwrap_or("").to_string();
-        let resolution = resolve_pending_link(&engine, &pending_link, None, &title, 0.0).await?;
-        if resolution.hash.is_empty() {
-            return Ok(json_error(StatusCode::CONFLICT, "This link is a cloud-drive share, not a torrent."));
-        }
-        let hash = resolution.hash.to_lowercase();
-        let stored = alt.get("_altId").and_then(Value::as_i64).or(alt_id);
-        let expected_link = pending_link.clone();
-        let expected_hash = alt.get("info_hash").cloned().unwrap_or(Value::Null);
-        let resolved_link = resolution.magnet.clone();
-        let resolved_hash = hash.clone();
-
-        let (saved, applied) = engine.db.write(move |connection| {
-            save_resolved_alt(connection, stored, torrent_id, &expected_link, &expected_hash, &resolved_link, &resolved_hash)
-        }).await?;
-        let Some(saved) = saved else { return Ok(json_error(StatusCode::NOT_FOUND, "Alt link no longer exists. Refresh the results.")); };
-        let saved_link = saved.get("magnet_link").and_then(Value::as_str).unwrap_or("");
-        if !saved_link.to_ascii_lowercase().starts_with("magnet:") {
-            return Ok(json_error(StatusCode::CONFLICT, "Alt link changed. Refresh the results."));
-        }
-
-        let stored_hash = saved.get("info_hash").is_some_and(|h| !h.is_null());
-        let saved_hash = if applied && saved_link == resolution.magnet && stored_hash { json!(hash) }
-            else { saved.get("info_hash").cloned().unwrap_or(Value::Null) };
-        Ok(Json(json!({ "success": true, "magnet_link": saved_link, "info_hash": saved_hash })).into_response())
-    }
-    .await;
-    result.unwrap_or_else(|err| route_error(&err))
-}
-
-type AltRow = serde_json::Map<String, Value>;
-
-fn save_resolved_alt(
-    connection: &mut rusqlite::Connection,
-    stored: Option<i64>,
-    torrent_id: i64,
-    expected_link: &str,
-    expected_hash: &Value,
-    resolved_link: &str,
-    resolved_hash: &str,
-) -> rusqlite::Result<(Option<AltRow>, bool)> {
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let current = match stored {
-        Some(id) => crate::engine::db::query_rows(&transaction, "SELECT id, torrent_id, magnet_link, info_hash FROM torrent_alt_magnets WHERE id = ?", &[json!(id)])?,
-        None => crate::engine::db::query_rows(&transaction, "SELECT id, torrent_id, magnet_link, info_hash FROM torrent_alt_magnets WHERE torrent_id = ? AND magnet_link = ?", &[json!(torrent_id), json!(expected_link)])?,
-    }.into_iter().next();
-    let Some(current) = current else {
-        transaction.commit()?;
-        return Ok((None, false));
-    };
-    if current.get("magnet_link").and_then(Value::as_str) != Some(expected_link)
-        || current.get("info_hash").unwrap_or(&Value::Null) != expected_hash
-    {
-        transaction.commit()?;
-        return Ok((Some(current), false));
-    }
-    let id = current
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let (_, changes) = crate::engine::db::execute(
-        &transaction,
-        "UPDATE OR IGNORE torrent_alt_magnets SET magnet_link = ?, info_hash = ? WHERE id = ?",
-        &[json!(resolved_link), json!(resolved_hash), json!(id)],
-    )?;
-    if changes == 0 {
-        crate::engine::db::execute(&transaction,
-            "UPDATE torrent_alt_magnets SET magnet_link = ?, info_hash = NULL WHERE id = ? AND magnet_link = ? AND info_hash IS ?",
-            &[json!(resolved_link), json!(id), json!(expected_link), expected_hash.clone()])?;
-    }
-    let saved = crate::engine::db::query_rows(
-        &transaction,
-        "SELECT id, torrent_id, magnet_link, info_hash FROM torrent_alt_magnets WHERE id = ?",
-        &[json!(id)],
-    )?
-    .into_iter()
-    .next();
-    transaction.commit()?;
-    Ok((saved, true))
-}
-
-async fn alist_resolve(State(engine): State<Shared>, body: Option<Json<Value>>) -> Response {
-    let body = body.map(|Json(b)| b).unwrap_or(Value::Null);
-    if !crate::engine::credentials::alist_configured(&engine) {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "AList is not configured. Fill ALIST_* values in engine/.env.",
-        );
-    }
-    let Some(file_path) = body
-        .get("path")
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-    else {
-        return json_error(StatusCode::BAD_REQUEST, "Missing alist path");
-    };
-
-    if super::util::js_len(&file_path) > 1024 {
-        return json_error(StatusCode::BAD_REQUEST, "alist path is too long");
-    }
-    let title = super::util::str_or_empty(body.get("title"));
-
-    let cached = engine
-        .db
-        .get(
-            "SELECT info_hash, size_bytes FROM torrents
-       WHERE (alist_path = ? OR magnet_link = ?)
-         AND info_hash IS NOT NULL AND info_hash != ''
-         AND (magnet_link IS NULL OR magnet_link NOT LIKE 'pending:alist:%')
-       LIMIT 1",
-            vec![
-                json!(file_path),
-                json!(format!("pending:alist:{file_path}")),
-            ],
-        )
-        .await;
-    match cached {
-        Ok(Some(row)) => {
-            let hash = super::util::js_string(row.get("info_hash"));
-            let size = row.get("size_bytes").cloned().filter(truthy).unwrap_or(json!(0));
-            let magnet = format!("magnet:?xt=urn:btih:{hash}&dn={}&tr=udp://tracker.opentrackr.org:1337/announce&tr=udp://tracker.coppersurfer.tk:6969/announce&tr=udp://tracker.openbittorrent.com:80/announce&tr=open.demonii.com:1337/announce", encode_uri_component(&title));
-            Json(json!({ "success": true, "magnet_link": magnet, "info_hash": hash, "size_bytes": size })).into_response()
-        }
-        Ok(None) => {
-
-            match sources::alist::get_raw_url(&engine, &file_path).await {
-                Ok(None) => json_error(StatusCode::NOT_FOUND, "This file is no longer available on AList (moved or removed, and no matching file was found)."),
-                Ok(Some(_)) => match sources::alist::resolve_magnet(&engine, &file_path, &title, None).await {
-                    Ok(r) => Json(json!({ "success": true, "magnet_link": r.magnet_link, "info_hash": r.info_hash, "size_bytes": r.size_bytes })).into_response(),
-                    Err(err) => alist_error(err),
-                },
-                Err(err) => alist_error(err),
-            }
-        }
-        Err(message) => alist_error(CrawlError::new(message)),
-    }
-}
-
-fn alist_error(err: CrawlError) -> Response {
-    if err.code_is(sources::alist::MISSING_FILE_CODE) {
-        log(format!("[AList resolve] Not found: {}", err.message));
-        return json_error(
-            StatusCode::NOT_FOUND,
-            "This file is no longer available on AList.",
-        );
-    }
-    log(format!("[AList resolve] Error message: {}", err.message));
-    json_error(StatusCode::INTERNAL_SERVER_ERROR, &alist_error_text(&err))
-}
-
-fn alist_error_text(err: &CrawlError) -> String {
-    if err.code_is("ECONNRESET") && !err.has_response {
-        return "The AList server closed the connection without answering. Try again later.".into();
-    }
-    err.message.clone()
+    let good = format!("magnet:?xt=urn%3Abtih%3A{hash}&dn=Example");
+    assert_eq!(hash_from_magnet(&good).as_deref(), Some(hash));
+    assert_eq!(sources::runtime::info_hash(&good), hash);
+    let v2 = format!("magnet:?xt=urn:btmh:1220{}", "ab".repeat(32));
+    assert_eq!(
+        super::library::sanitize_magnet_link(Some(&json!(v2))),
+        Some(v2)
+    );
 }
 
 #[test]

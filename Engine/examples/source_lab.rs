@@ -12,7 +12,10 @@ fn main() {
         unsafe { tbot_web_use_session(CString::new(name).unwrap().as_ptr()) };
     }
     std::thread::spawn(|| loop {
-        println!("LAB {}", wait_web_job());
+        let job = wait_web_job();
+        if !job.is_empty() {
+            println!("LAB {job}");
+        }
     });
     for line in io::stdin().lock().lines() {
         let v: Value = serde_json::from_str(&line.unwrap()).unwrap();

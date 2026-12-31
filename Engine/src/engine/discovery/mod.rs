@@ -37,7 +37,9 @@ mod series;
 mod watch;
 
 pub use likes::{FileStore, LikesStore};
-pub use routes::{routes, shutdown};
+pub use routes::routes;
+#[cfg(test)]
+pub use routes::shutdown;
 
 use super::jsv::{self, num, or, slice16, string, string_or, truthy};
 use super::tmdb;

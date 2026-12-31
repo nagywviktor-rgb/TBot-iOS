@@ -18,7 +18,24 @@ struct Caches {
     year: HashMap<String, i64>,
 
     miss: HashMap<(String, String), i64>,
-    freeze: HashSet<String>,
+}
+
+impl Caches {
+    fn trim(&mut self) {
+        if self.source.len() >= 2048 {
+            self.en.clear();
+            self.zh.clear();
+            self.source.clear();
+            self.year.clear();
+        }
+        if self.miss.len() >= 512 {
+            self.miss
+                .retain(|_, at| now_ms() - *at <= TRANSLATE_MISS_TTL_MS);
+            if self.miss.len() >= 512 {
+                self.miss.clear();
+            }
+        }
+    }
 }
 
 static CACHES: Lazy<Mutex<Caches>> = Lazy::new(|| Mutex::new(Caches::default()));
@@ -38,9 +55,9 @@ fn recently_missed(token: &str, query: &str) -> bool {
 
 fn mark_missed(token: &str, query: &str) {
     if !query.is_empty() && !warming() {
-        CACHES
-            .lock()
-            .miss
+        let mut c = CACHES.lock();
+        c.trim();
+        c.miss
             .insert((token.to_string(), query.to_string()), now_ms());
     }
 }
@@ -87,25 +104,16 @@ pub async fn warm_finished(query: &str) {
     }
 }
 
-pub fn freeze_network(key: Option<&str>) {
-    CACHES
-        .lock()
-        .freeze
-        .insert(key.unwrap_or("search").to_string());
-}
+tokio::task_local! { static CACHE_ONLY: (); }
 
-pub fn unfreeze_network(key: Option<&str>) {
-    let mut caches = CACHES.lock();
-    match key {
-        Some(key) => {
-            caches.freeze.remove(key);
-        }
-        None => caches.freeze.clear(),
-    }
+// A read of an existing live search may use its metadata without starting a
+// second remote lookup. The restriction ends on return, error or cancellation.
+pub async fn cache_only<T>(work: impl std::future::Future<Output = T>) -> T {
+    CACHE_ONLY.scope((), work).await
 }
 
 pub fn network_is_frozen() -> bool {
-    !CACHES.lock().freeze.is_empty()
+    CACHE_ONLY.try_with(|_| ()).is_ok()
 }
 
 pub fn translation_source(query: &str) -> Option<String> {
@@ -122,31 +130,16 @@ pub fn translation_year(query: &str) -> Option<i64> {
     CACHES.lock().year.get(&query.to_lowercase()).copied()
 }
 
-use crate::engine::breaker::tmdb as tmdb_breaker;
-pub use tmdb_breaker::Kind as FailureKind;
+use crate::engine::breaker::{self, Scope};
+use crate::engine::tmdb::{self, FetchError};
 
-pub fn classify(error: &reqwest::Error) -> Option<FailureKind> {
-    tmdb_breaker::classify(error)
-}
-
-pub fn breaker_open() -> bool {
-    tmdb_breaker::is_open()
-}
-
-pub fn tmdb_online() -> bool {
-    tmdb_breaker::online()
-}
-
-pub fn mark_failed(kind: Option<FailureKind>) -> bool {
-    tmdb_breaker::failed(kind)
-}
-
-pub fn mark_success() {
-    tmdb_breaker::succeeded()
+pub(crate) fn reset() {
+    *CACHES.lock() = Caches::default();
 }
 
 pub fn translation_available(engine: &Shared) -> bool {
-    !crate::engine::credentials::tmdb_read_token(engine).is_empty() && !breaker_open()
+    !crate::engine::credentials::tmdb_read_token(engine).is_empty()
+        && breaker::available(engine, Scope::Translation)
 }
 
 fn cjk_detect(text: &str) -> bool {
@@ -330,19 +323,7 @@ pub fn pick_best_translation_result<'a>(
     best
 }
 
-enum Fetch {
-    Ok(Value),
-    Failed(Option<FailureKind>, String),
-}
-
-fn api_root(engine: &Shared) -> String {
-    let _ = engine;
-    #[cfg(any())]
-    if let Some(root) = engine.ext(ApiRootOverride::default).0.lock().clone() {
-        return root;
-    }
-    crate::engine::tmdb::API.to_string()
-}
+type Fetch = Result<Value, FetchError>;
 
 async fn tmdb_search(
     engine: &Shared,
@@ -351,11 +332,10 @@ async fn tmdb_search(
     language: &str,
     timeout_ms: u64,
 ) -> Fetch {
-    let url = format!("{}/search/multi", api_root(engine));
     tmdb_fetch(
         engine,
         token,
-        &url,
+        "/search/multi",
         &[
             ("query", query),
             ("language", language),
@@ -373,33 +353,19 @@ async fn tmdb_fetch(
     params: &[(&str, &str)],
     timeout_ms: u64,
 ) -> Fetch {
-    let Ok(parsed) = url::Url::parse_with_params(url, params) else {
-        return Fetch::Failed(None, "invalid url".into());
-    };
-    let client = match engine.net.client(&parsed, None).await {
-        Ok(client) => client,
-        Err(message) => return Fetch::Failed(Some(FailureKind::Hard), message),
-    };
-    let timeout = Duration::from_millis(timeout_ms);
-    let response = match client
-        .get(parsed)
-        .bearer_auth(token)
-        .timeout(timeout)
-        .build()
-    {
-        Ok(request) => {
-            crate::engine::search::http::execute_with_handshake_retry(&client, request, timeout)
-                .await
-        }
-        Err(error) => Err(error),
-    };
-    match response.and_then(|r| r.error_for_status()) {
-        Ok(response) => match response.json::<Value>().await {
-            Ok(value) => Fetch::Ok(value),
-            Err(error) => Fetch::Failed(classify(&error), error.to_string()),
-        },
-        Err(error) => Fetch::Failed(classify(&error), error.to_string()),
-    }
+    let query = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+        .collect();
+    tmdb::fetch(
+        engine,
+        Scope::Translation,
+        url,
+        &query,
+        token,
+        Duration::from_millis(timeout_ms),
+    )
+    .await
 }
 
 fn results_of(value: &Value) -> Vec<Value> {
@@ -408,6 +374,31 @@ fn results_of(value: &Value) -> Vec<Value> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+pub(crate) fn identity_bound(query: &str, pick: &Value) -> bool {
+    pick["id"].as_i64().is_some_and(|n| n > 0)
+        || matches!(pick["mediaType"].as_str(), Some("tv" | "movie"))
+        || truthy_year(pick["year"].as_str().unwrap_or_default())
+        || re!(r"(?:^|[\s(])(?:19|20)[0-9]{2}\)?$").is_match(query.trim())
+}
+
+fn truthy_year(text: &str) -> bool {
+    text.len() == 4 && text.bytes().all(|c| c.is_ascii_digit())
+}
+
+pub(crate) fn picked_translation(identity: &Value, to_english: bool) -> Option<String> {
+    let title = identity[if to_english {
+        "englishTitle"
+    } else {
+        "chineseTitle"
+    }]
+    .as_str()?
+    .trim();
+    if title.is_empty() || to_english == cjk_detect(title) {
+        return None;
+    }
+    Some(title.to_owned())
 }
 
 pub async fn chinese_translation(engine: &Shared, query: &str) -> Option<String> {
@@ -425,6 +416,7 @@ pub async fn chinese_translation(engine: &Shared, query: &str) -> Option<String>
     let lower_cleaned = cleaned.to_lowercase();
     {
         let mut c = CACHES.lock();
+        c.trim();
         if let Some(hit) = c.zh.get(&lower_cleaned).cloned() {
             c.zh.insert(lower.clone(), hit.clone());
             if let Some(source) = c.source.get(&lower_cleaned).cloned() {
@@ -438,8 +430,7 @@ pub async fn chinese_translation(engine: &Shared, query: &str) -> Option<String>
     }
     let token = lookup_token(engine, &lower_cleaned)?;
     match tmdb_search(engine, &token, &cleaned, "zh-CN", 4000).await {
-        Fetch::Ok(data) => {
-            mark_success();
+        Ok(data) => {
             let results = results_of(&data);
             if let Some(best) = pick_best_translation_result(&results, &cleaned) {
                 let zh = title_or_name(best);
@@ -456,10 +447,8 @@ pub async fn chinese_translation(engine: &Shared, query: &str) -> Option<String>
                     && re!(r"[\u{4e00}-\u{9fa5}]").is_match(&zh)
                     && zh.to_lowercase() != lower_cleaned
                 {
-                    log(format!(
-                        "[Database] TMDb Translation: English→Chinese \"{cleaned}\" -> \"{zh}\""
-                    ));
                     let mut c = CACHES.lock();
+                    c.trim();
                     c.zh.insert(lower_cleaned.clone(), zh.clone());
                     c.zh.insert(lower.clone(), zh.clone());
                     c.source.insert(lower.clone(), "tmdb".into());
@@ -474,10 +463,7 @@ pub async fn chinese_translation(engine: &Shared, query: &str) -> Option<String>
             mark_missed(&token, &lower_cleaned);
             None
         }
-        Fetch::Failed(kind, message) => {
-            lookup_failed(kind, &token, &lower_cleaned, "en->zh", &message);
-            None
-        }
+        Err(_) => None,
     }
 }
 
@@ -493,21 +479,7 @@ fn lookup_token(engine: &Shared, lower_cleaned: &str) -> Option<String> {
     if recently_missed(&token, lower_cleaned) {
         return None;
     }
-    tmdb_online().then_some(token)
-}
-
-fn lookup_failed(
-    kind: Option<FailureKind>,
-    token: &str,
-    lower_cleaned: &str,
-    direction: &str,
-    message: &str,
-) {
-    mark_failed(kind);
-    mark_missed(token, lower_cleaned);
-    log(format!(
-        "[Database] TMDb {direction} translation error: {message}"
-    ));
+    Some(token)
 }
 
 fn title_or_name(item: &Value) -> String {
@@ -521,6 +493,7 @@ fn title_or_name(item: &Value) -> String {
 
 fn remember_en(cache_key: &str, lower_cleaned: &str, value: &str) {
     let mut c = CACHES.lock();
+    c.trim();
     c.en.insert(lower_cleaned.to_string(), value.to_string());
     c.en.insert(cache_key.to_string(), value.to_string());
     c.source.insert(cache_key.to_lowercase(), "tmdb".into());
@@ -543,6 +516,7 @@ pub async fn english_translation(engine: &Shared, query: &str) -> Option<String>
     let lower_cleaned = cleaned.to_lowercase();
     {
         let mut c = CACHES.lock();
+        c.trim();
         if let Some(hit) = c.en.get(&lower_cleaned).cloned() {
             c.en.insert(cache_key.clone(), hit.clone());
             let lower_key = cache_key.to_lowercase();
@@ -557,13 +531,10 @@ pub async fn english_translation(engine: &Shared, query: &str) -> Option<String>
     }
     let token = lookup_token(engine, &lower_cleaned)?;
     let data = match tmdb_search(engine, &token, &cleaned, "zh-CN", 4000).await {
-        Fetch::Ok(data) => data,
-        Fetch::Failed(kind, message) => {
-            lookup_failed(kind, &token, &lower_cleaned, "zh->en", &message);
-            return None;
-        }
+        Ok(data) => data,
+        Err(_) => return None,
     };
-    mark_success();
+
     let results: Vec<Value> = results_of(&data)
         .into_iter()
         .filter(|i| {
@@ -587,30 +558,26 @@ pub async fn english_translation(engine: &Shared, query: &str) -> Option<String>
             .unwrap_or("");
         if !original.is_empty() && re!(r"^[a-zA-Z0-9\s:.\-]+$").is_match(original) {
             let value = original.trim().to_string();
-            log(format!("[Database] TMDb Translation (orig): Chinese→English \"{cleaned}\" -> \"{original}\""));
+
             remember_en(&cache_key, &lower_cleaned, &value);
             return Some(value);
         }
 
         match tmdb_search(engine, &token, &cleaned, "en-US", 4000).await {
-            Fetch::Ok(en) => {
+            Ok(en) => {
                 let matched = results_of(&en).into_iter().find(|i| {
                     i.get("id") == best.get("id") && i.get("media_type") == best.get("media_type")
                 });
                 if let Some(matched) = matched {
                     let en_title = title_or_name(&matched);
                     if !en_title.is_empty() && re!(r"[a-zA-Z]").is_match(&en_title) {
-                        log(format!("[Database] TMDb Translation (search-en): Chinese→English \"{cleaned}\" -> \"{en_title}\""));
                         let value = en_title.trim().to_string();
                         remember_en(&cache_key, &lower_cleaned, &value);
                         return Some(value);
                     }
                 }
             }
-            Fetch::Failed(kind, message) => {
-                lookup_failed(kind, &token, &lower_cleaned, "zh->en", &message);
-                return None;
-            }
+            Err(_) => return None,
         }
 
         let media = best
@@ -624,24 +591,21 @@ pub async fn english_translation(engine: &Shared, query: &str) -> Option<String>
         match tmdb_fetch(
             engine,
             &token,
-            &format!("{}/{media}/{id}", api_root(engine)),
+            &format!("/{media}/{id}"),
             &[("language", "en-US")],
             3000,
         )
         .await
         {
-            Fetch::Ok(detail) => {
+            Ok(detail) => {
                 let en_title = title_or_name(&detail);
                 if !en_title.is_empty() && re!(r"[a-zA-Z]").is_match(&en_title) {
-                    log(format!("[Database] TMDb Translation (detail-en): Chinese→English \"{cleaned}\" -> \"{en_title}\""));
                     let value = en_title.trim().to_string();
                     remember_en(&cache_key, &lower_cleaned, &value);
                     return Some(value);
                 }
             }
-            Fetch::Failed(kind, _) => {
-                mark_failed(kind);
-            }
+            Err(_) => return None,
         }
     }
     mark_missed(&token, &lower_cleaned);

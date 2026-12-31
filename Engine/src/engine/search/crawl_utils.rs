@@ -43,62 +43,8 @@ pub fn guess_category(title: &str) -> &'static str {
     }
 }
 
-pub fn normalize_info_hash(value: &str) -> Option<String> {
-    re!(r"[a-fA-F0-9]{40}")
-        .find(value)
-        .map(|m| m.as_str().to_lowercase())
-}
-
-pub fn base32_to_hex(b32: &str) -> Option<String> {
-    let clean: String = b32
-        .to_uppercase()
-        .chars()
-        .filter(|c| c.is_ascii_uppercase() || ('2'..='7').contains(c))
-        .collect();
-    if clean.len() != 32 {
-        return None;
-    }
-    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let (mut bits, mut value) = (0u32, 0u64);
-    let mut out = String::new();
-    for ch in clean.chars() {
-        value = (value << 5) | ALPHABET.find(ch).unwrap_or(0) as u64;
-        bits += 5;
-        if bits >= 8 {
-            out.push_str(&format!("{:02x}", (value >> (bits - 8)) & 0xff));
-            bits -= 8;
-        }
-    }
-    Some(out)
-}
-
 pub fn magnet_btih(value: &str) -> Option<String> {
-    if !value
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("magnet:")
-    {
-        return None;
-    }
-    let caps =
-        re!(r"(?i)[?&]xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})(?:[&#]|$)").captures(value.trim())?;
-    let raw = &caps[1];
-    if raw.len() == 40 {
-        Some(raw.to_lowercase())
-    } else {
-        base32_to_hex(raw)
-    }
-}
-
-fn standalone_info_hash(value: &str) -> Option<String> {
-    let trimmed = value.trim();
-    if re!(r"^[a-fA-F0-9]{40}$").is_match(trimmed) {
-        return Some(trimmed.to_lowercase());
-    }
-    if re!(r"^[A-Za-z2-7]{32}$").is_match(trimmed) {
-        return base32_to_hex(trimmed);
-    }
-    None
+    tbot_native_shared::resources::identity::magnet_hashes(value)?.btih
 }
 
 pub fn extract_plausible_magnet_hash(value: &str) -> Option<String> {
@@ -110,7 +56,7 @@ pub fn extract_plausible_magnet_hash(value: &str) -> Option<String> {
     {
         return magnet_btih(trimmed);
     }
-    standalone_info_hash(trimmed)
+    tbot_native_shared::resources::identity::normalize_btih(trimmed)
 }
 
 pub fn magnet_from_hash(hash: &str, title: &str) -> String {
@@ -149,17 +95,11 @@ fn unit_bytes(unit: &str) -> f64 {
 
 pub fn extract_magnet_hashes_from_html(html: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for m in re!(r#"magnet:\?xt=urn:btih:([a-fA-F0-9]{40}|[A-Za-z2-7]{32})[^"'\s<>]*"#)
-        .captures_iter(html)
-    {
-        let raw = &m[1];
-        let hash = if re!(r"^[a-fA-F0-9]{40}$").is_match(raw) {
-            raw.to_lowercase()
-        } else {
-            base32_to_hex(raw).unwrap_or_else(|| raw.to_lowercase())
-        };
-        if !out.contains(&hash) {
-            out.push(hash);
+    for m in re!(r#"(?i)magnet:\?[^"'\s<>]+"#).find_iter(html) {
+        if let Some(hash) = magnet_btih(&m.as_str().replace("&amp;", "&")) {
+            if !out.contains(&hash) {
+                out.push(hash);
+            }
         }
     }
     out
@@ -189,16 +129,17 @@ pub fn dedupe_torrent_rows(rows: Vec<Row>) -> Vec<Row> {
         let Some(h) = extract_plausible_magnet_hash(&source) else {
             continue;
         };
+        let direct = magnet
+            .get(..7)
+            .is_some_and(|head| head.eq_ignore_ascii_case("magnet:"));
+        if direct && source != magnet && magnet_btih(&magnet).as_ref() != Some(&h) {
+            continue;
+        }
         if !seen.insert(h.clone()) {
             continue;
         }
         r.insert("info_hash".into(), json!(h));
-        if magnet.is_empty()
-            || !magnet
-                .as_bytes()
-                .get(..7)
-                .is_some_and(|head| head.eq_ignore_ascii_case(b"magnet:"))
-        {
+        if !direct {
             let title = r
                 .get("title")
                 .and_then(Value::as_str)
@@ -247,14 +188,29 @@ pub enum Bencode {
     Dict(Vec<(Vec<u8>, Bencode)>, Option<(usize, usize)>),
 }
 
+pub const MAX_METADATA_BYTES: usize = 16 * 1024 * 1024;
 pub fn parse_bencode(buffer: &[u8]) -> CrawlResult<Bencode> {
+    if buffer.len() > MAX_METADATA_BYTES {
+        return Err(CrawlError::new("Metadata exceeds the size limit"));
+    }
     let mut offset = 0;
-    read_next(buffer, &mut offset, 0)
+    let mut nodes = 0;
+    let value = read_next(buffer, &mut offset, 0, &mut nodes)?;
+    if offset != buffer.len() {
+        return Err(CrawlError::new("Trailing bencode data"));
+    }
+    Ok(value)
 }
 
-fn read_next(buffer: &[u8], offset: &mut usize, depth: usize) -> CrawlResult<Bencode> {
-    if depth > 256 {
-        return Err(CrawlError::new("Bencode nesting is too deep"));
+fn read_next(
+    buffer: &[u8],
+    offset: &mut usize,
+    depth: usize,
+    nodes: &mut usize,
+) -> CrawlResult<Bencode> {
+    *nodes += 1;
+    if depth > 64 || *nodes > 250_000 {
+        return Err(CrawlError::new("Metadata exceeds structural limits"));
     }
     let byte = *buffer
         .get(*offset)
@@ -267,9 +223,21 @@ fn read_next(buffer: &[u8], offset: &mut usize, depth: usize) -> CrawlResult<Ben
                 .position(|b| *b == b'e')
                 .ok_or_else(|| CrawlError::new("Unterminated integer"))?
                 + *offset;
-            let text = String::from_utf8_lossy(&buffer[*offset..end]).to_string();
+            let bytes = &buffer[*offset..end];
+            let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+            if digits.is_empty()
+                || digits.len() > 19
+                || !digits.iter().all(u8::is_ascii_digit)
+                || (digits[0] == b'0' && bytes.len() > 1)
+            {
+                return Err(CrawlError::new("Invalid integer"));
+            }
+            let n = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| CrawlError::new("Invalid integer"))?;
             *offset = end + 1;
-            Ok(Bencode::Int(super::util::parse_int(&text).unwrap_or(0)))
+            Ok(Bencode::Int(n))
         }
         b'l' => {
             *offset += 1;
@@ -279,7 +247,7 @@ fn read_next(buffer: &[u8], offset: &mut usize, depth: usize) -> CrawlResult<Ben
                 .ok_or_else(|| CrawlError::new("Unexpected EOF"))?
                 != b'e'
             {
-                list.push(read_next(buffer, offset, depth + 1)?);
+                list.push(read_next(buffer, offset, depth + 1, nodes)?);
             }
             *offset += 1;
             Ok(Bencode::List(list))
@@ -287,19 +255,22 @@ fn read_next(buffer: &[u8], offset: &mut usize, depth: usize) -> CrawlResult<Ben
         b'd' => {
             *offset += 1;
             let mut dict = Vec::new();
+            let mut keys = std::collections::HashSet::new();
             let mut info = None;
             while *buffer
                 .get(*offset)
                 .ok_or_else(|| CrawlError::new("Unexpected EOF"))?
                 != b'e'
             {
-                let key = match read_next(buffer, offset, depth + 1)? {
+                let key = match read_next(buffer, offset, depth + 1, nodes)? {
                     Bencode::Bytes(b) => b,
-                    Bencode::Int(i) => i.to_string().into_bytes(),
-                    _ => Vec::new(),
+                    _ => return Err(CrawlError::new("Expected dictionary key")),
                 };
+                if !keys.insert(key.clone()) {
+                    return Err(CrawlError::new("Duplicate dictionary key"));
+                }
                 let start = *offset;
-                let value = read_next(buffer, offset, depth + 1)?;
+                let value = read_next(buffer, offset, depth + 1, nodes)?;
                 if key == b"info" {
                     info = Some((start, *offset));
                 }
@@ -314,13 +285,24 @@ fn read_next(buffer: &[u8], offset: &mut usize, depth: usize) -> CrawlResult<Ben
                 .position(|b| *b == b':')
                 .ok_or_else(|| CrawlError::new("Invalid string length specifier"))?
                 + *offset;
-            let len = super::util::parse_int(&String::from_utf8_lossy(&buffer[*offset..colon]))
-                .unwrap_or(0)
-                .max(0) as usize;
+            let digits = &buffer[*offset..colon];
+            if digits.len() > 10
+                || (digits.len() > 1 && digits[0] == b'0')
+                || !digits.iter().all(u8::is_ascii_digit)
+            {
+                return Err(CrawlError::new("Invalid string length"));
+            }
+            let len = std::str::from_utf8(digits)
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| CrawlError::new("Invalid string length"))?;
             *offset = colon + 1;
-            let end = (*offset + len).min(buffer.len());
+            let end = offset
+                .checked_add(len)
+                .filter(|end| *end <= buffer.len())
+                .ok_or_else(|| CrawlError::new("Truncated byte string"))?;
             let value = buffer[*offset..end].to_vec();
-            *offset += len;
+            *offset = end;
             Ok(Bencode::Bytes(value))
         }
         other => Err(CrawlError::new(format!(
@@ -340,57 +322,82 @@ impl Bencode {
             _ => None,
         }
     }
-    fn as_int(&self) -> i64 {
-        match self {
-            Bencode::Int(i) => *i,
-            Bencode::Bytes(b) => super::util::parse_int(&String::from_utf8_lossy(b)).unwrap_or(0),
-            _ => 0,
-        }
-    }
 }
 
-pub fn get_torrent_info_hash(buffer: &[u8]) -> CrawlResult<String> {
-    match parse_bencode(buffer)? {
-        parsed @ Bencode::Dict(_, Some((start, end))) => {
-            let info = parsed
-                .get("info")
-                .filter(|info| matches!(info, Bencode::Dict(_, _)))
-                .ok_or_else(|| CrawlError::new("No info dictionary found in torrent"))?;
-
-            if let Some(version) = info.get("meta version") {
-                let v1_pieces = matches!(info.get("pieces"), Some(Bencode::Bytes(pieces)) if pieces.len() % 20 == 0);
-                let v1_layout = matches!(info.get("length"), Some(Bencode::Int(length)) if *length >= 0)
-                    || matches!(info.get("files"), Some(Bencode::List(_)));
-                if !matches!(version, Bencode::Int(2)) || !v1_pieces || !v1_layout {
-                    return Err(CrawlError::new("This torrent uses an unsupported metadata version without a supported v1 download link.")
-                        .code("UNSUPPORTED_TORRENT_VERSION"));
-                }
-            }
-            Ok(sha1_bytes_hex(&buffer[start..end.min(buffer.len())]))
+// Hash the original byte range, including for hybrid metainfo, and extract
+// file sizes from the same parse. Reject ambiguous or truncated layouts.
+pub fn torrent_metadata(buffer: &[u8]) -> CrawlResult<(String, i64)> {
+    let parsed = parse_bencode(buffer)?;
+    let Bencode::Dict(_, Some((start, end))) = &parsed else {
+        return Err(CrawlError::new("Missing torrent info"));
+    };
+    let info = parsed
+        .get("info")
+        .ok_or_else(|| CrawlError::new("Missing torrent info"))?;
+    let invalid =
+        || CrawlError::new("Invalid torrent file layout").code("TBOT_INVALID_SOURCE_BODY");
+    if let Some(version) = info.get("meta version") {
+        if !matches!(version, Bencode::Int(2)) || info.get("pieces").is_none() {
+            return Err(CrawlError::new("Unsupported torrent metadata version.")
+                .code("UNSUPPORTED_TORRENT_VERSION"));
         }
-        _ => Err(CrawlError::new("No info dictionary found in torrent")),
     }
+    let size=match (info.get("length"),info.get("files")){
+        (Some(Bencode::Int(n)),None) if *n>=0=>*n,
+        (None,Some(Bencode::List(files))) if !files.is_empty()=>files.iter().try_fold(0i64,|total,file|{
+            let Some(Bencode::Int(n))=file.get("length") else{return Err(invalid());};
+            if *n<0 || !matches!(file.get("path"),Some(Bencode::List(parts)) if !parts.is_empty() && parts.iter().all(|part|matches!(part,Bencode::Bytes(v) if !v.is_empty()))) {return Err(invalid());}
+            total.checked_add(*n).ok_or_else(invalid)
+        })?,
+        _=>return Err(invalid()),
+    };
+    let (Some(Bencode::Int(piece)), Some(Bencode::Bytes(pieces))) =
+        (info.get("piece length"), info.get("pieces"))
+    else {
+        return Err(invalid());
+    };
+    if *piece <= 0
+        || pieces.len() % 20 != 0
+        || (size as u64).div_ceil(*piece as u64) != (pieces.len() / 20) as u64
+        || !matches!(info.get("name"),Some(Bencode::Bytes(name)) if !name.is_empty())
+    {
+        return Err(invalid());
+    }
+    Ok((sha1_bytes_hex(&buffer[*start..*end]), size))
 }
 
-pub fn get_torrent_content_size(buffer: &[u8]) -> i64 {
-    let Ok(parsed) = parse_bencode(buffer) else {
-        return 0;
-    };
-    let Some(info) = parsed.get("info") else {
-        return 0;
-    };
-    if let Some(length) = info.get("length") {
-        return length.as_int();
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    #[test]
+    fn rejects_partial_and_ambiguous_values() {
+        for input in [
+            "9999:a",
+            "01:a",
+            "1x:a",
+            "i2eX",
+            "i+1e",
+            "i-0e",
+            "i00e",
+            "i1.0e",
+            "ie",
+            "i9223372036854775808e",
+            "di1e1:ae",
+            "d1:ai1e1:ai2ee",
+            "l1:a",
+            "9999999999999999999999:",
+        ] {
+            assert!(parse_bencode(input.as_bytes()).is_err(), "{input}");
+        }
+        assert!(torrent_metadata(b"d4:infodee").is_err());
+        let info = "d6:lengthi4e4:name1:a12:piece lengthi4e6:pieces20:01234567890123456789e";
+        let raw = format!("d4:info{info}e");
+        assert_eq!(
+            torrent_metadata(raw.as_bytes()).unwrap(),
+            (sha1_bytes_hex(info.as_bytes()), 4)
+        );
+        assert!(torrent_metadata(raw.replace("i4e4:", "i5e4:").as_bytes()).is_err());
     }
-    if let Some(Bencode::List(files)) = info.get("files") {
-        return files
-            .iter()
-            .try_fold(0i64, |total, f| {
-                total.checked_add(f.get("length").map(Bencode::as_int).unwrap_or(0).max(0))
-            })
-            .unwrap_or(0);
-    }
-    0
 }
 
 pub fn assert_torrent_payload(buffer: &[u8], content_type: &str, context: &str) -> CrawlResult<()> {
@@ -421,24 +428,13 @@ where
     Fut: Future<Output = T>,
 {
     use futures::stream::{FuturesUnordered, StreamExt};
-    #[cfg(any())]
-    let profile_started = std::time::Instant::now();
     let count = tasks.len();
     let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
     let mut running = FuturesUnordered::new();
     let mut next_start = tokio::time::Instant::now();
-    #[cfg(any())]
-    let previous_pacing = std::env::var("TBOT_PACING_AUDIT_BASELINE").as_deref() == Ok("1");
 
-    let previous_pacing = false;
     for (index, task) in tasks.into_iter().enumerate() {
         if !running.is_empty() && pace_ms > 0 {
-            #[cfg(any())]
-            let next_start = if previous_pacing {
-                tokio::time::Instant::now() + Duration::from_millis(pace_ms)
-            } else {
-                next_start
-            };
             let pause = tokio::time::sleep_until(next_start);
             tokio::pin!(pause);
             loop {
@@ -450,11 +446,7 @@ where
         }
         let mut fut = Box::pin(task());
 
-        let first = if previous_pacing {
-            std::task::Poll::Pending
-        } else {
-            futures::poll!(&mut fut)
-        };
+        let first = futures::poll!(&mut fut);
         next_start = tokio::time::Instant::now() + Duration::from_millis(pace_ms);
         match first {
             std::task::Poll::Ready(value) => results[index] = Some(value),
@@ -469,12 +461,31 @@ where
     while let Some((i, value)) = running.next().await {
         results[i] = Some(value);
     }
-    #[cfg(any())]
-    if std::env::var("TBOT_LIVE_AUDIT_PROFILE").as_deref() == Ok("1") {
-        eprintln!(
-            "PACING tasks={count} limit={limit} paceMs={pace_ms} durationMs={}",
-            profile_started.elapsed().as_millis()
-        );
-    }
     results.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod magnet_tests {
+    use super::*;
+    #[test]
+    fn btih_is_a_complete_field_not_a_substring() {
+        let h = "f".repeat(40);
+        let query = format!("magnet:?dn=test&xt=urn:btih:{h}");
+        assert_eq!(magnet_btih(&query).as_ref(), Some(&h));
+        assert_eq!(
+            magnet_btih("magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+                .unwrap()
+                .len(),
+            40
+        );
+        assert_eq!(
+            magnet_btih(&format!("{query}&xt=urn:btih:{h}")).as_ref(),
+            Some(&h)
+        );
+        assert!(magnet_btih(&format!("{query}&xt=urn:btih:{}", "1".repeat(40))).is_none());
+        for raw in [format!("{h}z"), "a".repeat(35), "a".repeat(41)] {
+            assert!(magnet_btih(&format!("magnet:?xt=urn:btih:{raw}")).is_none());
+        }
+        assert!(magnet_btih(&format!("magnet:?dn=xt=urn:btih:{h}")).is_none());
+    }
 }

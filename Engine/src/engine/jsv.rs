@@ -168,20 +168,6 @@ pub fn number_from_str(text: &str) -> f64 {
     text.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-pub fn parse_int(text: &str) -> Option<i64> {
-    let text = text.trim_start_matches(is_js_space);
-    let (sign, rest) = match text.as_bytes().first() {
-        Some(b'-') => (-1, &text[1..]),
-        Some(b'+') => (1, &text[1..]),
-        _ => (1, text),
-    };
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse::<i64>().ok().map(|n| sign * n)
-}
-
 pub fn is_safe_integer(value: f64) -> bool {
     value.is_finite() && value == value.trunc() && value.abs() <= 9_007_199_254_740_991.0
 }

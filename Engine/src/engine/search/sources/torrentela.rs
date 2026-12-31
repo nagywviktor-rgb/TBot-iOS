@@ -266,6 +266,17 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<(Page, Vec<(String, String)>
         }
         _ => None,
     };
+    // The source can omit its page-size selector on the final page.
+    // Trust an explicit empty, a real last-page count, or a short page below
+    // the smallest advertised page size. Never infer a full page from the URL.
+    large_page_confirmed |= items.is_empty()
+        || (next.is_empty()
+            && expansions.is_empty()
+            && (capacity.is_some_and(|n| items.len() < n as usize)
+                || crate::re!(r"(?i)\b(?:of|total[: ]+)\s*([\d,]+)\s*(?:results|torrents)?\b")
+                    .captures(&text)
+                    .and_then(|c| c[1].replace(',', "").parse::<usize>().ok())
+                    == Some(items.len())));
     Ok((
         Page {
             items,
@@ -281,20 +292,6 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<(Page, Vec<(String, String)>
 #[allow(clippy::result_large_err)]
 pub async fn parse_torrentela_page(html: &str, url: &str) -> CrawlResult<Page> {
     let (html, url) = (html.to_owned(), url.to_owned());
-    #[cfg(any())]
-    if super::runtime::completion_audit_baseline() {
-        let (mut page, meta) = blocking(move || parse_sync(&html, &url)).await?;
-        for (item, (seeds, leeches)) in page.items.iter_mut().zip(meta) {
-            let value = shared::call(
-                "result-activity.sourceMeta",
-                json!([SOURCE, seeds, leeches]),
-            )
-            .await
-            .unwrap_or(Value::Null);
-            attach_activity(item, value);
-        }
-        return Ok(page);
-    }
     let page = blocking(move || {
         let (mut page, meta) = parse_sync(&html, &url)?;
         for (item, (seeds, leeches)) in page.items.iter_mut().zip(meta) {
@@ -344,7 +341,7 @@ fn first_page<'a>(
             Ok(html) => parse_torrentela_page(&html, &preferred).await,
             Err(e) => Err(e),
         };
-        match attempt {
+        let backup = match attempt {
             // Real pagination is sufficient to continue from the populated page.
             Ok(page)
                 if page.large_page_confirmed
@@ -352,20 +349,41 @@ fn first_page<'a>(
             {
                 return Ok((preferred, page));
             }
-            Ok(_) => {}
+            Ok(page) => Some(page),
             Err(err) => {
                 cancellation(opts.signal.as_ref())?;
 
-                if !crate::re!(r"^(?:Website returned )?HTTP (?:400|404|422)$|^unrecognized Torrentela search layout$")
-                    .is_match(&err.message)
+                if !matches!(err.status, Some(400 | 404 | 422))
+                    && err.message != "unrecognized Torrentela search layout"
                 {
                     return Err(err);
                 }
+                None
             }
-        }
+        };
         cancellation(opts.signal.as_ref())?;
-        let html = get.get(&url).await?;
-        let page = parse_torrentela_page(&html, &url).await?;
+        let parsed = match get.get(&url).await {
+            Ok(html) => parse_torrentela_page(&html, &url).await,
+            Err(err) => Err(err),
+        };
+        let page = match (parsed, backup) {
+            (Ok(page), Some(mut prior))
+                if page.items.len() < prior.items.len() && page.next.is_empty() =>
+            {
+                prior.listing_limit =
+                    Some("The alternate listing omitted previously verified results.".into());
+                return Ok((preferred, prior));
+            }
+            (Ok(page), _) => page,
+            (Err(err), Some(mut prior)) => {
+                cancellation(opts.signal.as_ref())?;
+                opts.budget.stop(&err);
+                prior.listing_limit =
+                    Some("Page 1 saved. The alternate listing was unavailable.".into());
+                return Ok((preferred, prior));
+            }
+            (Err(err), None) => return Err(err),
+        };
         Ok((url, page))
     }
     .boxed()

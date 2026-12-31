@@ -2,33 +2,33 @@ use super::indexers::selector;
 use super::knaben::source_meta;
 use super::runtime::row_of;
 use crate::engine::search::crawl_utils::{
-    dedupe_torrent_rows, guess_category, parse_size_to_bytes,
+    dedupe_torrent_rows, guess_category, magnet_btih, parse_size_to_bytes,
 };
 use crate::engine::search::http::{self, axios_config_headers, Req};
 use crate::engine::search::library::write::save_torrents;
 use crate::engine::search::task::{delay, throw_if_cancelled, CrawlError, CrawlResult};
-use crate::engine::search::util::{
-    encode_uri_component, format_bytes, iso_now, parse_int, squash, Row,
-};
+use crate::engine::search::util::{encode_uri_component, format_bytes, parse_int, squash, Row};
 use crate::engine::search::{Log, ReportFn};
 use crate::engine::Shared;
-use futures::stream::{FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 const SOURCE: &str = "LimeTorrents";
 const BASE: &str = "https://www.limetorrents.fun";
+const MAX_PAGES: usize = 3;
 
+static BASE_URL: Lazy<url::Url> = Lazy::new(|| url::Url::parse(BASE).expect("static URL"));
 static ROWS: Lazy<Selector> = Lazy::new(|| selector("table.table2 tr"));
 static TITLE_LINK: Lazy<Selector> = Lazy::new(|| selector(r#"a[href*="-torrent-"]"#));
 static TORRENT_LINK: Lazy<Selector> =
     Lazy::new(|| selector(r#"a[href*="itorrents.net/torrent/"]"#));
+static MAGNET_LINK: Lazy<Selector> = Lazy::new(|| selector(r#"a[href^="magnet:?" i]"#));
 static TD_NORMAL: Lazy<Selector> = Lazy::new(|| selector("td.tdnormal"));
 static TD_SEED: Lazy<Selector> = Lazy::new(|| selector("td.tdseed"));
 static TD_LEECH: Lazy<Selector> = Lazy::new(|| selector("td.tdleech"));
+static PAGE_LINKS: Lazy<Selector> = Lazy::new(|| selector("a[href], link[rel=next][href]"));
 
 fn texts(row: &ElementRef, sel: &Selector) -> String {
     row.select(sel).flat_map(|e| e.text()).collect()
@@ -39,10 +39,6 @@ pub fn origin(engine: &Shared) -> String {
 }
 
 fn base(engine: &Shared) -> String {
-    #[cfg(any())]
-    if let Some(url) = engine.config.raw("TBOT_TEST_LIMETORRENTS_BASE") {
-        return url;
-    }
     let _ = engine;
     BASE.to_string()
 }
@@ -51,6 +47,7 @@ fn base(engine: &Shared) -> String {
 struct Item {
     title: String,
     hash: String,
+    magnet: Option<String>,
     size_bytes: i64,
     size_text: String,
     seeders: i64,
@@ -71,19 +68,35 @@ fn parse_document(document: &Html, items: &mut Vec<Item>) {
             .next()
             .map(|a| squash(&a.text().collect::<String>()))
             .unwrap_or_default();
-        if title.is_empty() || title.encode_utf16().count() < 3 {
+        if title.is_empty() {
             continue;
         }
-        let torrent_href = row
-            .select(&TORRENT_LINK)
-            .next()
-            .and_then(|a| a.value().attr("href"))
-            .unwrap_or("");
-        let Some(hash) = crate::re!(r"(?i)/([a-f0-9]{40})\.torrent")
-            .captures(torrent_href)
-            .map(|m| m[1].to_lowercase())
-        else {
-            continue;
+        // The site may supply either type of link. Never join a title to a
+        // conflicting hash from a different link in the same row.
+        let file = row.select(&TORRENT_LINK).find_map(|a| {
+            let url = BASE_URL.join(a.value().attr("href")?).ok()?;
+            if !url
+                .host_str()
+                .is_some_and(|host| host == "itorrents.net" || host.ends_with(".itorrents.net"))
+            {
+                return None;
+            }
+            crate::re!(r"(?i)^/torrent/([a-f0-9]{40})\.torrent$")
+                .captures(url.path())
+                .map(|m| m[1].to_ascii_lowercase())
+        });
+        let supplied = row.select(&MAGNET_LINK).find_map(|a| {
+            let href = a.value().attr("href")?;
+            if href.len() > 16 * 1024 {
+                return None;
+            }
+            magnet_btih(href).map(|hash| (hash, href.to_owned()))
+        });
+        let (hash, magnet) = match (file, supplied) {
+            (Some(a), Some((b, _))) if a != b => continue,
+            (_, Some((hash, link))) => (hash, Some(link)),
+            (Some(hash), None) => (hash, None),
+            (None, None) => continue,
         };
 
         let (mut size_text, mut size_bytes) = (String::new(), 0);
@@ -105,6 +118,7 @@ fn parse_document(document: &Html, items: &mut Vec<Item>) {
         items.push(Item {
             title,
             hash,
+            magnet,
             size_bytes,
             size_text,
             seeders: count(&seed_text),
@@ -115,35 +129,91 @@ fn parse_document(document: &Html, items: &mut Vec<Item>) {
     }
 }
 
-async fn fetch_page(engine: &Shared, page: u32, slug: &str) -> CrawlResult<Vec<Item>> {
+#[derive(Clone)]
+pub(crate) struct Page {
+    items: Vec<Item>,
+    through: usize,
+}
+
+// The last results page can be page one. Only take page numbers from the
+// listing, never load a URL supplied by the document.
+fn advertised_pages(document: &Html, current: usize, slug: &str) -> usize {
+    let mut through = current;
+    for link in document.select(&PAGE_LINKS) {
+        let href = link.value().attr("href").unwrap_or_default().trim();
+        let rel = link.value().attr("rel") == Some("next");
+        let pager = link.ancestors().filter_map(ElementRef::wrap).any(|node| {
+            node.value()
+                .classes()
+                .any(|c| matches!(c, "pagination" | "pager"))
+        });
+        let number = if href.starts_with('?') && (pager || rel) {
+            url::form_urlencoded::parse(&href.as_bytes()[1..])
+                .find(|(k, _)| k == "page")
+                .and_then(|(_, v)| v.parse::<usize>().ok())
+        } else if rel
+            && href
+                .trim_end_matches('/')
+                .bytes()
+                .all(|v| v.is_ascii_digit())
+        {
+            href.trim_end_matches('/').parse::<usize>().ok()
+        } else {
+            let Ok(url) = url::Url::parse(BASE).unwrap().join(href) else {
+                continue;
+            };
+            if url.origin().ascii_serialization() != BASE {
+                continue;
+            }
+            let Some(m) =
+                crate::re!(r"(?i)^/search/all/([^/]+)/size/(\d+)/?$").captures(url.path())
+            else {
+                continue;
+            };
+            if !crate::engine::search::util::decode_uri_component(&m[1])
+                .is_some_and(|s| s.eq_ignore_ascii_case(slug))
+            {
+                continue;
+            }
+            m[2].parse::<usize>().ok()
+        };
+        if let Some(page) = number {
+            through = through.max(page);
+        }
+    }
+    through.min(MAX_PAGES)
+}
+
+async fn fetch_page(engine: &Shared, page: usize, slug: &str) -> CrawlResult<Page> {
     let url = format!(
         "{}/search/all/{}/size/{page}/",
         base(engine),
         encode_uri_component(slug)
     );
 
+    let slug = slug.to_owned();
     if crate::web::uses_session(SOURCE) {
-        let html = crate::web::render(&url, 12000, "lime")
-            .await
-            .map_err(CrawlError::new)?;
-        return super::runtime::blocking(move || parse_response(Value::String(html))).await;
+        let html = crate::web::render_page(&url, 12_000, "lime").await?;
+        return super::runtime::blocking(move || parse_response(Value::String(html), page, &slug))
+            .await;
     }
     let req = Req::get(url).headers(axios_config_headers()).timeout(10000);
     http::hedged(
         std::time::Duration::from_millis(3500),
         std::time::Duration::from_secs(10),
         |left, backup| {
+            let slug = slug.clone();
             let req = req.clone().timeout(left.as_millis() as u64);
             async move {
                 let res = http::send_copy(engine, Some(SOURCE), req, None, backup).await?;
-                super::runtime::blocking(move || parse_response(res.data())).await
+                super::runtime::blocking(move || parse_response(res.data(), page, &slug)).await
             }
         },
     )
     .await
 }
 
-fn parse_response(data: Value) -> CrawlResult<Vec<Item>> {
+fn parse_response(data: Value, page: usize, slug: &str) -> CrawlResult<Page> {
     match data {
         Value::String(html) => {
             if super::runtime::is_challenge(&html) {
@@ -153,19 +223,21 @@ fn parse_response(data: Value) -> CrawlResult<Vec<Item>> {
                 );
             }
             let document = Html::parse_document(&html);
-            let has_table = document.select(&selector("table.table2")).next().is_some();
-            if !has_table
-                && !crate::re!(r"(?i)no (?:torrents|results|matches) (?:were )?found")
-                    .is_match(&html)
-            {
-                return Err(
-                    CrawlError::new("LimeTorrents returned an unrecognized search page.")
-                        .code("TBOT_INVALID_SOURCE_BODY"),
-                );
-            }
+            let empty =
+                crate::re!(r"(?i)no (?:matching )?(?:torrents|results|matches) (?:were )?found")
+                    .is_match(&document.root_element().text().collect::<String>());
             let mut items = Vec::new();
             parse_document(&document, &mut items);
-            Ok(items)
+            if items.is_empty() && !empty {
+                return Err(CrawlError::new("Unrecognized LimeTorrents result layout.")
+                    .code("TBOT_INVALID_SOURCE_BODY"));
+            }
+            let through = if items.is_empty() {
+                page
+            } else {
+                advertised_pages(&document, page, slug)
+            };
+            Ok(Page { items, through })
         }
         _ => Err(CrawlError::new("LimeTorrents returned an invalid page.")
             .code("TBOT_INVALID_SOURCE_BODY")),
@@ -259,14 +331,14 @@ async fn build_rows(items: Vec<Item>) -> Vec<Row> {
         let mut row = row_of(json!({
             "title": item.title,
             "info_hash": item.hash,
-            "magnet_link": format!("magnet:?xt=urn:btih:{}&dn={}", item.hash, encode_uri_component(&item.title)),
+            "magnet_link": item.magnet.unwrap_or_else(|| format!("magnet:?xt=urn:btih:{}&dn={}", item.hash, encode_uri_component(&item.title))),
             "size_bytes": item.size_bytes,
             "size_text": size_text,
             "seeders": item.seeders,
             "leechers": item.leechers,
             "category": guess_category(&item.title),
             "source": SOURCE,
-            "published_date": iso_now(),
+            "published_date": null,
         }));
         if let Some(meta) = source_meta(
             SOURCE,
@@ -282,8 +354,19 @@ async fn build_rows(items: Vec<Item>) -> Vec<Row> {
     dedupe_torrent_rows(rows)
 }
 
-fn retry_delay_ms(elapsed: Duration) -> u64 {
-    400u128.saturating_sub(elapsed.as_millis()) as u64
+async fn load_page(engine: &Shared, page: usize, slug: &str, log: &Log) -> CrawlResult<Page> {
+    throw_if_cancelled()?;
+    let result = fetch_page(engine, page, slug).await;
+    if result
+        .as_ref()
+        .is_err_and(crate::engine::search::scheduler::is_retryable_error)
+    {
+        log(&format!("LimeTorrents: retrying page {page} once."));
+        delay(600).await?;
+        throw_if_cancelled()?;
+        return fetch_page(engine, page, slug).await;
+    }
+    result
 }
 
 async fn run(
@@ -297,101 +380,77 @@ async fn run(
         .into_owned();
     let slug = slug.as_str();
 
-    let mut pages: Vec<Option<CrawlResult<()>>> = vec![None, None, None];
-    let mut parsed: Vec<Option<Vec<Item>>> = vec![None, None, None];
+    let checkpoints =
+        crate::engine::search::library::write::current_context().map(|ctx| ctx.checkpoints.clone());
+    let mut parsed = Vec::new();
     let mut early = EarlySave::default();
-    let mut retry = Vec::new();
-    let mut last_failure = Instant::now();
-    let mut pending: FuturesUnordered<_> = (1..=3usize)
-        .map(|page| async move { (page, fetch_page(engine, page as u32, slug).await) })
-        .collect();
-    while let Some((page, result)) = pending.next().await {
-        if result
+    let mut failed_pages = Vec::new();
+    let mut through = 1;
+    let mut rate_limit = None;
+    // Request the first page before scheduling more work in the shared WebKit
+    // queue. Some sites return HTTP 5xx for pages beyond the end of a listing.
+    while parsed.len() < through {
+        let page = parsed.len() + 1;
+        let key = (slug.to_owned(), page);
+        let cached = checkpoints
             .as_ref()
-            .is_err_and(crate::engine::search::scheduler::is_retryable_error)
-        {
-            retry.push(page);
-            last_failure = Instant::now();
-        }
-        accept(page, result, &mut pages, &mut parsed);
-        early.advance(engine, &parsed, log).await?;
-    }
-    drop(pending);
-    throw_if_cancelled()?;
-
-    let answered = || pages.iter().flatten();
-    if answered().any(Result::is_ok)
-        && !answered().any(|p| {
-            p.as_ref()
-                .is_err_and(crate::engine::search::scheduler::is_rate_limit_error)
-        })
-    {
-        if !retry.is_empty() {
-            retry.sort_unstable();
-            log(&format!(
-                "LimeTorrents: retrying {} failed pages once; retaining completed pages.",
-                retry.len()
-            ));
-            let wait = retry_delay_ms(last_failure.elapsed());
-            if wait > 0 {
-                delay(wait).await?;
-            }
-            throw_if_cancelled()?;
-            let mut retried: FuturesUnordered<_> = retry
-                .into_iter()
-                .map(|page| async move { (page, fetch_page(engine, page as u32, slug).await) })
-                .collect();
-            while let Some((page, result)) = retried.next().await {
-                accept(page, result, &mut pages, &mut parsed);
+            .and_then(|pages| pages.lock().lime.get(&key).cloned());
+        let result = match cached {
+            Some(page) => Ok(page),
+            None => load_page(engine, page, slug, log).await,
+        };
+        throw_if_cancelled()?;
+        match result {
+            Ok(listing) => {
+                // A clean empty page is authoritative even when a stale pager
+                // on the previous page advertised more results.
+                through = if listing.items.is_empty() {
+                    page
+                } else {
+                    listing.through.max(through)
+                };
+                if let Some(pages) = &checkpoints {
+                    if listing.items.len() <= 100 && pages.lock().lime.len() < 12 {
+                        pages.lock().lime.insert(key, listing.clone());
+                    }
+                }
+                parsed.push(Some(listing.items));
                 early.advance(engine, &parsed, log).await?;
             }
-            drop(retried);
-            throw_if_cancelled()?;
-        }
-    }
-    let mut failures = Vec::new();
-    let mut failed_pages = Vec::new();
-    for (index, page) in pages.into_iter().enumerate() {
-        if let Some(Err(err)) = page {
-            log(&format!(
-                "LimeTorrents: page {} failed: {}",
-                index + 1,
-                err.message
-            ));
-            failed_pages
-                .push(json!({ "page": index + 1, "message": err.message, "status": err.status }));
-            failures.push(err);
-        }
-    }
-    let rate_limit = failures
-        .iter()
-        .find(|e| e.status == Some(429) || e.rate_limited)
-        .cloned();
-    let reason = if failures.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "{} of 3 pages failed{}.",
-            failures.len(),
-            if rate_limit.is_some() {
-                " (rate limited)"
-            } else {
-                ""
+            Err(err) => {
+                log(&format!(
+                    "LimeTorrents: page {page} failed: {}",
+                    err.message
+                ));
+                if page == 1 {
+                    return Err(err);
+                }
+                failed_pages
+                    .push(json!({ "page":page, "message":err.message, "status":err.status }));
+                parsed.push(None);
+                if crate::engine::search::scheduler::is_rate_limit_error(&err) {
+                    rate_limit = Some(err);
+                    break;
+                }
+                if err.status == Some(403)
+                    || err.message.contains("verification")
+                    || err.message.contains("challenge")
+                {
+                    break;
+                }
             }
-        )
-    };
-    let coverage = json!({
-        "pagesFetched": 3 - failures.len(),
-        "pagesRequested": 3,
-        "partial": !failures.is_empty(),
-        "reason": reason,
-        "failedPages": failed_pages,
-    });
-    if let Some(report) = &report {
-        report(coverage);
+        }
     }
-    if failures.len() == 3 {
-        return Err(rate_limit.unwrap_or_else(|| failures.swap_remove(0)));
+    let requested = parsed.len();
+    let failed = failed_pages.len();
+    if let Some(report) = &report {
+        report(json!({
+            "pagesFetched": requested - failed,
+            "pagesRequested": requested,
+            "partial": failed > 0,
+            "reason": if failed == 0 { String::new() } else { format!("{failed} of {requested} pages failed.") },
+            "failedPages": failed_pages,
+        }));
     }
 
     let mut items: Vec<Item> = parsed.into_iter().flatten().flatten().collect();
@@ -430,13 +489,74 @@ async fn run(
     Ok(saved)
 }
 
-fn accept(
-    page: usize,
-    result: CrawlResult<Vec<Item>>,
-    pages: &mut [Option<CrawlResult<()>>],
-    parsed: &mut [Option<Vec<Item>>],
-) {
-    pages[page - 1] = Some(result.map(|items| {
-        parsed[page - 1] = Some(items);
-    }));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn alternate_links_use_the_same_validated_identity() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let listing = |extra: &str| {
+            let table = format!(
+                r#"<table class="table2"><tr>
+                <td><a href="/example-torrent-123.html">猫</a>
+                <a href="magnet:?xt=urn:btih:{hash}&amp;dn=Example">link</a>{extra}</td>
+                <td class="tdnormal">1 GB</td></tr></table>"#
+            );
+            parse_response(Value::String(table), 1, "example")
+        };
+        let rows = build_rows(listing("").unwrap().items).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["info_hash"], hash);
+        assert_eq!(
+            rows[0]["magnet_link"],
+            format!("magnet:?xt=urn:btih:{hash}&dn=Example")
+        );
+        assert!(rows[0]["published_date"].is_null());
+        let conflict = r#"<a href="https://itorrents.net/torrent/1111111111111111111111111111111111111111.torrent">other</a>"#;
+        assert!(listing(conflict).is_err());
+        assert!(listing(&conflict.replace(&"1".repeat(40), hash)).is_ok());
+    }
+
+    #[test]
+    fn only_request_advertised_result_pages() {
+        let table = r#"<table class="table2"><tr>
+            <td><a href="/example-torrent-123.html">Example</a>
+            <a href="https://itorrents.net/torrent/0123456789abcdef0123456789abcdef01234567.torrent">file</a></td>
+            <td class="tdnormal">1 GB</td></tr></table>"#;
+        for (links, expected) in [
+            ("", 1),
+            (r#"<a href="/search/all/unrelated/size/3/">3</a>"#, 1),
+            (
+                r#"<a rel="next" href="/search/all/example/date/2/">2</a>"#,
+                1,
+            ),
+            (
+                r#"<a href="https://example.net/search/all/example/size/3/">3</a>"#,
+                1,
+            ),
+            (r#"<a href="/search/all/example/size/2/">2</a>"#, 2),
+            (r#"<a href="/search/all/example/size/16/?q=1">Last</a>"#, 3),
+            (
+                r#"<div class="pagination"><a href="?page=2">2</a></div>"#,
+                2,
+            ),
+            (r#"<a rel="next" href="2/">Next</a>"#, 2),
+        ] {
+            let listing =
+                parse_response(Value::String(format!("{table}{links}")), 1, "example").unwrap();
+            assert_eq!(listing.items.len(), 1);
+            assert_eq!(listing.through, expected);
+        }
+        let empty = parse_response(json!("No results found"), 1, "example").unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.through, 1);
+        assert!(parse_response(
+            json!("<table class=table2><tr><td>Loading...</td></tr></table>"),
+            1,
+            "example"
+        )
+        .is_err());
+        assert!(parse_response(json!("<title>Just a moment</title>"), 1, "example").is_err());
+    }
 }

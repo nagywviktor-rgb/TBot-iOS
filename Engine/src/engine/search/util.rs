@@ -306,17 +306,8 @@ pub fn sha1_bytes_hex(bytes: &[u8]) -> String {
     hex::encode(sha1::Sha1::digest(bytes))
 }
 
-pub fn sha256_hex(text: &str) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(text.as_bytes()))
-}
-
 pub fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub fn js_len(text: &str) -> usize {
-    text.encode_utf16().count()
 }
 
 pub fn js_slice(text: &str, n: usize) -> String {

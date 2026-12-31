@@ -30,10 +30,6 @@ fn warm_targets(engine: &Shared) -> Vec<(&'static str, String)> {
         ("LimeTorrents", sources::limetorrents::origin(engine)),
     ];
 
-    #[cfg(any())]
-    if std::env::var("TBOT_LIVE_AUDIT_DIR").is_err() {
-        targets.retain(|(_, origin)| origin.starts_with("http://127.0.0.1"));
-    }
     targets
 }
 
@@ -88,16 +84,18 @@ async fn prepare_search(
         .await
         .map(|v| truthy(&v))
         .unwrap_or(clean.chars().count() >= 2);
-    if long_enough {
-        let (translate_engine, input, to_english) = (
-            engine.clone(),
-            translation_input(&query),
-            is_cjk_query(&query),
-        );
-        work.push(
-            async move { translate::warm(&translate_engine, &input, to_english).await }.boxed(),
-        );
-        let pick = search_pick(pick.as_deref(), &query, &category).await;
+    let pick = search_pick(pick.as_deref(), &query, &category).await;
+    if long_enough || pick["id"].as_i64().is_some_and(|id| id > 0) {
+        if !translate::identity_bound(&query, &pick) {
+            let (translate_engine, input, to_english) = (
+                engine.clone(),
+                translation_input(&query),
+                is_cjk_query(&query),
+            );
+            work.push(
+                async move { translate::warm(&translate_engine, &input, to_english).await }.boxed(),
+            );
+        }
         let (identity_engine, query) = (engine.clone(), query.clone());
         work.push(
             async move { warm_title_identity(&identity_engine, &query, &pick).await }.boxed(),

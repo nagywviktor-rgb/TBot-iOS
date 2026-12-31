@@ -1,21 +1,24 @@
-use super::knaben::{js_date_iso, source_meta};
+use super::knaben::{publication_date, source_meta};
 use super::runtime::row_of;
 use crate::engine::search::crawl_utils::{
-    dedupe_torrent_rows, extract_plausible_magnet_hash, guess_category, normalize_info_hash,
+    dedupe_torrent_rows, extract_plausible_magnet_hash, guess_category, magnet_btih,
 };
 use crate::engine::search::http::{self, axios_config_headers, Req};
 use crate::engine::search::library::write::save_torrents;
 use crate::engine::search::task::{CrawlError, CrawlResult};
-use crate::engine::search::util::{
-    format_bytes, int_or_zero, iso_now, js_string, number_or_zero, truthy_opt,
-};
-use crate::engine::search::Log;
+use crate::engine::search::util::{format_bytes, int_or_zero, number_or_zero, Row};
+use crate::engine::search::{Log, ReportFn};
 use crate::engine::Shared;
 use serde_json::{json, Value};
 
 const SOURCE: &str = "Torrent Claw (VIP)";
 
-pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<usize> {
+pub async fn search(
+    engine: &Shared,
+    keyword: &str,
+    log: &Log,
+    report: Option<ReportFn>,
+) -> CrawlResult<usize> {
     let api_key = crate::engine::credentials::value(engine, "torrentclaw", "apiKey");
     if api_key.is_empty() {
         log("Torrent Claw (VIP): skipped — TORRENTCLAW_API_KEY is not configured.");
@@ -41,7 +44,6 @@ pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<us
         let data = response.data();
         let results = match data.get("results") {
             Some(Value::Array(list)) => Some(list.clone()),
-            Some(Value::Null) => Some(Vec::new()),
             _ => None,
         };
         let Some(results) = results else {
@@ -73,60 +75,17 @@ pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<us
             err.data = Some(Box::new(data));
             return Err(err);
         };
-        let mut rows = Vec::new();
-        for r in &results {
-            let content = match r.get("contentType").and_then(Value::as_str) {
-                Some("show") => Some("TV Shows"),
-                Some("movie") => Some("Movies"),
-                _ => None,
-            };
-            for t in r
-                .get("torrents")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-            {
-                let magnet = js_string(t.get("magnetUrl").filter(|v| !v.is_null()));
-                let hash =
-                    normalize_info_hash(&js_string(t.get("infoHash").filter(|v| !v.is_null())))
-                        .or_else(|| extract_plausible_magnet_hash(&magnet));
-                let Some(hash) = hash else { continue };
-                if !truthy_opt(t.get("magnetUrl")) {
-                    continue;
-                }
-                let raw_title = if truthy_opt(t.get("rawTitle")) {
-                    js_string(t.get("rawTitle"))
-                } else {
-                    js_string(r.get("title").filter(|v| !v.is_null()))
-                };
-                let title = raw_title.trim().to_string();
-                if title.is_empty() {
-                    continue;
-                }
-                let size = number_or_zero(t.get("sizeBytes"));
-                let seeders = t.get("seeders").cloned().unwrap_or(Value::Null);
-                let leechers = t.get("leechers").cloned().unwrap_or(Value::Null);
-                let published = match t.get("uploadedAt") {
-                    Some(v) if truthy_opt(Some(v)) => js_date_iso(v)?,
-                    _ => iso_now(),
-                };
-                let mut row = row_of(json!({
-                    "title": title,
-                    "info_hash": hash,
-                    "magnet_link": magnet,
-                    "size_bytes": crate::engine::search::util::json_num(size),
-                    "size_text": format_bytes(size),
-                    "seeders": int_or_zero(Some(&seeders)),
-                    "leechers": int_or_zero(Some(&leechers)),
-                    "category": content.unwrap_or_else(|| guess_category(&title)),
-                    "source": SOURCE,
-                    "published_date": published,
-                }));
-                if let Some(meta) = source_meta(SOURCE, seeders, leechers).await {
-                    row.insert("resource_meta".into(), meta);
-                }
-                rows.push(row);
-            }
+        let (rows, rejected) = parse_results(&results).await;
+        if let Some(report) = report {
+            report(
+                json!({"pagesFetched":1,"pagesRequested":1,"rejected":rejected,"partial":rejected>0,
+            "reason":if rejected>0 {"Some Torrent Claw results were malformed."}else{""}}),
+            );
+        }
+        if rows.is_empty() && rejected > 0 {
+            return Err(
+                CrawlError::new("Invalid Torrent Claw result structure.").code("TBOT_LAYOUT")
+            );
         }
         if rows.is_empty() {
             log("Torrent Claw (VIP): no results.");
@@ -150,4 +109,88 @@ pub async fn search(engine: &Shared, keyword: &str, log: &Log) -> CrawlResult<us
         ));
     }
     result
+}
+
+async fn parse_results(results: &[Value]) -> (Vec<Row>, usize) {
+    let mut rows = Vec::new();
+    let mut rejected = 0;
+    for r in results {
+        let content = match r.get("contentType").and_then(Value::as_str) {
+            Some("show") => Some("TV Shows"),
+            Some("movie") => Some("Movies"),
+            _ => None,
+        };
+        let Some(items) = r.get("torrents").and_then(Value::as_array) else {
+            rejected += 1;
+            continue;
+        };
+        for t in items {
+            let magnet = t
+                .get("magnetUrl")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(hash) = magnet_btih(magnet) else {
+                rejected += 1;
+                continue;
+            };
+            if let Some(declared) = t.get("infoHash").filter(|v| !v.is_null()) {
+                if declared
+                    .as_str()
+                    .and_then(extract_plausible_magnet_hash)
+                    .as_ref()
+                    != Some(&hash)
+                {
+                    rejected += 1;
+                    continue;
+                }
+            }
+            let Some(title) = t
+                .get("rawTitle")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| r.get("title").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            else {
+                rejected += 1;
+                continue;
+            };
+            let size = number_or_zero(t.get("sizeBytes"));
+            let seeders = t.get("seeders").cloned().unwrap_or(Value::Null);
+            let leechers = t.get("leechers").cloned().unwrap_or(Value::Null);
+            let published = publication_date(t.get("uploadedAt"));
+            let mut row = row_of(json!({
+                "title": title,
+                "info_hash": hash,
+                "magnet_link": magnet,
+                "size_bytes": crate::engine::search::util::json_num(size),
+                "size_text": format_bytes(size),
+                "seeders": int_or_zero(Some(&seeders)),
+                "leechers": int_or_zero(Some(&leechers)),
+                "category": content.unwrap_or_else(|| guess_category(title)),
+                "source": SOURCE,
+                "published_date": published,
+            }));
+            if let Some(meta) = source_meta(SOURCE, seeders, leechers).await {
+                row.insert("resource_meta".into(), meta);
+            }
+            rows.push(row);
+        }
+    }
+
+    (rows, rejected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn nested_identity_and_unknown_date() {
+        let h = "a".repeat(40);
+        let magnet = format!("magnet:?xt=urn:btih:{h}");
+        let (rows,rejected)=parse_results(&[json!({"torrents":{}}),json!({"title":"Example","torrents":[{"magnetUrl":magnet,"infoHash":h,"uploadedAt":"broken"},{"magnetUrl":magnet,"infoHash":"b".repeat(40)}]})]).await;
+        assert_eq!((rows.len(), rejected), (1, 2));
+        assert!(rows[0]["published_date"].is_null());
+        assert_eq!(parse_results(&[json!({"torrents":[]})]).await.1, 0);
+    }
 }

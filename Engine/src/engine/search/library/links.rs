@@ -60,16 +60,6 @@ fn attach_alternatives(batch: &mut [Row], alts: Vec<Row>) {
     }
 }
 
-pub async fn get_alt_magnets(engine: &Shared, torrent_id: i64) -> Result<Vec<Row>, String> {
-    engine
-        .db
-        .all(
-            "SELECT id AS _altId, torrent_id, magnet_link, info_hash, source FROM torrent_alt_magnets WHERE torrent_id = ? ORDER BY added_at ASC",
-            vec![json!(torrent_id)],
-        )
-        .await
-}
-
 fn merge_sources(a: &str, b: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     for s in a.split(',').chain(b.split(',')) {

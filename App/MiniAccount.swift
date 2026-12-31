@@ -1,6 +1,14 @@
 import Foundation
 
-struct MiniAccount: Codable, Equatable {
+struct MiniAccount: Codable, Equatable, Sendable {
+    var valid:Bool {
+        !user.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty &&
+        [user,password].allSatisfy { !$0.isEmpty && $0.utf8.count <= 8192 && $0.rangeOfCharacter(from:.controlCharacters) == nil }
+    }
+
+    static func canReplace(submitted:Bool, authenticated:Bool, newSession:Bool, cancelled:Bool) -> Bool {
+        submitted && authenticated && newSession && !cancelled
+    }
     let user: String
     let password: String
 
