@@ -2,6 +2,8 @@ import SwiftUI
 
 // Only these two transforms observe live drag samples. Keep the header, cast,
 // controls and scroll layout out of the gesture's frame-by-frame updates.
+// Never branch structurally on `axis`, or switching from horizontal to vertical
+// remounts the Details view and flashes the artwork placeholder.
 private struct DetailDragLayer: ViewModifier {
     @Binding var drag: CGSize
     let axis: DetailSwipeAxis
@@ -10,26 +12,24 @@ private struct DetailDragLayer: ViewModifier {
     let background: Bool
 
     @ViewBuilder func body(content:Content) -> some View {
-        switch axis {
-        case .horizontal:
-            let fraction = min(1,max(0,drag.width) / max(1,width))
-            if background {
-                content.opacity(1 - fraction * 0.85)
-            } else {
-                content.scaleEffect(1 - fraction * 0.32).offset(drag)
-            }
-        case .vertical:
-            let pull = max(0,drag.height)
-            let damped = pull / (1 + pull / max(1,height * 1.4))
-            let scale = max(0.76,1 - damped / max(1,height * 1.15))
-            let fraction = min(1,damped / max(1,height * 0.42))
-            if background {
-                content.opacity(1 - fraction * 0.85)
-            } else {
-                content
-                    .scaleEffect(scale)
-                    .offset(x:drag.width * 0.18,y:damped * 0.62)
-            }
+        let isVertical = axis == .vertical
+        let pull = max(0,drag.height)
+        let damped = pull / (1 + pull / max(1,height * 1.4))
+        let hFraction = min(1,max(0,drag.width) / max(1,width))
+        let bgOpacity = isVertical
+            ? (1 - min(1,damped / 44))
+            : (1 - hFraction * 0.85)
+        let scale = isVertical
+            ? max(0.76,1 - damped / max(1,height * 1.15))
+            : (1 - hFraction * 0.32)
+        let offset = isVertical
+            ? CGSize(width:drag.width * 0.18,height:damped * 0.62)
+            : drag
+
+        if background {
+            content.opacity(bgOpacity)
+        } else {
+            content.scaleEffect(scale).offset(offset)
         }
     }
 }
@@ -72,7 +72,7 @@ struct Detail: View {
                               width:max(1,bounds.width - left - right),
                               height:max(1,bounds.height - top - bottom))
             ZStack(alignment:.topLeading) {
-                DetailBackground(poster:origin.image,backdrop:backdrop,active:visible && !showStatus && !closing)
+                DetailBackground(poster:origin.image,backdrop:backdrop,active:visible && !showStatus)
                     .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal))
                     .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:true))
                     .contentShape(Rectangle())
