@@ -1,30 +1,4 @@
 import SwiftUI
-import UIKit
-
-// One preference for the whole scene, including sheets and navigation. Let
-// UIKit schedule updates only when there's work, with no per-frame Swift callback.
-struct SceneFrameRate: UIViewRepresentable {
-    final class Anchor: UIView {
-        private var link: UIUpdateLink?
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            link?.isEnabled = false
-            link = nil
-            guard let scene = window?.windowScene else { return }
-            let peak = Float(min(120,scene.screen.maximumFramesPerSecond))
-            guard peak > 60 else { return }
-            let preference = UIUpdateLink(windowScene:scene)
-            preference.preferredFrameRateRange = CAFrameRateRange(minimum:60,maximum:peak,preferred:peak)
-            preference.requiresContinuousUpdates = false
-            preference.isEnabled = true
-            link = preference
-        }
-    }
-
-    func makeUIView(context:Context) -> Anchor { Anchor(frame:.zero) }
-    func updateUIView(_ view:Anchor,context:Context) {}
-}
 
 enum Motion {
     static let press = Animation.easeOut(duration:0.10)

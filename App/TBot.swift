@@ -18,7 +18,6 @@ import SwiftUI
                 }
             }
             .environment(library)
-            .background(SceneFrameRate().allowsHitTesting(false).accessibilityHidden(true))
             .preferredColorScheme(appearance == "System" ? nil : (appearance == "Light" ? .light : .dark))
             .task { if !library.ready { await library.boot() } }
         }
