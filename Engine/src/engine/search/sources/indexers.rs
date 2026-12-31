@@ -536,13 +536,20 @@ pub async fn fetch_torrentela_rows(
                     && expansion.source_count as i64 >= expansion.capacity
                     && page.next.is_empty()
                 {
-                    state.lock().fail("Increasing the result limit returned the same full page; the site may have ignored the larger limit".into(), false);
+                    let mut s = state.lock();
+                    s.listing_limit.get_or_insert_with(|| {
+                        format!(
+                            "{SOURCE} shows up to {} results per search, most-seeded first.",
+                            expansion.capacity
+                        )
+                    });
+                    s.note("Increasing the result limit returned the same full page; the site may have ignored the larger limit".into());
                 }
             }
             if let Some(limit) = &page.listing_limit {
                 let mut s = state.lock();
                 s.listing_limit = Some(limit.clone());
-                s.fail(limit.clone(), false);
+                s.note(limit.clone());
             }
             let mut candidates = Vec::new();
             for item in page.items {

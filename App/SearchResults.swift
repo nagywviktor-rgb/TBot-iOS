@@ -350,6 +350,8 @@ struct SourceReport: Equatable {
             reason = "The source page didn’t load."
         } else if initial == .skipped {
             reason = source.str("lastErrorKind") == "no_keyword" ? "No suitable search term." : "This search didn’t run."
+        } else if message.contains("shows up to") {
+            reason = "This source caps results per search."
         } else if initial == .partial {
             reason = "Some pages couldn’t be searched."
         } else {

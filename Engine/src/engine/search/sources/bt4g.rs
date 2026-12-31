@@ -209,7 +209,7 @@ pub async fn search(
     if let Some(report) = report {
         report(
             json!({"pagesRequested":requested,"pagesFetched":fetched,"listingLimit":capped,
-            "partial":!errors.is_empty()||rejected>0||capped,"rejected":rejected,
+            "partial":!errors.is_empty()||rejected>0,"rejected":rejected,
             "reason":if !errors.is_empty() { "A BT4G query failed; results from answered queries were kept." }
                 else if rejected>0 {"Some BT4G releases were malformed."}else if capped { LISTING_NOTE } else { "" }}),
         );

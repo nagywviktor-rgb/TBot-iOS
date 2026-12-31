@@ -18,6 +18,7 @@ mod website;
 
 pub const SOURCE: &str = "BitSearch API";
 pub const ACCOUNT_QUOTA_CODE: &str = "TBOT_BITSEARCH_ACCOUNT_QUOTA";
+const BOTH_UNAVAILABLE_CODE: &str = "TBOT_BITSEARCH_BOTH_UNAVAILABLE";
 pub const TIMEOUT_MS: u64 = 12_000;
 const ATTEMPT_TIMEOUT_MS: u64 = 6_000;
 const MAX_ATTEMPTS: u32 = 3;
@@ -111,6 +112,8 @@ struct State {
     host_blocked_until: i64,
     host_message: String,
     host_rate_limited: bool,
+    both_unavailable_until: i64,
+    both_unavailable_message: String,
     streak_500: u32,
     window_started: i64,
 }
@@ -317,9 +320,23 @@ impl State {
         err
     }
 
+    fn remember_both_unavailable(&mut self, ms: i64, reason: &str, now: i64) -> String {
+        self.both_unavailable_until = self.both_unavailable_until.max(now + ms);
+        self.both_unavailable_message = format!(
+            "BitSearch unavailable: {reason}; next attempt after {}.",
+            iso(self.both_unavailable_until)
+        );
+        self.both_unavailable_message.clone()
+    }
+
     fn available(&self, api_key: &str, now: i64) -> CrawlResult<()> {
         if let Some(quota) = self.quotas.get(api_key).filter(|q| q.until > now) {
             return Err(rate_limited(quota.message.clone()).code(ACCOUNT_QUOTA_CODE));
+        }
+        if self.both_unavailable_until > now {
+            return Err(
+                CrawlError::new(self.both_unavailable_message.clone()).code(BOTH_UNAVAILABLE_CODE),
+            );
         }
         if self.host_blocked_until > now {
             return Err(self.host_error());
@@ -429,10 +446,16 @@ pub async fn search_with_report(
 
         let api_errors = outage.seen();
         log("BitSearch API search unavailable; trying the public website.");
+        let host_origin = origin(&api_base(engine));
         result = website::search(engine, keyword, log, report, &outage)
             .await
             .map_err(|mut err| {
                 if let Some(failing) = both_failed(api_errors, &err) {
+                    STATE
+                        .lock()
+                        .entry(host_origin.clone())
+                        .or_default()
+                        .remember_both_unavailable(OUTAGE_BACKOFF_MS, &failing, now_ms());
                     err.message = format!("BitSearch unavailable: {failing}.");
                 }
                 err
@@ -746,5 +769,21 @@ mod response_tests {
         ] {
             assert!(api_items(data).is_err());
         }
+    }
+
+    #[test]
+    fn both_unavailable_backoff_skips_website_fallback_until_expiry() {
+        let mut state = State::default();
+        let now = 1_700_000_000_000;
+        let msg = state.remember_both_unavailable(
+            OUTAGE_BACKOFF_MS,
+            "neither its API nor its website answered in time",
+            now,
+        );
+        assert!(msg.starts_with("BitSearch unavailable:"));
+        let blocked = state.available("", now + 1_000).unwrap_err();
+        assert!(blocked.code_is(BOTH_UNAVAILABLE_CODE));
+        assert!(!website::eligible(&blocked));
+        assert!(state.available("", now + OUTAGE_BACKOFF_MS + 1).is_ok());
     }
 }

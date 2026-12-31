@@ -584,9 +584,13 @@ struct SeedVerificationView: UIViewRepresentable {
             finish("",failure:403)
             return
         }
-        challenge = http.value(forHTTPHeaderField:"cf-mitigated")?.lowercased() == "challenge"
+        let cfMitigated = http.value(forHTTPHeaderField:"cf-mitigated")?.lowercased() == "challenge"
+        let cfBlock = http.statusCode == 403 && http.mimeType == "text/html" &&
+            (http.value(forHTTPHeaderField:"Server")?.lowercased().contains("cloudflare") == true ||
+             http.value(forHTTPHeaderField:"cf-ray") != nil)
+        challenge = cfMitigated || cfBlock
         if seedSearch { diagnostic.record(http,challenge:challenge) }
-        if seedSearch && challenge && http.mimeType == "text/html" {
+        if seedSearch && cfMitigated && http.mimeType == "text/html" {
             // Hold the response before the challenge document starts. The same
             // web view stays mounted across site redirects until the job ends.
             beginCheck()

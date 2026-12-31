@@ -148,6 +148,7 @@ struct PresentationTests {
         precondition(SourceReport(["status":"failed","error":"getaddrinfo ENOTFOUND secret"]).detail.contains("DNS"))
         precondition(SourceReport(["status":"failed","error":"AList authentication failed on the direct route TLS connection failed"]).detail.contains("port"))
         precondition(SourceReport(["status":"failed","error":"Site verification required"]).detail.contains("verification"))
+        precondition(SourceReport(["status":"completed","found":15,"coverage":["partial":true,"reason":"BT4G shows up to 15 results per search, biggest first."]]).detail.contains("caps results"))
         var snapshot = SourceSnapshot(groups:groups)
         let progressSources = ["A","B","C"]
         let firstWindow:Object = ["version":"one","recommended":["items":[["id":"1","source":"A"]],"next":"one.0.1","total":2],

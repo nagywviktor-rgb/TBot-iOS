@@ -330,11 +330,9 @@ pub(super) async fn first_page(
         Err(err) => Err(err),
     };
     let page = match (parsed, backup) {
-        (Ok(page), Some(mut prior))
+        (Ok(page), Some(prior))
             if page.items.len() < prior.items.len() && page.next.is_empty() =>
         {
-            prior.listing_limit =
-                Some("The alternate listing omitted previously verified results.".into());
             return Ok((preferred, prior));
         }
         (Ok(page), _) => page,
