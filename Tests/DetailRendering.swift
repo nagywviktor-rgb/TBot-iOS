@@ -95,4 +95,21 @@ import SwiftUI
     precondition((20...235).contains(top) && abs(top - bottom) <= 3, "The full page must fade together")
     precondition(brightness(frame(1,0,glass:60),50) > 245)
     precondition(brightness(frame(1,0,glass:nil,bar:200,from:low),210) > 245)
+
+    // Verify search list-row transition expands through the solid canvas and fades cleanly on close.
+    let listOrigin = PosterOrigin()
+    listOrigin.fromList = true
+    let row = CGRect(x:8,y:90,width:104,height:44)
+    @MainActor func listFrame(_ progress:CGFloat, _ dismissal:CGFloat) -> CGImage {
+        let card = Color.white.frame(width:120,height:240)
+            .modifier(PosterZoom(origin:listOrigin,source:row,destination:destination,
+                                 reduceMotion:false,progress:progress,dismissal:dismissal))
+            .background(Color.black)
+        return ImageRenderer(content:card).cgImage!
+    }
+    precondition(brightness(listFrame(0.30,0),120) < 10, "List row open should reach solid canvas before reveal")
+    precondition((20...235).contains(brightness(listFrame(0.70,0),120)), "List row open should fade page in smoothly")
+    precondition(brightness(listFrame(1,0),120) > 245, "List row open should settle fully opaque")
+    precondition((20...235).contains(brightness(listFrame(1,0.5),120)), "List row close should fade card smoothly")
+    precondition(brightness(listFrame(1,1),120) < 10, "List row close should dissolve completely")
 }

@@ -35,6 +35,7 @@ private struct Art: View {
     let title: Title
     let origin: PosterOrigin
     let radius: CGFloat
+    var tracksRect = true
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
@@ -54,6 +55,7 @@ private struct Art: View {
             }
         }.clippedSurface(.rect(cornerRadius:radius)).accessibilityLabel(title.name)
         .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { rect in
+            guard tracksRect else { return }
             origin.rect = rect
             origin.radius = radius
         }
@@ -467,7 +469,7 @@ struct Home: View {
             ForEach(matches) { t in
                 titleButton(t) { origin in
                     HStack(spacing:12) {
-                        Art(title:t,origin:origin,radius:9).frame(width:48,height:72)
+                        Art(title:t,origin:origin,radius:9,tracksRect:false).frame(width:48,height:72)
                         VStack(alignment:.leading,spacing:4) {
                             Text(highlight(t.name)).font(.headline)
                             Text(t.caption).font(.subheadline).foregroundStyle(.secondary)
@@ -475,6 +477,11 @@ struct Home: View {
                         }
                         Spacer()
                         Image(systemName:"chevron.right").foregroundStyle(.tertiary).font(.caption.bold())
+                    }
+                    .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { rect in
+                        origin.rect = rect
+                        origin.radius = 16
+                        origin.fromList = true
                     }
                 }
                 .swipeActions { Button(library.liked(t) ? "Unlike" : "Like",systemImage:"heart") { library.toggle(t) }.tint(.pink) }

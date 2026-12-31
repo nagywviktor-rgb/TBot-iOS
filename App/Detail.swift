@@ -73,7 +73,7 @@ struct Detail: View {
                               height:max(1,bounds.height - top - bottom))
             ZStack(alignment:.topLeading) {
                 DetailBackground(poster:origin.image,backdrop:backdrop,active:visible && !showStatus)
-                    .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal))
+                    .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal,fastClear:origin.fromList))
                     .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:true))
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
@@ -141,9 +141,21 @@ struct Detail: View {
 
     private var page: some View {
         ScrollView {
-            VStack(spacing:15) {
+            VStack(spacing:0) {
                 header
+                    .zIndex(0)
                 metadata
+                    .padding(.top,15)
+                    .background(alignment:.top) {
+                        VStack(spacing:0) {
+                            LinearGradient(colors:[.clear,Color(uiColor:.systemBackground)],
+                                           startPoint:.top,endPoint:.bottom)
+                                .frame(height:44)
+                            Color(uiColor:.systemBackground)
+                        }
+                        .padding(.top,-24)
+                    }
+                    .zIndex(1)
             }.padding(.bottom,20)
         }
         .scrollClipDisabled() // The outer card owns the only crop, including during zoom.
@@ -226,12 +238,18 @@ struct Detail: View {
                            endPoint:UnitPoint(x:0.5,y:0.98))
         }
         .visualEffect { [reduceMotion] content, geometry in
-            // The bottom travels with the title. Grow upward by exactly the pull distance.
-            let pull = max(0,geometry.frame(in:.scrollView(axis:.vertical)).minY)
+            // On overscroll at top, stretch upward from the bottom edge.
+            // On downward scroll, trail the backdrop at half speed so text rises over it.
+            let minY = geometry.frame(in:.scrollView(axis:.vertical)).minY
+            let pull = max(0,minY)
+            let scrolled = max(0,-minY)
             let zoom = 1 + pull / max(1,geometry.size.height)
+            let parallax = reduceMotion ? 0 : scrolled * 0.5
+            let dim = reduceMotion ? 0 : min(0.85,scrolled / max(1,geometry.size.height * 1.05))
             return content
                 .scaleEffect(reduceMotion ? 1 : zoom,anchor:.bottom)
-                .offset(y:reduceMotion ? -pull : 0)
+                .offset(y:reduceMotion ? -pull : parallax)
+                .opacity(1 - dim)
         }
         .accessibilityHidden(true)
     }

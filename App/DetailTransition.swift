@@ -15,6 +15,7 @@ final class PosterOrigin {
     var rect = CGRect.zero
     var radius: CGFloat = 16
     var image: Image?
+    var fromList = false
 }
 
 private struct CardOutline: InsettableShape {
@@ -81,73 +82,118 @@ struct PosterZoom: ViewModifier, Animatable {
         if reduceMotion || source.isEmpty || destination.isEmpty {
             content.clippedSurface(.rect(cornerRadius:34)).shadow(radius:16,y:8)
                 .opacity(progress * (1 - dismissal))
+        } else if origin.fromList {
+            listBody(content)
         } else {
-            // Scale the fixed, fully laid-out page. Only the crop changes aspect ratio.
-            let p = position
-            let initial = max(source.width / destination.width,source.height / destination.height)
-            let scale = initial + (1 - initial) * p
-            let crop = ramp(p,0.02,0.72)
-            let width = source.width / initial
-            let height = source.height / initial
-            let visible = CGSize(width:width + (destination.width - width) * crop,
-                                 height:height + (destination.height - height) * crop)
-            let radius = (origin.radius + (34 - origin.radius) * p) / scale
-            let outline = CardOutline(size:visible,radius:radius)
-            let dy = (source.midY - destination.midY) * (1 - p)
-            // On open, smoothly melt the poster into the solid canvas while expanding,
-            // then glide the details page in with a soft S-curve. On close, crossfade
-            // directly back into the poster as it shrinks into its slot.
-            let openPoster = 1 - ramp(progress,0.04,0.26)
-            let closePoster = 1 - CGFloat(UnitCurve.easeInOut.value(at:Double(p)))
-            let posterOpacity = dismissal > 0 ? max(openPoster,closePoster) : openPoster
-            let openReveal = CGFloat(UnitCurve.easeInOut.value(at:Double(min(1,max(0,(progress - 0.37) / 0.63)))))
-            let veil = (1 - openReveal) * (1 - dismissal)
-            content
-                .opacity(origin.image == nil ? (dismissal > 0 ? p : 1) : 1)
-                .overlay {
-                    if veil > 0 {
-                        canvas.opacity(veil)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .overlay {
-                    if let image = origin.image, posterOpacity > 0 {
-                        poster(image,size:CGSize(width:width,height:height),visible:visible)
-                            .opacity(posterOpacity)
-                    }
-                }
-                .overlay(alignment:.top) {
-                    // The real cell stays behind the glass. Fade only the part of
-                    // the moving copy above that edge, inside the card's group.
-                    if let glassBottom, p < 0.9 {
-                        let edge = (glassBottom - destination.midY - dy) / scale + destination.height / 2
-                        Color.black
-                            .frame(height:min(destination.height,max(0,edge)))
-                            .opacity(1 - ramp(p,0.15,0.9))
-                            .blendMode(.destinationOut)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .overlay(alignment:.bottom) {
-                    // The real cell also stays behind the lower search bar. Fade only
-                    // the part of the moving copy below that edge, inside the card's group.
-                    if let glassTop, p < 0.9 {
-                        let edge = destination.height / 2 - (glassTop - destination.midY - dy) / scale
-                        Color.black
-                            .frame(height:min(destination.height,max(0,edge)))
-                            .opacity(1 - ramp(p,0.15,0.9))
-                            .blendMode(.destinationOut)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .clippedSurface(outline)
-                .shadow(color:.black.opacity(0.44 * ramp(p,0,0.7)),radius:18,y:9)
-                .scaleEffect(scale)
-                .offset(x:(source.midX - destination.midX) * (1 - p),y:dy)
+            posterBody(content)
         }
+    }
+
+    // Search list rows expand full-width from the tapped row into a solid canvas
+    // before fading the details page in, and shrink-dissolve cleanly back into the row on close.
+    private func listBody(_ content:Content) -> some View {
+        let p = position
+        let closing = dismissal > 0
+        let openScale = min(1,max(0.82,source.width / destination.width))
+        let closeScale: CGFloat = 0.78
+        let initialScale = closing ? closeScale : openScale
+        let scale = initialScale + (1 - initialScale) * p
+        let openHeight = min(destination.height,max(source.height / max(0.5,openScale),44))
+        let closeHeight = min(destination.height,max(source.height / closeScale,destination.height * 0.22))
+        let targetHeight = closing ? closeHeight : openHeight
+        let visible = CGSize(width:destination.width,
+                             height:targetHeight + (destination.height - targetHeight) * p)
+        let startRadius: CGFloat = closing ? 20 : 16
+        let radius = (startRadius + (34 - startRadius) * p) / scale
+        let outline = CardOutline(size:visible,radius:radius)
+        let dy = (source.midY - destination.midY) * (1 - p)
+        let dx = closing ? 0 : (source.midX - destination.midX) * (1 - p)
+        let openReveal = CGFloat(UnitCurve.easeInOut.value(at:Double(min(1,max(0,(progress - 0.37) / 0.63)))))
+        let veil = (1 - openReveal) * (1 - dismissal)
+        let openAlpha = ramp(progress,0.0,0.14)
+        let closeAlpha = CGFloat(UnitCurve.easeInOut.value(at:Double(ramp(p,0.08,0.92))))
+        let cardAlpha = closing ? closeAlpha : openAlpha
+        return content
+            .overlay {
+                if veil > 0 {
+                    canvas.opacity(veil)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .clippedSurface(outline)
+            .opacity(cardAlpha)
+            .shadow(color:.black.opacity(0.38 * ramp(p,0,0.7) * cardAlpha),radius:18,y:9)
+            .scaleEffect(scale)
+            .offset(x:dx,y:dy)
+    }
+
+    private func posterBody(_ content:Content) -> some View {
+        // Scale the fixed, fully laid-out page. Only the crop changes aspect ratio.
+        let p = position
+        let initial = max(source.width / destination.width,source.height / destination.height)
+        let scale = initial + (1 - initial) * p
+        let crop = ramp(p,0.02,0.72)
+        let width = source.width / initial
+        let height = source.height / initial
+        let visible = CGSize(width:width + (destination.width - width) * crop,
+                             height:height + (destination.height - height) * crop)
+        let radius = (origin.radius + (34 - origin.radius) * p) / scale
+        let outline = CardOutline(size:visible,radius:radius)
+        let dy = (source.midY - destination.midY) * (1 - p)
+        // On open, smoothly melt the poster into the solid canvas while expanding,
+        // then glide the details page in with a soft S-curve. On close, crossfade
+        // directly back into the poster as it shrinks into its slot.
+        let openPoster = 1 - ramp(progress,0.04,0.26)
+        let closePoster = 1 - CGFloat(UnitCurve.easeInOut.value(at:Double(p)))
+        let posterOpacity = dismissal > 0 ? max(openPoster,closePoster) : openPoster
+        let openReveal = CGFloat(UnitCurve.easeInOut.value(at:Double(min(1,max(0,(progress - 0.37) / 0.63)))))
+        let veil = (1 - openReveal) * (1 - dismissal)
+        return content
+            .opacity(origin.image == nil ? (dismissal > 0 ? p : 1) : 1)
+            .overlay {
+                if veil > 0 {
+                    canvas.opacity(veil)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .overlay {
+                if let image = origin.image, posterOpacity > 0 {
+                    poster(image,size:CGSize(width:width,height:height),visible:visible)
+                        .opacity(posterOpacity)
+                }
+            }
+            .overlay(alignment:.top) {
+                // The real cell stays behind the glass. Fade only the part of
+                // the moving copy above that edge, inside the card's group.
+                if let glassBottom, p < 0.9 {
+                    let edge = (glassBottom - destination.midY - dy) / scale + destination.height / 2
+                    Color.black
+                        .frame(height:min(destination.height,max(0,edge)))
+                        .opacity(1 - ramp(p,0.15,0.9))
+                        .blendMode(.destinationOut)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .overlay(alignment:.bottom) {
+                // The real cell also stays behind the lower search bar. Fade only
+                // the part of the moving copy below that edge, inside the card's group.
+                if let glassTop, p < 0.9 {
+                    let edge = destination.height / 2 - (glassTop - destination.midY - dy) / scale
+                    Color.black
+                        .frame(height:min(destination.height,max(0,edge)))
+                        .opacity(1 - ramp(p,0.15,0.9))
+                        .blendMode(.destinationOut)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .clippedSurface(outline)
+            .shadow(color:.black.opacity(0.44 * ramp(p,0,0.7)),radius:18,y:9)
+            .scaleEffect(scale)
+            .offset(x:(source.midX - destination.midX) * (1 - p),y:dy)
     }
 
     private func poster(_ image:Image,size:CGSize,visible:CGSize) -> some View {
@@ -177,11 +223,12 @@ struct PosterZoom: ViewModifier, Animatable {
     }
 }
 
-// Keep Home calm while the poster lifts off it, then bring in the backdrop wash
+// Keep Home or Search calm while the card lifts off it, then bring in the backdrop wash
 // smoothly as the card covers the screen.
 struct DetailBackdropFade: ViewModifier, Animatable {
     var progress: CGFloat
     var dismissal: CGFloat
+    var fastClear = false
     var animatableData: AnimatablePair<CGFloat,CGFloat> {
         get { AnimatablePair(progress,dismissal) }
         set { progress = newValue.first; dismissal = newValue.second }
@@ -189,8 +236,9 @@ struct DetailBackdropFade: ViewModifier, Animatable {
 
     func body(content:Content) -> some View {
         let u = min(1,max(0,Double((progress - 0.14) / 0.42)))
-        let alpha = CGFloat(UnitCurve.easeInOut.value(at:u)) * (1 - dismissal)
-        let dim = min(1,max(0,progress / 0.28)) * 0.28 * (1 - dismissal)
+        let dismissFade = fastClear ? max(0,1 - dismissal * 1.8) : (1 - dismissal)
+        let alpha = CGFloat(UnitCurve.easeInOut.value(at:u)) * dismissFade
+        let dim = min(1,max(0,progress / 0.28)) * 0.28 * dismissFade
         ZStack {
             Color.black.opacity(dim)
             content.opacity(alpha)
