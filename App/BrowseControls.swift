@@ -49,6 +49,7 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let heading: () -> Heading
     @ViewBuilder let trailing: () -> Trailing
+    var onGlassEdge: ((CGFloat) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
@@ -68,7 +69,15 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
         }
         .padding(.horizontal,18)
         .frame(maxWidth:.infinity,minHeight:56)
-        .background(.regularMaterial,ignoresSafeAreaEdges:.top)
+        .background {
+            // Extend only the material. Keep the controls and scroll inset fixed.
+            Rectangle().fill(.regularMaterial)
+                .ignoresSafeArea(edges:.top)
+                .onGeometryChange(for:CGFloat.self) { $0.frame(in:.global).maxY } action: { edge in
+                    onGlassEdge?(edge)
+                }
+                .padding(.bottom,-3)
+        }
         .opacity(compact ? 0 : 1)
         .offset(y:compact && !reduced ? -14 : 0)
         .animation(reduced ? nil : Motion.browse(compact:compact),value:compact)

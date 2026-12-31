@@ -85,6 +85,7 @@ struct Home: View {
     @State private var likedOnly = false
     @State private var showingCloud = false
     @State private var homeCompact = false
+    @State private var glassBottom: CGFloat?
     @State private var detail: (title:Title,origin:PosterOrigin)?
     @AppStorage("cloudProvider") private var provider = Provider.yun
     @State private var cloud = CloudControls()
@@ -131,6 +132,7 @@ struct Home: View {
                 .overlay {
                     if let detail {
                         Detail(title:detail.title,origin:detail.origin,safeArea:proxy.safeAreaInsets,
+                               glassBottom:homeCompact ? nil : glassBottom,
                                visible:!showingCloud && sources == nil,
                                dismiss:{ self.detail = nil },showSources:{ sources = $0 },showCloud:openCloud)
                             .id(detail.title.id)
@@ -294,7 +296,7 @@ struct Home: View {
                     } else { Text(screenTitle) }
                 } trailing: {
                     Button("Settings",systemImage:"gearshape") { editing = false; settings = true }
-                }
+                } onGlassEdge: { glassBottom = $0 }
             }
             .navigationDestination(isPresented:$showingCloud) {
                 Cloud(provider:$provider,controls:cloud,editing:editing,goBack:{ showingCloud = false })

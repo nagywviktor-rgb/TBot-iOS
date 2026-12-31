@@ -15,6 +15,13 @@ private extension SourceState {
     }
 }
 
+// Keep the disabled state for interaction and VoiceOver without dimming live progress.
+private struct SourceStatusButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
+
 private struct SourceStatusHeader: View {
     enum Phase { case searching, completion, status }
 
@@ -455,7 +462,7 @@ struct Results: View {
                     .padding(.top,16).padding(.bottom,18)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SourceStatusButtonStyle())
             .disabled(phase != .status)
 
             if limeFallback && retrySource == SourceSite.lime.rawValue && running {

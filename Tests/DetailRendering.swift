@@ -42,5 +42,42 @@ import SwiftUI
             precondition(abs(Int(light[i]) - Int(dark[i])) <= 3, "Backing leaked at \(progress)/\(dismissal), byte \(i)")
         }
     }
-    print("Detail swipe rules and light/dark card edge checks passed.")
+    checkPosterHandoff()
+    print("Detail swipe, card edges, crossfade and header checks passed.")
+}
+
+// A dark thumbnail starts partly behind the header. Sample above and below
+// the glass edge as it returns, then check the same frame with the header hidden.
+@MainActor private func checkPosterHandoff() {
+    let origin = PosterOrigin()
+    let source = CGRect(x:12,y:30,width:60,height:90)
+    let destination = CGRect(x:0,y:0,width:120,height:240)
+    let poster = ImageRenderer(content:Color.black.frame(width:60,height:90)).cgImage!
+    origin.image = Image(decorative:poster,scale:1)
+
+    @MainActor func frame(_ progress:CGFloat, _ dismissal:CGFloat, glass:CGFloat?) -> CGImage {
+        let card = Color.white.frame(width:120,height:240)
+            .modifier(PosterZoom(origin:origin,source:source,destination:destination,
+                                 reduceMotion:false,progress:progress,dismissal:dismissal,glassBottom:glass))
+            .background(Color.white)
+        return ImageRenderer(content:card).cgImage!
+    }
+    func brightness(_ image:CGImage, _ y:CGFloat) -> Int {
+        let pixel = image.cropping(to:CGRect(x:42,y:y,width:1,height:1))!
+        let context = CGContext(data:nil,width:1,height:1,bitsPerComponent:8,bytesPerRow:1,
+                                space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue)!
+        context.draw(pixel,in:CGRect(x:0,y:0,width:1,height:1))
+        return Int(context.data!.load(as:UInt8.self))
+    }
+
+    for (progress,dismissal) in [(CGFloat(0),CGFloat(0)),(1,1)] {
+        let covered = frame(progress,dismissal,glass:60)
+        precondition(brightness(covered,50) > 245 && brightness(covered,70) < 10)
+        precondition(brightness(frame(progress,dismissal,glass:nil),50) < 10)
+    }
+    let half = frame(1,0.5,glass:nil)
+    let top = brightness(half,50)
+    let bottom = brightness(half,160)
+    precondition((20...235).contains(top) && abs(top - bottom) <= 3, "The full page must fade together")
+    precondition(brightness(frame(1,0,glass:60),50) > 245)
 }

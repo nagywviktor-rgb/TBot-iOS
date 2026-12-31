@@ -102,12 +102,14 @@ pub(super) async fn search(
     log: &Log,
     report: Option<ReportFn>,
     outage: &Outage,
+    timeout_ms: u64,
 ) -> CrawlResult<usize> {
     let base = engine
         .config
         .raw("SOLIDTORRENTS_API_BASE")
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "https://bitsearch.eu".into());
+    let timeout = timeout_ms.clamp(1_000, WEBSITE_TIMEOUT_MS);
     let mut successes = Vec::new();
     let mut errors = Vec::new();
     let mut more = false;
@@ -139,7 +141,7 @@ pub(super) async fn search(
                     false,
                     http::send_with(
                         &client,
-                        Req::get(url.as_str()).text().timeout(WEBSITE_TIMEOUT_MS),
+                        Req::get(url.as_str()).text().timeout(timeout),
                         url,
                         None,
                     ),
@@ -160,18 +162,18 @@ pub(super) async fn search(
             Err(err) => errors.push(err),
         }
     }
-    if let Some(report) = report {
-        report(
-            json!({"pagesFetched": successes.len(), "pagesRequested": 2, "partial": skipped || more || !errors.is_empty(), "siteLimit": more,
-            "reason": if skipped { "BitSearch skipped unrecognized release rows." } else if more || !errors.is_empty() { "API unavailable; public website fallback has limited coverage." } else { "API unavailable; public website fallback." }, "fallback": "website"}),
-        );
-    }
     if successes.is_empty() {
         let telling = errors
             .iter()
             .position(crate::engine::search::scheduler::is_rate_limit_error)
             .or_else(|| errors.iter().position(|err| server_error(err).is_some()));
         return Err(errors.remove(telling.unwrap_or(0)));
+    }
+    if let Some(report) = report {
+        report(
+            json!({"pagesFetched": successes.len(), "pagesRequested": 2, "partial": skipped || more || !errors.is_empty(), "siteLimit": more,
+            "reason": if skipped { "BitSearch skipped unrecognized release rows." } else if more || !errors.is_empty() { "API unavailable; public website fallback has limited coverage." } else { "API unavailable; public website fallback." }, "fallback": "website"}),
+        );
     }
     let limited = errors
         .into_iter()

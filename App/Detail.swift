@@ -21,6 +21,7 @@ struct Detail: View {
     @State var title: Title
     let origin: PosterOrigin
     let safeArea: EdgeInsets
+    let glassBottom: CGFloat?
     let visible: Bool
     let dismiss: () -> Void
     let showSources: (Title) -> Void
@@ -63,7 +64,8 @@ struct Detail: View {
                     .frame(width:card.width,height:card.height)
                     .background(Color(uiColor:.systemBackground))
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
-                                         reduceMotion:reduceMotion,progress:progress,dismissal:dismissal))
+                                         reduceMotion:reduceMotion,progress:progress,dismissal:dismissal,
+                                         glassBottom:glassBottom))
                     .modifier(DetailDragLayer(drag:$drag,width:card.width,background:false))
                     .offset(x:left,y:top)
             }
@@ -116,8 +118,6 @@ struct Detail: View {
             VStack(spacing:15) {
                 header
                 metadata
-                    .opacity(progress)
-                    .animation(reduceMotion ? nil : .easeInOut(duration:0.17).delay(0.12),value:progress)
             }.padding(.bottom,20)
         }
         .scrollClipDisabled() // The outer card owns the only crop, including during zoom.

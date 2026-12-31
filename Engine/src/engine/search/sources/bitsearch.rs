@@ -20,7 +20,8 @@ pub const SOURCE: &str = "BitSearch API";
 pub const ACCOUNT_QUOTA_CODE: &str = "TBOT_BITSEARCH_ACCOUNT_QUOTA";
 const BOTH_UNAVAILABLE_CODE: &str = "TBOT_BITSEARCH_BOTH_UNAVAILABLE";
 pub const TIMEOUT_MS: u64 = 12_000;
-const ATTEMPT_TIMEOUT_MS: u64 = 6_000;
+const ATTEMPT_TIMEOUT_MS: u64 = 3_500;
+const WEBSITE_HEDGE_DELAY_MS: u64 = 1_500;
 const MAX_ATTEMPTS: u32 = 3;
 const MIN_ATTEMPT_MS: u64 = 2_000;
 
@@ -31,7 +32,7 @@ fn retry_pause_ms() -> u64 {
         1_000
     }
 }
-const WEBSITE_TIMEOUT_MS: u64 = 8_000;
+const WEBSITE_TIMEOUT_MS: u64 = 3_500;
 
 fn outage_grace_ms() -> u64 {
     if cfg!(test) && std::env::var_os("TBOT_BITSEARCH_PROBE_QUERIES").is_none() {
@@ -101,6 +102,7 @@ fn server_error(err: &CrawlError) -> Option<u16> {
 const SHORT_RETRY_MAX_MS: i64 = 5_000;
 const HOST_BACKOFF_MS: i64 = 20_000;
 const OUTAGE_BACKOFF_MS: i64 = 60_000;
+const BOTH_UNAVAILABLE_BACKOFF_MS: i64 = 5 * 60 * 1000;
 const QUOTA_LOOKAHEAD_MS: i64 = 10 * 60 * 1000;
 const HEADERLESS_RETRY_MS: i64 = 2_000;
 const STREAK_WINDOW_MS: i64 = 60 * 1000;
@@ -329,6 +331,16 @@ impl State {
         self.both_unavailable_message.clone()
     }
 
+    fn clear_outage_backoff(&mut self) {
+        self.both_unavailable_until = 0;
+        self.both_unavailable_message.clear();
+        if !self.host_rate_limited {
+            self.host_blocked_until = 0;
+            self.host_message.clear();
+        }
+        self.streak_500 = 0;
+    }
+
     fn available(&self, api_key: &str, now: i64) -> CrawlResult<()> {
         if let Some(quota) = self.quotas.get(api_key).filter(|q| q.until > now) {
             return Err(rate_limited(quota.message.clone()).code(ACCOUNT_QUOTA_CODE));
@@ -361,6 +373,13 @@ fn assert_available(origin: &str, api_key: &str) -> CrawlResult<()> {
         .lock()
         .get(origin)
         .map_or(Ok(()), |s| s.available(api_key, now_ms()))
+}
+
+pub fn clear_outage_backoff(engine: &Shared) {
+    let host_origin = origin(&api_base(engine));
+    if let Some(state) = STATE.lock().get_mut(&host_origin) {
+        state.clear_outage_backoff();
+    }
 }
 
 fn search_url(base: &str, keyword: &str, sort: &str) -> String {
@@ -425,6 +444,18 @@ fn upstream_can_retry(err: &CrawlError) -> bool {
     !err.rate_limited && matches!(err.status, Some(500 | 502 | 503 | 504 | 520..=524))
 }
 
+fn finalize_both_failed(host_origin: &str, api_errors: bool, mut err: CrawlError) -> CrawlError {
+    if let Some(failing) = both_failed(api_errors, &err) {
+        STATE
+            .lock()
+            .entry(host_origin.to_string())
+            .or_default()
+            .remember_both_unavailable(BOTH_UNAVAILABLE_BACKOFF_MS, &failing, now_ms());
+        err.message = format!("BitSearch unavailable: {failing}.");
+    }
+    err
+}
+
 pub async fn search_with_report(
     engine: &Shared,
     keyword: &str,
@@ -432,35 +463,89 @@ pub async fn search_with_report(
     report: Option<ReportFn>,
 ) -> CrawlResult<usize> {
     log(&format!("Querying BitSearch API for \"{keyword}\"..."));
+    let host_origin = origin(&api_base(engine));
     let outage = Outage::new();
-    let mut result = run(engine, keyword, log, report.clone(), &outage).await;
-    if let Some(api) = result
-        .as_ref()
-        .err()
-        .filter(|err| website::eligible(err))
-        .cloned()
-    {
-        throw_if_cancelled()?;
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(WEBSITE_TIMEOUT_MS);
+    let api_fut = run(engine, keyword, log, report.clone(), &outage);
+    tokio::pin!(api_fut);
 
-        outage.note_error(&api);
+    let early = tokio::select! {
+        res = &mut api_fut => Some(res),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(WEBSITE_HEDGE_DELAY_MS)) => None,
+    };
 
-        let api_errors = outage.seen();
-        log("BitSearch API search unavailable; trying the public website.");
-        let host_origin = origin(&api_base(engine));
-        result = website::search(engine, keyword, log, report, &outage)
-            .await
-            .map_err(|mut err| {
-                if let Some(failing) = both_failed(api_errors, &err) {
-                    STATE
-                        .lock()
-                        .entry(host_origin.clone())
-                        .or_default()
-                        .remember_both_unavailable(OUTAGE_BACKOFF_MS, &failing, now_ms());
-                    err.message = format!("BitSearch unavailable: {failing}.");
+    let result = match early {
+        Some(Ok(saved)) => Ok(saved),
+        Some(Err(api_err)) => {
+            if website::eligible(&api_err) {
+                throw_if_cancelled()?;
+                outage.note_error(&api_err);
+                log("BitSearch API search unavailable; trying the public website.");
+                let remaining = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                website::search(
+                    engine,
+                    keyword,
+                    log,
+                    report,
+                    &outage,
+                    remaining.max(1_500),
+                )
+                .await
+                .map_err(|err| finalize_both_failed(&host_origin, outage.seen(), err))
+            } else {
+                Err(api_err)
+            }
+        }
+        None => {
+            throw_if_cancelled()?;
+            log("BitSearch API slow to respond; starting public website fallback in parallel.");
+            let remaining = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let web_fut = website::search(
+                engine,
+                keyword,
+                log,
+                report,
+                &outage,
+                remaining.max(1_000),
+            );
+            tokio::pin!(web_fut);
+
+            enum First {
+                Api(CrawlResult<usize>),
+                Web(CrawlResult<usize>),
+            }
+
+            match tokio::select! {
+                res = &mut api_fut => First::Api(res),
+                res = &mut web_fut => First::Web(res),
+            } {
+                First::Api(Ok(saved)) | First::Web(Ok(saved)) => Ok(saved),
+                First::Api(Err(api_err)) => {
+                    if website::eligible(&api_err) {
+                        outage.note_error(&api_err);
+                        web_fut
+                            .await
+                            .map_err(|err| finalize_both_failed(&host_origin, outage.seen(), err))
+                    } else {
+                        Err(api_err)
+                    }
                 }
-                err
-            });
-    }
+                First::Web(Err(web_err)) => match api_fut.await {
+                    Ok(saved) => Ok(saved),
+                    Err(api_err) if !website::eligible(&api_err) => Err(api_err),
+                    Err(api_err) => {
+                        outage.note_error(&api_err);
+                        Err(finalize_both_failed(&host_origin, outage.seen(), web_err))
+                    }
+                },
+            }
+        }
+    };
     if let Err(err) = &result {
         log(&format!("BitSearch API search failed: {}", err.message));
     }
@@ -776,7 +861,7 @@ mod response_tests {
         let mut state = State::default();
         let now = 1_700_000_000_000;
         let msg = state.remember_both_unavailable(
-            OUTAGE_BACKOFF_MS,
+            BOTH_UNAVAILABLE_BACKOFF_MS,
             "neither its API nor its website answered in time",
             now,
         );
@@ -784,6 +869,15 @@ mod response_tests {
         let blocked = state.available("", now + 1_000).unwrap_err();
         assert!(blocked.code_is(BOTH_UNAVAILABLE_CODE));
         assert!(!website::eligible(&blocked));
-        assert!(state.available("", now + OUTAGE_BACKOFF_MS + 1).is_ok());
+        assert!(state
+            .available("", now + BOTH_UNAVAILABLE_BACKOFF_MS + 1)
+            .is_ok());
+        state.remember_both_unavailable(
+            BOTH_UNAVAILABLE_BACKOFF_MS,
+            "neither its API nor its website answered in time",
+            now,
+        );
+        state.clear_outage_backoff();
+        assert!(state.available("", now + 1_000).is_ok());
     }
 }

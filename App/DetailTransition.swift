@@ -41,9 +41,9 @@ struct PosterZoom: ViewModifier, Animatable {
     let destination: CGRect
     let reduceMotion: Bool
     // A dismissal during opening reverses progress as dismissal increases.
-    // Once open, only dismissal drives the shorter return handoff.
     var progress: CGFloat
     var dismissal: CGFloat = 0
+    var glassBottom: CGFloat? = nil
     var animatableData: AnimatablePair<CGFloat,CGFloat> {
         get { AnimatablePair(progress,dismissal) }
         set { progress = newValue.first; dismissal = newValue.second }
@@ -62,7 +62,7 @@ struct PosterZoom: ViewModifier, Animatable {
         return x * x * (3 - 2 * x)
     }
 
-    // A critically damped zoom reaches the card before the linear fade clock ends.
+    // Both the crop and the crossfade follow the same critically damped zoom.
     private var position: CGFloat {
         let k: CGFloat = 7.35
         let t = k * progress
@@ -85,65 +85,59 @@ struct PosterZoom: ViewModifier, Animatable {
                                  height:height + (destination.height - height) * crop)
             let radius = (origin.radius + (34 - origin.radius) * p) / scale
             let outline = CardOutline(size:visible,radius:radius)
+            let dy = (source.midY - destination.midY) * (1 - p)
+            let blend = UnitCurve.easeInOut.value(at:Double(p))
             content
-                .opacity(origin.image == nil ? ramp(p,0.28,0.82) : 1)
+                .opacity(origin.image == nil ? blend : 1)
                 .overlay {
-                    if let image = origin.image {
+                    if let image = origin.image, blend < 1 {
                         poster(image,size:CGSize(width:width,height:height),visible:visible)
+                            .opacity(1 - blend)
+                    }
+                }
+                .overlay(alignment:.top) {
+                    // The real cell stays behind the glass. Fade only the part of
+                    // the moving copy above that edge, inside the card's group.
+                    if let glassBottom, p < 0.9 {
+                        let edge = (glassBottom - destination.midY - dy) / scale + destination.height / 2
+                        Color.black
+                            .frame(height:min(destination.height,max(0,edge)))
+                            .opacity(1 - ramp(p,0.15,0.9))
+                            .blendMode(.destinationOut)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
                 .clippedSurface(outline)
                 .shadow(color:.black.opacity(0.44 * ramp(p,0,0.7)),radius:18,y:9)
                 .scaleEffect(scale)
-                .offset(x:(source.midX - destination.midX) * (1 - p),
-                        y:(source.midY - destination.midY) * (1 - p))
+                .offset(x:(source.midX - destination.midX) * (1 - p),y:dy)
         }
     }
 
-    @ViewBuilder private func poster(_ image:Image,size:CGSize,visible:CGSize) -> some View {
+    private func poster(_ image:Image,size:CGSize,visible:CGSize) -> some View {
         let p = position
-        // Fade over the last 330 ms of opening. On return, use the much shorter
-        // handoff tied to the moving card, with no blur on the returning poster.
-        let blend = ramp(progress,0.215,1) * ramp(p,0.635,0.8)
-        if blend < 1 {
-            let lift = ramp(p,0.25,0.69)
-            let reveal = ramp(p,0.39,0.69)
-            let headerHeight = min(destination.height,destination.width * 9 / 16)
-            let headerEnd = headerHeight / destination.height
-            let fadeEnd = 1.11 + (headerEnd - 1.11) * reveal
-            // Keep the poster covering the crop until its lower edge is masked.
-            let bottom = min((destination.height + visible.height) / 2,destination.height * fadeEnd)
-            let shift = min(size.height * 0.338 * lift,(destination.height + visible.height) / 2 - bottom)
-            let fill = max(visible.width / size.width,(visible.height - 2 * shift) / size.height)
-            let softness = ramp(progress,0.285,0.585) * (1 - ramp(dismissal,0,0.2))
-            image.resizable().scaledToFill()
-                .frame(width:size.width,height:size.height)
-                .clipped()
-                .overlay {
-                    // Fade in a fixed, quarter-size blur instead of recalculating
-                    // a different full-resolution filter on every zoom frame.
-                    if softness > 0 {
-                        image.resizable().scaledToFill()
-                            .frame(width:size.width / 4,height:size.height / 4)
-                            .clipped()
-                            .blur(radius:2.75,opaque:true)
-                            .drawingGroup()
-                            .scaleEffect(4)
-                            .opacity(softness)
-                    }
-                }
-                .scaleEffect(max(fill,1 + 0.025 * lift) * 1.005)
-                .offset(y:-shift)
-                .frame(width:destination.width,height:destination.height)
-                .mask {
-                    LinearGradient(colors:[.black,.clear],
-                                   startPoint:UnitPoint(x:0.5,y:max(0,fadeEnd - 0.11)),
-                                   endPoint:UnitPoint(x:0.5,y:fadeEnd))
-                }
-                .opacity(1 - blend)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-        }
+        let lift = ramp(p,0.25,0.69)
+        let reveal = ramp(p,0.39,0.69)
+        let headerHeight = min(destination.height,destination.width * 9 / 16)
+        let headerEnd = headerHeight / destination.height
+        let liftLimit = 1.11 + (headerEnd - 1.11) * reveal
+        // Preserve the original poster lift and scale without a moving fade mask.
+        let bottom = min((destination.height + visible.height) / 2,destination.height * liftLimit)
+        let shift = min(size.height * 0.338 * lift,(destination.height + visible.height) / 2 - bottom)
+        let fill = max(visible.width / size.width,(visible.height - 2 * shift) / size.height)
+        return image.resizable().scaledToFill()
+            .frame(width:size.width,height:size.height)
+            .clipped()
+            .scaleEffect(max(fill,1 + 0.025 * lift) * 1.005)
+            .offset(y:-shift)
+            .frame(width:destination.width,height:destination.height)
+            // Cover the exposed area below the lifted image so the header,
+            // metadata and controls appear together through one opacity.
+            .background(Color.black)
+            .compositingGroup()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
 

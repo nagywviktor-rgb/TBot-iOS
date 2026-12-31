@@ -306,6 +306,9 @@ async fn run_live_search(
     };
 
     let _lifetime = SearchGuard(engine, obj.clone());
+    if params.contains_key("retryOf") && sources_param == "BitSearch API" {
+        super::sources::bitsearch::clear_outage_backoff(engine);
+    }
     if let (Some(obj), Some(previous)) =
         (&obj, params.get("retryOf").and_then(|id| get(engine, id)))
     {
