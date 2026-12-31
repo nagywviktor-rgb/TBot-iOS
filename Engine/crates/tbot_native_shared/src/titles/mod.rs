@@ -3,7 +3,6 @@ use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
 mod clean;
 pub use clean::clean_title_for_poster_lookup;
-mod tv;
 fn re(p: &str) -> std::sync::Arc<regex::Regex> {
     super::cached_regex(&p.replace("\\b", "(?-u:\\b)").replace("\\d", "[0-9]"))
 }
@@ -243,9 +242,5 @@ fn release_queries(v: &Value) -> Result<Value, String> {
     }
 }
 pub fn dispatch(p: &str, a: &[Value]) -> Option<Result<Value, String>> {
-    if p == "cloud-posters.releaseQueries" {
-        Some(release_queries(arg(a, 0)))
-    } else {
-        tv::dispatch(p, a)
-    }
+    (p == "cloud-posters.releaseQueries").then(|| release_queries(arg(a, 0)))
 }

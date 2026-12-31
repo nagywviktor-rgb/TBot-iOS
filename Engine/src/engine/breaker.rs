@@ -6,15 +6,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-tokio::task_local! { static WARM_UP: (); }
-
-pub async fn warm_up<F: std::future::Future>(work: F) -> F::Output {
-    WARM_UP.scope((), work).await
-}
-pub fn warming() -> bool {
-    WARM_UP.try_with(|_| ()).is_ok()
-}
-
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 pub enum Scope {
     Suggestions,
@@ -57,9 +48,6 @@ impl State {
             return None;
         }
         let probe = self.blocked_until.is_some();
-        if probe && warming() {
-            return None;
-        }
         self.probing = probe;
         Some((self.generation, probe))
     }
@@ -96,7 +84,6 @@ impl State {
                 self.blocked_until = None;
                 return;
             }
-            _ if warming() => return,
             _ => {}
         }
         if self

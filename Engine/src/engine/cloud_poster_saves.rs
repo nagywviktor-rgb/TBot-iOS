@@ -394,16 +394,9 @@ impl Cache {
         name: &str,
         art: Artwork,
     ) -> Result<Option<Value>, String> {
-        let Some(key) = artwork_key(&art.metadata) else {
+        let Some(key) = art.validated_key() else {
             return Ok(None);
         };
-        if art.bytes.is_empty()
-            || art.bytes.len() > MAX_IMAGE
-            || !valid_mime(&art.mime)
-            || !valid_path(&art.metadata)
-        {
-            return Ok(None);
-        }
         let name = release_key(name);
         if name.is_empty() {
             return Ok(None);
@@ -415,8 +408,7 @@ impl Cache {
             .unwrap_or(0);
         self.run(move |c|{
             let tx=c.transaction()?;
-            tx.execute("INSERT INTO posters VALUES(?1,?2,?3,?4,?5) ON CONFLICT(key) DO NOTHING",params![key,art.metadata.to_string(),art.bytes.as_ref(),art.mime,hex::encode(Sha256::digest(&art.bytes))])?;
-            let stored:String=tx.query_row("SELECT metadata FROM posters WHERE key=?1",[&key],|r|r.get(0))?;
+            let stored = art.store(&tx, &key)?;
             tx.execute("INSERT INTO named VALUES(?1,?2,?3) ON CONFLICT(name) DO UPDATE SET poster=excluded.poster,at=excluded.at",params![name,key,at])?;
             tx.execute("DELETE FROM named WHERE name NOT IN (SELECT name FROM named ORDER BY at DESC LIMIT 2000)",[])?;
             prune(&tx)?; tx.commit()?;
@@ -490,9 +482,7 @@ pub(crate) async fn remember(
     let Ok(owner) = super::super::subtitles::account(&auth) else {
         return;
     };
-    if cache(&engine).remember(&owner, receipt).await.is_err() {
-        crate::log::log("[Cloud posters] The saved search identity could not be retained locally.");
-    }
+    let _ = cache(&engine).remember(&owner, receipt).await;
 }
 
 pub(crate) async fn save_identity(

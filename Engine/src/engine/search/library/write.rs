@@ -7,7 +7,6 @@ use crate::engine::db::{execute, query_rows};
 use crate::engine::search::titles::clean_title_for_poster_lookup;
 use crate::engine::search::util::{iso_now, js_string, number, truthy_opt, Row};
 use crate::engine::Shared;
-use crate::log::log;
 use crate::re;
 use parking_lot::Mutex;
 use rusqlite::Connection;
@@ -296,7 +295,6 @@ async fn process(engine: &Shared, jobs: Vec<Job>) {
             }
         }
         Err(message) => {
-            log(format!("Failed to save batch of torrents: {message}"));
             for job in live {
                 let _ = job.reply.send(Err(message.clone()));
             }
@@ -395,7 +393,6 @@ fn write_batch(
         Err(error) => {
             let _ = run("ROLLBACK TO SAVEPOINT torrent_batch");
             let _ = run("RELEASE SAVEPOINT torrent_batch");
-            log(format!("Failed to save batch of torrents: {error}"));
             Err(error)
         }
     }
@@ -641,13 +638,7 @@ fn write_row(
     raw: &Row,
     context: Option<&Arc<LiveContext>>,
 ) -> Result<(bool, bool, Vec<Effect>), String> {
-    let aliased = raw;
-    let raw_link = match aliased.get("magnet_link") {
-        None | Some(Value::Null) => String::new(),
-        Some(v) => js_string(Some(v)),
-    }
-    .trim()
-    .to_string();
+    let raw_link = str_of(raw, "magnet_link").trim().to_owned();
     let magnet_link = sanitize_magnet_link(Some(&json!(raw_link)));
     if !raw_link.is_empty() && magnet_link.is_none() {
         let scheme: String = raw_link
@@ -663,10 +654,10 @@ fn write_row(
             raw_link.chars().count()
         ));
     }
-    let raw_size = number(aliased.get("size_bytes"));
+    let raw_size = number(raw.get("size_bytes"));
     let size_bytes = sanitize_size_bytes(raw_size);
     let size_rejected = size_bytes == 0 && raw_size.is_finite() && raw_size > 0.0;
-    let mut torrent = aliased.clone();
+    let mut torrent = raw.clone();
     torrent.insert(
         "magnet_link".into(),
         magnet_link
@@ -680,7 +671,7 @@ fn write_row(
     }
     torrent.insert(
         "release_year".into(),
-        json!(sanitize_release_year(aliased.get("release_year"))),
+        json!(sanitize_release_year(raw.get("release_year"))),
     );
     let link = magnet_link.clone().unwrap_or_default();
     let info_hash = match extract_info_hash_blocking(&link).map_err(|e| e.to_string())? {
@@ -693,67 +684,6 @@ fn write_row(
     let mut effects = Vec::new();
     let mut row_was_insert = false;
     let mut row_counted = false;
-    let mut observed_sources: Vec<String> = Vec::new();
-    if let Some(ctx) = context {
-        if ctx.on_observed.is_some() {
-            let joined = {
-                let s = str_of(&torrent, "source");
-                if s.is_empty() {
-                    if ctx.source.is_empty() {
-                        "Unknown".to_string()
-                    } else {
-                        ctx.source.clone()
-                    }
-                } else {
-                    s
-                }
-            };
-            observed_sources = joined
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if observed_sources.is_empty() {
-                observed_sources = vec![if ctx.source.is_empty() {
-                    "Unknown".into()
-                } else {
-                    ctx.source.clone()
-                }];
-            }
-        }
-    }
-    let mut holding: Option<Row> = None;
-    if let (Some(ctx), Some(hash)) = (context, &info_hash) {
-        if ctx.holding.is_some() {
-            let mut entry = torrent.clone();
-            entry.insert("info_hash".into(), json!(hash));
-            let source = str_of(&torrent, "source");
-            entry.insert(
-                "source".into(),
-                json!(if !source.is_empty() {
-                    source
-                } else if !ctx.source.is_empty() {
-                    ctx.source.clone()
-                } else {
-                    "Unknown".into()
-                }),
-            );
-            entry.insert(
-                "observed_at".into(),
-                json!(if ctx.observed_at.is_empty() {
-                    iso_now()
-                } else {
-                    ctx.observed_at.clone()
-                }),
-            );
-            entry.insert(
-                "source_task_started_at".into(),
-                json!(ctx.source_started_at),
-            );
-            holding = Some(entry);
-        }
-    }
-
     let alist_path = str_of(&torrent, "alist_path");
     let mut existing: Option<Row> = None;
     if !alist_path.is_empty() {
@@ -904,19 +834,13 @@ fn write_row(
             if alt_link.is_empty() || alt_link == str_of(existing, "magnet_link") {
                 return;
             }
-            let result = exec(
+            let _ = exec(
                 connection,
                 "INSERT OR IGNORE INTO torrent_alt_magnets (torrent_id, magnet_link, info_hash, source)
                  SELECT ?, ?, ?, ?
                  WHERE NOT EXISTS (SELECT 1 FROM torrent_alt_magnets WHERE torrent_id = ? AND magnet_link = ?)",
                 &[existing["id"].clone(), json!(alt_link), hash.map(|h| json!(h.to_lowercase())).unwrap_or(Value::Null), json!(source), existing["id"].clone(), json!(alt_link)],
             );
-            if let Err(error) = result {
-                log(format!(
-                    "[DB] Failed to preserve alt magnet for torrent {}: {error}",
-                    js_string(existing.get("id"))
-                ));
-            }
         };
         let incoming_is_pending = super::has_pending_prefix(&link);
         let existing_hash = str_of(&existing, "info_hash");
@@ -1200,51 +1124,67 @@ fn write_row(
         row_counted = true;
     }
 
-    if let (Some(ctx), Some(id)) = (
-        context,
-        final_id
-            .as_ref()
-            .filter(|id| super::super::util::truthy(id)),
-    ) {
-        if ctx.pending.is_some() && info_hash.is_none() && super::has_pending_prefix(&link) {
-            let mut entry = torrent.clone();
-            let source = str_of(&torrent, "source");
-            entry.insert("id".into(), id.clone());
-            entry.insert("magnet_link".into(), json!(stored_link));
-            entry.insert(
-                "source".into(),
-                json!(if !source.is_empty() {
-                    source
-                } else if !ctx.source.is_empty() {
-                    ctx.source.clone()
-                } else {
-                    "Unknown".into()
-                }),
-            );
-            effects.push(Effect::Pending(entry));
-        }
-    }
     if let Some(ctx) = context {
+        // Publish effects only after the row and its batch have succeeded.
+        let fallback: &str = if ctx.source.is_empty() {
+            "Unknown"
+        } else {
+            &ctx.source
+        };
+        let name = str_of(&torrent, "source");
+        let source: &str = if name.is_empty() { fallback } else { &name };
+        let id = final_id.filter(super::super::util::truthy);
+        if let Some(id) = &id {
+            if ctx.pending.is_some() && info_hash.is_none() && super::has_pending_prefix(&link) {
+                let mut entry = torrent.clone();
+                entry.insert("id".into(), id.clone());
+                entry.insert("magnet_link".into(), Value::String(stored_link));
+                entry.insert("source".into(), json!(source));
+                effects.push(Effect::Pending(entry));
+            }
+        }
         if ctx.on_observed.is_some() {
-            for source in &observed_sources {
+            let mut observe = |name: &str| {
                 effects.push(Effect::Observed(
                     torrent.clone(),
                     Observed {
-                        source: source.clone(),
+                        source: name.to_owned(),
                         info_hash: info_hash.clone(),
                         is_new: row_was_insert,
                     },
                 ));
+            };
+            let mut sources = source
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .peekable();
+            if sources.peek().is_none() {
+                observe(fallback);
+            } else {
+                sources.for_each(observe);
             }
         }
-        if let Some(hash) = &info_hash {
+        if let Some(hash) = info_hash {
             effects.push(Effect::Affected(hash.clone()));
-        }
-    }
-    if let Some(mut entry) = holding {
-        if let Some(id) = final_id.filter(super::super::util::truthy) {
-            entry.insert("id".into(), id);
-            effects.push(Effect::Holding(entry));
+            if let Some(id) = id.filter(|_| ctx.holding.is_some()) {
+                torrent.insert("info_hash".into(), Value::String(hash));
+                torrent.insert("source".into(), json!(source));
+                torrent.insert(
+                    "observed_at".into(),
+                    json!(if ctx.observed_at.is_empty() {
+                        iso_now()
+                    } else {
+                        ctx.observed_at.clone()
+                    }),
+                );
+                torrent.insert(
+                    "source_task_started_at".into(),
+                    json!(ctx.source_started_at),
+                );
+                torrent.insert("id".into(), id);
+                effects.push(Effect::Holding(torrent));
+            }
         }
     }
     Ok((row_counted, row_was_insert, effects))

@@ -276,10 +276,6 @@ fn preferred_titles(titles: &[String]) -> String {
     }
     best.map(|(title, _)| title.to_owned()).unwrap_or_default()
 }
-fn preferred(rows: &[Value]) -> String {
-    preferred_titles(&titles(rows))
-}
-
 #[derive(Default)]
 enum TitleAccumulator {
     #[default]
@@ -544,42 +540,6 @@ fn pair_with_titles(first: &Value, next: &Value, title: String, aliases: Value) 
     out.insert("_altMagnets".into(), json!([]));
     Value::Object(out)
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Origin {
-    pub input_id: String,
-    pub alternative_index: Option<usize>,
-}
-impl Origin {
-    pub fn to_json(&self) -> Value {
-        json!({"inputId":self.input_id,"alternativeIndex":self.alternative_index})
-    }
-}
-#[derive(Clone, Debug)]
-pub struct Projection {
-    pub projection_id: String,
-    pub item: Value,
-    pub input_ids: Vec<String>,
-    pub representative_origin: Origin,
-    pub origins: Vec<Origin>,
-    pub identity_keys: Vec<String>,
-}
-impl Projection {
-    pub fn into_json(self) -> Value {
-        let mut value = json!({
-            "projectionId": self.projection_id, "item": null, "inputIds": self.input_ids,
-            "representativeOrigin": self.representative_origin.to_json(),
-            "origins": self.origins.iter().map(Origin::to_json).collect::<Vec<_>>(),
-            "identityKeys": self.identity_keys
-        });
-        value["item"] = self.item;
-        value
-    }
-}
-#[derive(Clone)]
-struct TracedRow {
-    item: Value,
-    origins: Vec<Origin>,
-}
 fn spread(row: Value) -> Result<Value, String> {
     let mut out = Map::new();
     match row {
@@ -601,133 +561,116 @@ fn spread(row: Value) -> Result<Value, String> {
     }
     Ok(Value::Object(out))
 }
-fn expand_traced(row: Value, origin: Option<Origin>) -> Vec<TracedRow> {
-    let origins = origin.clone().into_iter().collect::<Vec<_>>();
-    let Some(alts) = row["_altMagnets"].as_array().filter(|a| !a.is_empty()) else {
-        return vec![TracedRow { item: row, origins }];
-    };
-    let mut primary = TracedRow {
-        item: row.clone(),
-        origins,
-    };
-    primary.item["_altMagnets"] = json!([]);
-    let mut separate = vec![];
-    for (index, alt) in alts.iter().enumerate() {
-        if !truthy(&alt["magnet_link"]) {
-            continue;
-        }
-        let mut c = row.as_object().cloned().unwrap_or_default();
-        if let Some(a) = alt.as_object() {
-            c.extend(a.clone())
-        }
-        set_optional(
-            &mut c,
-            "id",
-            alt.get("id")
-                .filter(|v| !v.is_null())
-                .or_else(|| row.get("id")),
-        );
-        for k in ["title", "source"] {
+pub fn expanded_releases(row: Value) -> impl Iterator<Item = Value> {
+    let mut separate = Vec::new();
+    let mut primary = row;
+    if let Some(alts) = primary
+        .get_mut("_altMagnets")
+        .and_then(Value::as_array_mut)
+        .filter(|alts| !alts.is_empty())
+        .map(std::mem::take)
+    {
+        // Later alternatives inherit the original fields even if an earlier one merges.
+        let row = primary.clone();
+        for alt in &alts {
+            if !truthy(&alt["magnet_link"]) {
+                continue;
+            }
+            let mut c = row.as_object().cloned().unwrap_or_default();
+            if let Some(a) = alt.as_object() {
+                c.extend(a.clone())
+            }
             set_optional(
                 &mut c,
-                k,
-                alt.get(k).filter(|v| truthy(v)).or_else(|| row.get(k)),
+                "id",
+                alt.get("id")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| row.get("id")),
             );
-        }
-        c.insert(
-            "title_aliases".into(),
-            json!(titles(std::slice::from_ref(if truthy(&alt["title"]) {
-                alt
-            } else {
-                &row
-            }))),
-        );
-        for k in ["info_hash", "alist_path"] {
-            c.insert(
-                k.into(),
-                if truthy(&alt[k]) {
-                    alt[k].clone()
-                } else {
-                    json!("")
-                },
-            );
-        }
-        c.insert("_altMagnets".into(), json!([]));
-        c.insert(
-            "_resolveAlt".into(),
-            json!(alt["id"].is_null() || alt["id"] == row["id"]),
-        );
-        let mut candidate = Value::Object(c);
-        let origins = origin
-            .as_ref()
-            .map(|o| Origin {
-                input_id: o.input_id.clone(),
-                alternative_index: Some(index),
-            })
-            .into_iter()
-            .collect::<Vec<_>>();
-        if same(&primary.item, &candidate) {
-            primary.item = pair(&primary.item, &candidate);
-            primary.origins.extend(origins)
-        } else {
-            if !truthy(&alt["resource_meta"]) && truthy(&candidate["resource_meta"]) {
-                let mut m = activity::metadata(&candidate["resource_meta"]);
-                m.shift_remove("activity");
-                if m.is_empty() {
-                    candidate
-                        .as_object_mut()
-                        .unwrap()
-                        .shift_remove("resource_meta");
-                } else {
-                    candidate["resource_meta"] =
-                        json!(super::super::js_json_stringify(&Value::Object(m)))
-                }
+            for k in ["title", "source"] {
+                set_optional(
+                    &mut c,
+                    k,
+                    alt.get(k).filter(|v| truthy(v)).or_else(|| row.get(k)),
+                );
             }
-            separate.push(TracedRow {
-                item: candidate,
-                origins,
-            })
+            c.insert(
+                "title_aliases".into(),
+                json!(titles(std::slice::from_ref(if truthy(&alt["title"]) {
+                    alt
+                } else {
+                    &row
+                }))),
+            );
+            for k in ["info_hash", "alist_path"] {
+                c.insert(
+                    k.into(),
+                    if truthy(&alt[k]) {
+                        alt[k].clone()
+                    } else {
+                        json!("")
+                    },
+                );
+            }
+            c.insert("_altMagnets".into(), json!([]));
+            c.insert(
+                "_resolveAlt".into(),
+                json!(alt["id"].is_null() || alt["id"] == row["id"]),
+            );
+            let mut candidate = Value::Object(c);
+            if same(&primary, &candidate) {
+                primary = pair(&primary, &candidate);
+            } else {
+                if !truthy(&alt["resource_meta"]) && truthy(&candidate["resource_meta"]) {
+                    let mut m = activity::metadata(&candidate["resource_meta"]);
+                    m.shift_remove("activity");
+                    if m.is_empty() {
+                        candidate
+                            .as_object_mut()
+                            .unwrap()
+                            .shift_remove("resource_meta");
+                    } else {
+                        candidate["resource_meta"] =
+                            json!(super::super::js_json_stringify(&Value::Object(m)))
+                    }
+                }
+                separate.push(candidate)
+            }
         }
     }
-    let mut out = vec![primary];
-    out.extend(separate);
-    out
+    std::iter::once(primary).chain(separate)
 }
 struct MergeGroup {
-    row: TracedRow,
+    row: Value,
     keys: Vec<String>,
     titles: TitleAccumulator,
     materialize_titles: bool,
 }
 impl MergeGroup {
-    fn merge_row(&mut self, next: TracedRow) {
-        self.titles.merge_row(&next.item);
-        self.row.item = pair_with_titles(
-            &self.row.item,
-            &next.item,
-            self.titles.preferred().to_owned(),
-            Value::Null,
-        );
-        self.row.origins.extend(next.origins);
-        self.materialize_titles = true;
+    fn merge_row(&mut self, next: Value) {
+        self.titles.merge_row(&next);
+        self.combine(&next);
     }
     fn merge_group(&mut self, next: Self) {
         self.titles.merge_group(&next.titles);
-        self.row.item = pair_with_titles(
-            &self.row.item,
-            &next.row.item,
+        self.combine(&next.row);
+        self.keys.extend(next.keys);
+    }
+    fn combine(&mut self, next: &Value) {
+        self.row = pair_with_titles(
+            &self.row,
+            next,
             self.titles.preferred().to_owned(),
             Value::Null,
         );
-        self.row.origins.extend(next.row.origins);
-        self.keys.extend(next.keys);
         self.materialize_titles = true;
     }
-    fn finish(mut self) -> (TracedRow, Vec<String>) {
+    fn finish(mut self) -> Value {
         if self.materialize_titles {
-            self.row.item["title_aliases"] = json!(self.titles.finish());
+            self.row["title_aliases"] = json!(self.titles.finish());
         }
-        (self.row, self.keys)
+        crate::canonicalize_json_numbers(&mut self.row);
+        self.row
     }
 }
 
@@ -749,40 +692,30 @@ impl ReleaseMerger {
     }
 
     pub fn append(&mut self, rows: Vec<Value>) -> Result<(), String> {
-        self.ingest(rows.into_iter(), None, false)
+        self.ingest(rows, false)
     }
 
     pub fn finish(self) -> Vec<Value> {
         self.groups
             .into_iter()
             .flatten()
-            .map(|g| {
-                let mut item = g.finish().0.item;
-                // Match the public dispatch boundary, including integer JSON types.
-                crate::canonicalize_json_numbers(&mut item);
-                item
-            })
+            .map(MergeGroup::finish)
             .collect()
     }
 
     fn ingest(
         &mut self,
-        rows: impl Iterator<Item = Value>,
-        input_ids: Option<&[String]>,
+        rows: impl IntoIterator<Item = Value>,
         mutate: bool,
     ) -> Result<(), String> {
         let groups = &mut self.groups;
         let key_groups = &mut self.key_groups;
-        for (index, row) in rows.enumerate() {
+        for row in rows {
             if !truthy(&row) {
                 continue;
             }
-            let origin = input_ids.map(|ids| Origin {
-                input_id: ids[index].clone(),
-                alternative_index: None,
-            });
-            for mut candidate in expand_traced(row, origin) {
-                let ks = all_keys(&candidate.item);
+            for mut candidate in expanded_releases(row) {
+                let ks = all_keys(&candidate);
                 let mut matches = Vec::new();
                 let mut matched_groups = std::collections::HashSet::new();
 
@@ -811,9 +744,9 @@ impl ReleaseMerger {
                     }
                     groups[i] = Some(merged);
                 } else {
-                    let titles = TitleAccumulator::from_row(&candidate.item);
+                    let titles = TitleAccumulator::from_row(&candidate);
                     if mutate {
-                        if candidate.item.is_array() {
+                        if candidate.is_array() {
                             groups.push(Some(MergeGroup {
                                 row: candidate,
                                 keys: ks,
@@ -822,18 +755,18 @@ impl ReleaseMerger {
                             }));
                             continue;
                         }
-                        if !candidate.item.is_object() {
+                        if !candidate.is_object() {
                             return Err(
                                 "Cannot assign release fields to a primitive in mutate mode."
                                     .into(),
                             );
                         }
                     } else {
-                        candidate.item = spread(candidate.item)?;
+                        candidate = spread(candidate)?;
                     }
 
-                    candidate.item["title_aliases"] = Value::Null;
-                    candidate.item["title"] = json!(titles.preferred());
+                    candidate["title_aliases"] = Value::Null;
+                    candidate["title"] = json!(titles.preferred());
                     let i = groups.len();
                     for key in &ks {
                         key_groups.insert(key.clone(), i);
@@ -851,77 +784,13 @@ impl ReleaseMerger {
     }
 }
 
-fn merge_core(
-    rows: impl Iterator<Item = Value>,
-    input_ids: Option<&[String]>,
+pub(crate) fn merge(
+    rows: impl IntoIterator<Item = Value>,
     mutate: bool,
-) -> Result<Vec<(TracedRow, Vec<String>)>, String> {
+) -> Result<Vec<Value>, String> {
     let mut merger = ReleaseMerger::default();
-    merger.ingest(rows, input_ids, mutate)?;
-    Ok(merger
-        .groups
-        .into_iter()
-        .flatten()
-        .map(MergeGroup::finish)
-        .collect())
-}
-
-pub fn expanded_releases(row: Value) -> impl Iterator<Item = Value> {
-    expand_traced(row, None).into_iter().map(|r| r.item)
-}
-fn expand(row: &Value) -> Vec<Value> {
-    expanded_releases(row.clone()).collect()
-}
-pub(crate) fn merge(rows: &[Value], mutate: bool) -> Result<Value, String> {
-    Ok(Value::Array(
-        merge_core(rows.iter().cloned(), None, mutate)?
-            .into_iter()
-            .map(|g| g.0.item)
-            .collect(),
-    ))
-}
-pub fn merge_traced(rows: &[Value], input_ids: &[String]) -> Result<Vec<Projection>, String> {
-    if rows.len() != input_ids.len() {
-        return Err("inputIds must match items.".into());
-    }
-    if rows.iter().any(|r| !r.is_object()) {
-        return Err("Projection items must be objects.".into());
-    }
-    merge_traced_rows(rows.iter().cloned(), input_ids)
-}
-pub(crate) fn merge_traced_rows(
-    rows: impl ExactSizeIterator<Item = Value>,
-    input_ids: &[String],
-) -> Result<Vec<Projection>, String> {
-    if rows.len() != input_ids.len() {
-        return Err("inputIds must match items.".into());
-    }
-    merge_core(rows, Some(input_ids), false)?
-        .into_iter()
-        .enumerate()
-        .map(|(i, (row, keys))| {
-            let representative_origin = row
-                .origins
-                .first()
-                .cloned()
-                .ok_or("Missing projection origin")?;
-            let mut ids = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for o in &row.origins {
-                if seen.insert(o.input_id.as_str()) {
-                    ids.push(o.input_id.clone())
-                }
-            }
-            Ok(Projection {
-                projection_id: format!("projection-{i}"),
-                item: row.item,
-                input_ids: ids,
-                representative_origin,
-                origins: row.origins,
-                identity_keys: keys,
-            })
-        })
-        .collect()
+    merger.ingest(rows, mutate)?;
+    Ok(merger.finish())
 }
 
 pub fn dispatch(path: &str, a: &[Value]) -> Option<Result<Value, String>> {
@@ -929,19 +798,16 @@ pub fn dispatch(path: &str, a: &[Value]) -> Option<Result<Value, String>> {
     Some(Ok(match k {
         "normalizeBtih" => json!(normalize(arg(a, 0))),
         "torrentKeys" => json!(keys(arg(a, 0))),
-        "keyOf" => json!(key(arg(a, 0))),
-        "keysOf" => json!(all_keys(arg(a, 0))),
         "sameRelease" => json!(same(arg(a, 0), arg(a, 1))),
         "titlesOf" => json!(titles(a)),
-        "preferredTitle" => json!(preferred(a)),
-        "mergeSources" => json!(sources(a)),
-        "mergePair" => pair(arg(a, 0), arg(a, 1)),
-        "expandAlternatives" => json!(expand(arg(a, 0))),
         "mergeRows" => {
-            return Some(merge(
-                arg(a, 0).as_array().map(Vec::as_slice).unwrap_or(&[]),
-                truthy(arg(a, 1)),
-            ))
+            return Some(
+                merge(
+                    arg(a, 0).as_array().into_iter().flatten().cloned(),
+                    truthy(arg(a, 1)),
+                )
+                .map(Value::Array),
+            )
         }
         _ => return None,
     }))

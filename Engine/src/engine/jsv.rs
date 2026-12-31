@@ -1,13 +1,10 @@
 use serde_json::Value;
 
+use crate::engine::native_shared;
+pub use crate::engine::native_shared::{js_trim as trim, number_string as number_text};
+
 pub fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0 && !f.is_nan()).unwrap_or(false),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(_) => true,
-    }
+    value.is_some_and(native_shared::truthy)
 }
 
 pub fn or<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
@@ -29,25 +26,7 @@ pub fn nullish<'a>(values: &[Option<&'a Value>]) -> Option<&'a Value> {
 }
 
 pub fn string(value: Option<&Value>) -> String {
-    match value {
-        None => "undefined".into(),
-        Some(Value::Null) => "null".into(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Number(n)) => number_text(n.as_f64().unwrap_or(f64::NAN)),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| {
-                if item.is_null() {
-                    String::new()
-                } else {
-                    string(Some(item))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        Some(Value::Object(_)) => "[object Object]".into(),
-    }
+    value.map_or_else(|| "undefined".into(), native_shared::js_string)
 }
 
 pub fn string_or(values: &[Option<&Value>]) -> String {
@@ -55,55 +34,6 @@ pub fn string_or(values: &[Option<&Value>]) -> String {
         Some(value) if truthy(Some(value)) => string(Some(value)),
         _ => String::new(),
     }
-}
-
-pub fn number_text(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".into();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 {
-            "Infinity".into()
-        } else {
-            "-Infinity".into()
-        };
-    }
-    if value == 0.0 {
-        return "0".into();
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let k = digits.len() as i32;
-    let n = exponent.parse::<i32>().unwrap_or(0) + 1;
-    let text = if k <= n && n <= 21 {
-        format!("{digits}{}", "0".repeat((n - k) as usize))
-    } else if 0 < n && n <= 21 {
-        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
-    } else if -6 < n && n <= 0 {
-        format!("0.{}{digits}", "0".repeat(-n as usize))
-    } else {
-        let power = if n > 0 {
-            format!("+{}", n - 1)
-        } else {
-            (n - 1).to_string()
-        };
-        match digits.split_at(1) {
-            (first, "") => format!("{first}e{power}"),
-            (first, rest) => format!("{first}.{rest}e{power}"),
-        }
-    };
-    format!("{sign}{text}")
-}
-
-fn is_js_space(c: char) -> bool {
-    crate::engine::native_shared::js_whitespace(c)
-}
-
-pub fn trim(text: &str) -> &str {
-    text.trim_matches(is_js_space)
 }
 
 pub fn number(value: Option<&Value>) -> f64 {
@@ -176,7 +106,7 @@ pub fn num(value: f64) -> Value {
     if !value.is_finite() {
         return Value::Null;
     }
-    if value == value.trunc() && value.abs() <= 9_007_199_254_740_991.0 {
+    if is_safe_integer(value) {
         return Value::from(value as i64);
     }
     serde_json::Number::from_f64(value)
@@ -199,4 +129,29 @@ pub fn slice16(text: &str, n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+#[test]
+fn cloud_ids_and_search_string_conventions_are_distinct() {
+    use crate::engine::{cloud::jsv as cloud, search::util};
+    use serde_json::json;
+    let id = json!(u64::MAX);
+    let row = json!([id, null, [false, {}, "片"], 0.0000001]);
+    assert_eq!(
+        cloud::string(Some(&row)),
+        "18446744073709551615,,false,[object Object],片,1e-7"
+    );
+    assert_eq!(
+        string(Some(&row)),
+        "18446744073709552000,,false,[object Object],片,1e-7"
+    );
+    assert_eq!(
+        util::js_string(Some(&row)),
+        "18446744073709551616,,false,[object Object],片,0.0000001"
+    );
+    assert_eq!(string(None), "undefined");
+    assert_eq!(util::js_string(None), "");
+    assert_eq!(cloud::string_or_empty(Some(&Value::Null)), "");
+    assert_eq!(number_text(1e-6), "0.000001");
+    assert_eq!(number_text(1e21), "1e+21");
 }

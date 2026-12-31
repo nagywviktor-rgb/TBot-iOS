@@ -75,8 +75,6 @@ pub fn merge(first: &Value, next: &Value) -> Value {
 pub fn dispatch(path: &str, a: &[Value]) -> Option<Result<Value, String>> {
     let k = path.strip_prefix("result-activity.")?;
     Some(Ok(match k {
-        "count" => count(arg(a, 0)),
-        "sourceObservation" => observation(arg(a, 0)),
         "mergeMeta" => merge(arg(a, 0), arg(a, 1)),
         "sourceMeta" => {
             let s = count(arg(a, 1));

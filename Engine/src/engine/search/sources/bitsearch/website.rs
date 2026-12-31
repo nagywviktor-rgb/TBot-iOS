@@ -133,7 +133,7 @@ pub(super) async fn search(
             let page = outage
                 .limit(http::logged(
                     engine,
-                    Some(SOURCE),
+                    SOURCE,
                     &logged_url,
                     "GET",
                     false,

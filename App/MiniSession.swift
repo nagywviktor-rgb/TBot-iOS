@@ -165,8 +165,9 @@ private actor MiniVault {
     }
 
     static func enable(user:String,password:String) async throws {
-        let account = MiniAccount(user:user.trimmingCharacters(in:.whitespacesAndNewlines),password:password)
-        guard account.valid else { throw Failure("Enter a valid username and password.") }
+        guard let account = MiniAccount.validated(user:user,password:password) else {
+            throw Failure("Enter a valid username and password.")
+        }
         await stopRenewal()
         try Task.checkCancellation()
         try await connect(account,replacing:true)
@@ -237,41 +238,13 @@ private actor MiniVault {
 
 struct MiniSetup: View {
     let saved: () -> Void
-    @Environment(\.dismiss) private var dismiss
     @State private var user = ""
     @State private var password = ""
-    @State private var error = ""
-    @State private var busy = false
-    @State private var task: Task<Void,Never>?
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    TextField("Username or email",text:$user).textContentType(.username)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("Password",text:$password).textContentType(.password)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                } footer: {
-                    Text("Use your current Mini4K account. TBot saves these details in Keychain on this iPhone and uses them when a search needs a new session. You may still need to verify in the browser.")
-                }
-                if !error.isEmpty { Text(error).foregroundStyle(.secondary) }
-                Button("Enable Automatic Sign-In") {
-                    busy = true
-                    task = Task {
-                        defer { busy = false }
-                        do {
-                            try await MiniSession.enable(user:user.trimmingCharacters(in:.whitespacesAndNewlines),password:password)
-                            guard !Task.isCancelled else { return }
-                            saved()
-                            dismiss()
-                        } catch { self.error = error.localizedDescription }
-                    }
-                }.disabled(busy || user.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || password.isEmpty)
-                if busy { ProgressView("Checking Mini4K…") }
-            }
-            .navigationTitle("Automatic Sign-In").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement:.cancellationAction) { Close() } }
-            .onDisappear { task?.cancel(); password = "" }
+            MiniAccountForm(user:$user,password:$password,didSave:saved)
+                .toolbar { ToolbarItem(placement:.cancellationAction) { Close() } }
+                .onDisappear { password = "" }
         }
     }
 }

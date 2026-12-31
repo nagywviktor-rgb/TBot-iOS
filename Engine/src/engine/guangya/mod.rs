@@ -10,8 +10,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use routes::routes;
-
 pub const ACCOUNT_ORIGIN: &str = "https://account.guangyapan.com";
 pub const API_ORIGIN: &str = "https://api.guangyapan.com";
 pub const DOWNLOADS_FOLDER: &str = "\u{6765}\u{81ea}\u{ff1a}\u{4e91}\u{6dfb}\u{52a0}";
@@ -314,7 +312,7 @@ impl Bound<'_> {
             .ok_or_else(|| Fail::new(503, "TBot is closing."))?;
         let client = engine
             .net
-            .client_no_redirects(&parsed, None)
+            .client_no_redirects(&parsed)
             .await
             .map_err(|e| Fail::new(503, e))?;
         Ok((client, parsed))

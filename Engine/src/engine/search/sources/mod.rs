@@ -1,6 +1,5 @@
 pub mod alist;
 pub mod bitsearch;
-pub mod browser;
 pub mod bt4g;
 pub mod indexers;
 pub mod knaben;

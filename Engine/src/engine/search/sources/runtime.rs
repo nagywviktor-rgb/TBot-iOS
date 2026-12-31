@@ -1,14 +1,13 @@
-use crate::engine::net::Route;
 use crate::engine::search::http::{self, Req, Resp};
 use crate::engine::search::task::{guarded, throw_if_cancelled, CrawlError, CrawlResult, Signal};
 use crate::engine::search::util::{
-    js_string, json_num, now_ms, number_or_zero, sha1_hex, squash, str_or_empty, to_fixed,
-    truthy_opt, Row,
+    iso, js_string, json_num, now_ms, number_or_zero, parse_date, sha1_hex, squash, str_or_empty,
+    to_fixed, truthy_opt, Row,
 };
 use crate::engine::search::ReportFn;
 use crate::engine::shared;
 use crate::engine::Shared;
-use futures::future::{BoxFuture, FutureExt, Shared as SharedFuture};
+use futures::future::{BoxFuture, FutureExt};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
@@ -17,6 +16,25 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(super) fn attach_activity(row: &mut Row, source: &str, seeds: Value, peers: Value) {
+    if let Ok(meta @ Value::String(_)) =
+        shared::call_blocking("result-activity.sourceMeta", json!([source, seeds, peers]))
+    {
+        row.insert("resource_meta".into(), meta);
+    }
+}
+
+pub(super) fn publication_date(value: Option<&Value>) -> Option<String> {
+    let ms = match value? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => parse_date(s),
+        _ => None,
+    }?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .filter(|d| d.timestamp() > 0)
+        .map(|_| iso(ms))
+}
 
 pub fn watch_credentials(engine: &Shared, id: &'static str, reset: fn(&Shared)) {
     let weak = Arc::downgrade(engine);
@@ -92,38 +110,24 @@ impl RequestBudget {
 pub struct AdapterOpts {
     pub budget: Arc<RequestBudget>,
     pub requested_year: Option<String>,
-    pub request: Option<Transport>,
-    pub cache: Option<bool>,
     pub signal: Option<Signal>,
     pub filter: Option<RowFilter>,
     pub on_rows: Option<OnRows>,
     pub report: Option<ReportFn>,
-    pub defer_details: bool,
     pub identity: Option<Value>,
     pub category: String,
-    pub bases: Option<Vec<String>>,
-    pub title: Option<String>,
 }
 
 impl AdapterOpts {
-    pub fn caching(&self) -> bool {
-        self.cache != Some(false) && (self.request.is_none() || self.cache == Some(true))
-    }
-    pub fn catalog_caching(&self) -> bool {
-        self.cache == Some(true) || self.request.is_none()
-    }
-    pub fn transport(&self, engine: &Shared, source: &str) -> Transport {
-        let send = self
-            .request
-            .clone()
-            .unwrap_or_else(|| default_transport(engine.clone(), source.to_string()));
+    pub fn transport(&self, engine: &Shared, source: &'static str) -> Transport {
+        let engine = engine.clone();
         let budget = self.budget.clone();
         Arc::new(move |req, signal| {
-            let (send, budget) = (send.clone(), budget.clone());
+            let (engine, budget) = (engine.clone(), budget.clone());
             async move {
                 budget
                     .run(async move {
-                        let response = send(req, signal).await?;
+                        let response = request(&engine, source, req, signal.as_ref()).await?;
                         if matches!(response.status, 401 | 403 | 429)
                             || response.status == 503 && response.header("retry-after").is_some()
                         {
@@ -226,32 +230,6 @@ fn host_gate(host: &str) -> Arc<Semaphore> {
         .clone()
 }
 
-fn backup_after(
-    source: &str,
-    method: &reqwest::Method,
-    route: Option<Route>,
-    path: &str,
-) -> Option<(std::time::Duration, Option<Route>)> {
-    match source {
-        "Torrentela" if method == reqwest::Method::GET => {
-            Some((std::time::Duration::from_secs(5), None))
-        }
-
-        "WatchSoMuch"
-            if method == reqwest::Method::GET
-                && route == Some(Route::Direct)
-                && path == "/Movies/ajTVTorrents.aspx" =>
-        {
-            Some((std::time::Duration::from_secs(2), Some(Route::Proxy)))
-        }
-        _ => None,
-    }
-}
-
-fn retries_dropped_handshakes(source: &str) -> bool {
-    source == "Torrentela"
-}
-
 fn deadline_ms(timeout_ms: u64) -> u64 {
     if timeout_ms == 0 {
         10_000
@@ -263,23 +241,11 @@ fn deadline_ms(timeout_ms: u64) -> u64 {
 pub async fn request(
     engine: &Shared,
     source: &str,
-    req: Req,
-    signal: Option<&Signal>,
-) -> CrawlResult<Resp> {
-    request_with(engine, source, req, signal, false).await
-}
-
-pub async fn request_with(
-    engine: &Shared,
-    source: &str,
     mut req: Req,
     signal: Option<&Signal>,
-    no_redirects: bool,
 ) -> CrawlResult<Resp> {
     throw_if_cancelled()?;
-    let full = req.full_url();
-    let parsed = url::Url::parse(&full)
-        .map_err(|_| CrawlError::new(format!("Invalid URL: {full}")).code("ERR_INVALID_URL"))?;
+    let parsed = req.parsed_url()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(CrawlError::new("Source request must use HTTP or HTTPS"));
     }
@@ -307,45 +273,15 @@ pub async fn request_with(
     }
 
     req.timeout_ms = timeout + 5_000;
-    let hedge = backup_after(
-        source,
-        &req.method,
-        http::requested_route(engine, &req),
-        parsed.path(),
-    );
+    let torrentela = source == "Torrentela";
+    let hedge = torrentela && req.method == reqwest::Method::GET;
     let validate_tv_listing = source == "WatchSoMuch"
         && req.method == reqwest::Method::GET
         && parsed.path() == "/Movies/ajTVTorrents.aspx";
     let copy = |_: std::time::Duration, backup: bool| {
-        let (mut req, parsed) = (req.clone(), &parsed);
-        if let Some((_, Some(route))) = hedge.filter(|_| backup) {
-            req.route = Some(route);
-        }
+        let (req, parsed) = (req.clone(), &parsed);
         async move {
-            let response = if !no_redirects {
-                http::send_copy(engine, Some(source), req, signal, backup).await?
-            } else {
-                let client = engine
-                    .net
-                    .source_client_no_redirects(
-                        parsed,
-                        source,
-                        http::requested_route(engine, &req),
-                        backup,
-                    )
-                    .await
-                    .map_err(CrawlError::new)?;
-                let method = req.method.clone();
-                http::logged(
-                    engine,
-                    Some(source),
-                    parsed,
-                    method.as_str(),
-                    backup,
-                    http::send_with(&client, req, parsed.clone(), signal),
-                )
-                .await?
-            };
+            let response = http::send_parsed(engine, source, req, parsed, signal, backup).await?;
 
             if validate_tv_listing && (200..300).contains(&response.status) {
                 return blocking(move || {
@@ -368,14 +304,14 @@ pub async fn request_with(
 
     let deadline = std::time::Duration::from_millis(timeout);
     let send = |deadline| async move {
-        match hedge {
-            Some((after, None)) => http::hedged(after, deadline, copy).await,
-            Some((after, Some(_))) => http::hedged_on_another_route(after, deadline, copy).await,
-            None => copy(std::time::Duration::ZERO, false).await,
+        if hedge {
+            http::hedged(std::time::Duration::from_secs(5), deadline, copy).await
+        } else {
+            copy(deadline, false).await
         }
     };
     let work = async {
-        if retries_dropped_handshakes(source) {
+        if torrentela {
             http::retry_dropped_handshake(deadline, signal, send).await
         } else {
             send(deadline).await
@@ -392,132 +328,6 @@ pub async fn request_with(
             .code("ETIMEDOUT"))
         }
     }
-}
-
-pub fn default_transport(engine: Shared, source: String) -> Transport {
-    Arc::new(move |req, signal| {
-        let engine = engine.clone();
-        let source = source.clone();
-        async move { request(&engine, &source, req, signal.as_ref()).await }.boxed()
-    })
-}
-
-pub async fn race2<T>(
-    a: Option<&Signal>,
-    b: Option<&Signal>,
-    work: impl Future<Output = CrawlResult<T>>,
-) -> CrawlResult<T> {
-    match (a, b) {
-        (Some(a), Some(b)) => {
-            a.throw_if_aborted()?;
-            b.throw_if_aborted()?;
-            tokio::select! {
-                biased;
-                _ = a.cancelled() => Err(a.reason()),
-                _ = b.cancelled() => Err(b.reason()),
-                result = work => result,
-            }
-        }
-        (Some(s), None) | (None, Some(s)) => s.race(work).await,
-        (None, None) => work.await,
-    }
-}
-
-type Pending = SharedFuture<BoxFuture<'static, CrawlResult<Resp>>>;
-
-struct SharedCall {
-    future: Pending,
-}
-
-type SessionCalls = Mutex<HashMap<String, (u64, std::sync::Weak<SharedCall>)>>;
-
-struct SessionCleanup {
-    pending: std::sync::Weak<SessionCalls>,
-    key: String,
-    id: u64,
-}
-
-impl Drop for SessionCleanup {
-    fn drop(&mut self) {
-        if let Some(map) = self.pending.upgrade() {
-            let mut map = map.lock();
-            if map
-                .get(&self.key)
-                .is_some_and(|(stored, _)| *stored == self.id)
-            {
-                map.remove(&self.key);
-            }
-        }
-    }
-}
-
-pub fn create_request_session(transport: Transport, signal: Option<Signal>) -> Transport {
-    let pending: Arc<SessionCalls> = Arc::new(Mutex::new(HashMap::new()));
-    let ids = Arc::new(AtomicU64::new(0));
-    Arc::new(move |req: Req, call_signal: Option<Signal>| {
-        if let Some(signal) = &signal {
-            if let Err(error) = signal.throw_if_aborted() {
-                return async move { Err(error) }.boxed();
-            }
-        }
-        if let Some(call_signal) = &call_signal {
-            if let Err(error) = call_signal.throw_if_aborted() {
-                return async move { Err(error) }.boxed();
-            }
-        }
-
-        let key = format!(
-            "{:?}",
-            (
-                req.full_url(),
-                req.method.as_str(),
-                &req.body,
-                &req.headers,
-                req.accept_any_status,
-                req.parse_json,
-                req.timeout_ms,
-                req.max_bytes,
-                req.route
-            )
-        );
-        let shared = {
-            let mut map = pending.lock();
-            if let Some(existing) = map.get(&key).and_then(|(_, weak)| weak.upgrade()) {
-                existing
-            } else {
-                let id = ids.fetch_add(1, Ordering::Relaxed);
-                let session_signal = signal.clone();
-                let inner = transport.clone();
-                let cleanup = SessionCleanup {
-                    pending: Arc::downgrade(&pending),
-                    key: key.clone(),
-                    id,
-                };
-
-                let future: Pending = async move {
-                    let _cleanup = cleanup;
-                    race2(
-                        session_signal.as_ref(),
-                        None,
-                        inner(req, session_signal.clone()),
-                    )
-                    .await
-                }
-                .boxed()
-                .shared();
-                let entry = Arc::new(SharedCall { future });
-                map.insert(key, (id, Arc::downgrade(&entry)));
-                entry
-            }
-        };
-        async move {
-            let call = shared.future.clone();
-            let result = race2(call_signal.as_ref(), None, call).await;
-            drop(shared);
-            result
-        }
-        .boxed()
-    })
 }
 
 pub async fn map_limit<I, T, F, Fut>(items: Vec<I>, limit: usize, f: F) -> CrawlResult<Vec<T>>
@@ -597,14 +407,13 @@ fn pending_reference(name: &str, magnet: &str) -> bool {
     }
 }
 
-pub async fn normalize_row(row: &Row, source: Option<&str>) -> Option<Row> {
+pub async fn normalize_row(row: &Row, source: &str) -> Option<Row> {
     let resource = shared::call(
         "resource-type.describe",
         json!([Value::Object(row.clone())]),
     )
     .await
     .ok()?;
-    let explicit = source.filter(|s| !s.is_empty()).map(str::to_string);
     let size_value = first_truthy(row, &["size_bytes", "size", "size_text"]);
     if resource.get("kind").and_then(Value::as_str) == Some("cloud") {
         let title = squash(&str_or_empty(first_truthy(row, &["title", "name"])));
@@ -624,7 +433,7 @@ pub async fn normalize_row(row: &Row, source: Option<&str>) -> Option<Row> {
         meta.insert("kind".into(), json!("cloud"));
         let mut out = row.clone();
         out.insert("title".into(), json!(title));
-        set_source(&mut out, explicit.as_deref(), row);
+        out.insert("source".into(), json!(source));
 
         out.insert("magnet_link".into(), json!(url));
         out.insert("info_hash".into(), json!(sha1_hex(&format!("cloud:{url}"))));
@@ -638,10 +447,7 @@ pub async fn normalize_row(row: &Row, source: Option<&str>) -> Option<Row> {
         return Some(out);
     }
     let magnet = str_or_empty(first_truthy(row, &["magnet_link", "magnet"]));
-    let name = explicit
-        .clone()
-        .unwrap_or_else(|| str_or_empty(row.get("source")));
-    let pending = pending_reference(&name, &magnet);
+    let pending = pending_reference(source, &magnet);
 
     let direct = magnet
         .get(..7)
@@ -682,7 +488,7 @@ pub async fn normalize_row(row: &Row, source: Option<&str>) -> Option<Row> {
     let mut out = row.clone();
     out.insert("title".into(), json!(title));
     out.insert("info_hash".into(), json!(hash));
-    set_source(&mut out, explicit.as_deref(), row);
+    out.insert("source".into(), json!(source));
     out.insert("magnet_link".into(), json!(link));
     out.insert("size_bytes".into(), json_num(size));
     let size_text = match row.get("size_text") {
@@ -720,67 +526,38 @@ pub fn is_tv_title(title: &str) -> bool {
         .is_match(title)
 }
 
-fn set_source(out: &mut Row, explicit: Option<&str>, row: &Row) {
-    match explicit {
-        Some(s) => {
-            out.insert("source".into(), json!(s));
-        }
-        None => {
-            if let Some(v) = row.get("source") {
-                out.insert("source".into(), v.clone());
-            }
-        }
-    }
-}
-
+// Callers have already normalized each row and validated its hash. Preserve
+// first-seen order, merging activity and missing sizes across result pages.
 pub async fn dedupe_rows(rows: Vec<Row>) -> Vec<Row> {
-    let mut found: Vec<Row> = Vec::new();
-    let mut index: HashMap<String, usize> = HashMap::new();
-    for raw in rows {
-        let Some(row) = normalize_row(&raw, None).await else {
+    let mut found = indexmap::IndexMap::<String, Row>::new();
+    for row in rows {
+        let hash = js_string(row.get("info_hash"));
+        let Some(old) = found.get_mut(&hash) else {
+            found.insert(hash, row);
             continue;
         };
-        let hash = js_string(row.get("info_hash"));
-        match index.get(&hash) {
-            Some(&at) => {
-                let old = found[at].clone();
-                let mut merged = old.clone();
-                let pick = |key: &str| -> Value {
-                    match old.get(key) {
-                        Some(v) if truthy_opt(Some(v)) => v.clone(),
-                        _ => row.get(key).cloned().unwrap_or(Value::Null),
-                    }
-                };
-                merged.insert("size_bytes".into(), pick("size_bytes"));
-                merged.insert("size_text".into(), pick("size_text"));
-                let meta = shared::call(
-                    "result-activity.mergeMeta",
-                    json!([
-                        old.get("resource_meta").cloned().unwrap_or(Value::Null),
-                        row.get("resource_meta").cloned().unwrap_or(Value::Null)
-                    ]),
-                )
-                .await
-                .unwrap_or(Value::Null);
-                if meta.is_null() {
-                    merged.remove("resource_meta");
-                } else {
-                    merged.insert("resource_meta".into(), meta);
-                }
-                let max = |key: &str| {
-                    json_num(number_or_zero(old.get(key)).max(number_or_zero(row.get(key))))
-                };
-                merged.insert("seeders".into(), max("seeders"));
-                merged.insert("leechers".into(), max("leechers"));
-                found[at] = merged;
-            }
-            None => {
-                index.insert(hash, found.len());
-                found.push(row);
+        for key in ["size_bytes", "size_text"] {
+            if !truthy_opt(old.get(key)) {
+                old.insert(key.into(), row.get(key).cloned().unwrap_or(Value::Null));
             }
         }
+        let meta = shared::call(
+            "result-activity.mergeMeta",
+            json!([old.get("resource_meta"), row.get("resource_meta")]),
+        )
+        .await
+        .unwrap_or(Value::Null);
+        if meta.is_null() {
+            old.remove("resource_meta");
+        } else {
+            old.insert("resource_meta".into(), meta);
+        }
+        for key in ["seeders", "leechers"] {
+            let n = number_or_zero(old.get(key)).max(number_or_zero(row.get(key)));
+            old.insert(key.into(), json_num(n));
+        }
     }
-    found
+    found.into_values().collect()
 }
 
 pub fn is_challenge(html: &str) -> bool {

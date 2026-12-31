@@ -1,5 +1,5 @@
-use super::{artwork, Failure, FileStore, RequestFn, Service};
-use crate::engine::jsv::{self, truthy};
+use super::{Failure, RequestFn, Service};
+use crate::engine::jsv;
 use crate::engine::tmdb::{self, FetchError, Query};
 use crate::engine::{credentials, Shared};
 use axum::body::Bytes;
@@ -7,7 +7,6 @@ use axum::extract::{Path, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::Local;
 use futures::future::{BoxFuture, FutureExt, Shared as SharedFuture};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -22,8 +21,6 @@ type ImageFetch = SharedFuture<BoxFuture<'static, Result<(Bytes, String), ()>>>;
 pub(super) struct Discovery {
     service: Arc<Service>,
     artwork_queue: Arc<Semaphore>,
-    backdrop_queue: Arc<Semaphore>,
-    detail_artwork_queue: Arc<Semaphore>,
     pub(super) disk: super::disk::DiskCache,
     pub(super) images: Mutex<ImageCache>,
     pub(super) image_pending: Mutex<HashMap<String, ImageFetch>>,
@@ -59,11 +56,6 @@ impl ImageCache {
     }
 }
 
-pub(super) fn foreground_request(endpoint: &str, query: &Map<String, Value>) -> bool {
-    query.contains_key("append_to_response")
-        && crate::re!(r"^/(?:movie|tv|person)/[0-9]+$").is_match(endpoint)
-}
-
 fn tmdb_request(engine: Shared, queue: Arc<Semaphore>, background: Arc<Semaphore>) -> RequestFn {
     // The service lives inside the engine. Do not retain the engine via
     // its metadata request closure, even when a cache watcher is active.
@@ -73,7 +65,7 @@ fn tmdb_request(engine: Shared, queue: Arc<Semaphore>, background: Arc<Semaphore
         let queue = queue.clone();
         let background = background.clone();
         async move {
-            let _background = if foreground_request(&endpoint, &query) {
+            let _background = if super::disk::metadata_key(&endpoint, &query) {
                 None
             } else {
                 Some(
@@ -110,17 +102,9 @@ fn tmdb_request(engine: Shared, queue: Arc<Semaphore>, background: Arc<Semaphore
                 FetchError::Status(401) => {
                     Failure::new(401, "TMDB rejected the saved token. Update it in Settings.")
                 }
-                FetchError::Status(404) => Failure::new(
-                    404,
-                    format!(
-                        "This {} is no longer available on TMDB.",
-                        if endpoint.starts_with("/person/") {
-                            "actor"
-                        } else {
-                            "title"
-                        }
-                    ),
-                ),
+                FetchError::Status(404) => {
+                    Failure::new(404, "This title is no longer available on TMDB.")
+                }
                 _ => Failure::new(
                     503,
                     "TMDB could not be reached. Check your connection or proxy and retry.",
@@ -140,16 +124,12 @@ pub(super) fn state(engine: &Shared) -> Arc<Discovery> {
     engine.ext(|| {
         let metadata_queue = Arc::new(Semaphore::new(4));
         let background_queue = Arc::new(Semaphore::new(3));
-        let store = Arc::new(FileStore::new(engine.paths.data.join("discovery.json")));
         let disk = super::disk::DiskCache::new(engine.paths.data.join("discovery-cache.sqlite"));
-        let service = Service::with_disk(
+        let service = Service::new(
             tmdb_request(engine.clone(), metadata_queue, background_queue),
-            store,
-            Arc::new(Local::now),
+            engine.paths.data.join("discovery.json"),
             disk.clone(),
         );
-        let service = Service::with_watch_file(service, engine.paths.data.join("likes-watch.json"));
-
         let watcher = Arc::downgrade(&service);
         tokio::spawn(async move {
             loop {
@@ -169,8 +149,6 @@ pub(super) fn state(engine: &Shared) -> Arc<Discovery> {
             service,
 
             artwork_queue: Arc::new(Semaphore::new(6)),
-            backdrop_queue: Arc::new(Semaphore::new(2)),
-            detail_artwork_queue: Arc::new(Semaphore::new(DETAIL_ARTWORK_SLOTS)),
             disk,
             images: Mutex::new(ImageCache::default()),
             image_pending: Mutex::new(HashMap::new()),
@@ -214,35 +192,6 @@ fn page_of(query: &Query) -> f64 {
     }
 }
 
-async fn rows(
-    State(engine): State<Shared>,
-    Path(row): Path<String>,
-    RawQuery(raw): RawQuery,
-) -> Response {
-    let query = Query::parse(raw.as_deref());
-    let service = service(&engine);
-    if query.get("refresh").as_deref() == Some("1") {
-        service.clear();
-    }
-    reply(service.row(&row, &media_of(&query), page_of(&query)).await)
-}
-
-async fn opening(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> Response {
-    let query = Query::parse(raw.as_deref());
-    let service = service(&engine);
-    reply(if query.get("saved").as_deref() == Some("1") {
-        service
-            .saved_opening_page(&media_of(&query), page_of(&query))
-            .await
-    } else if query.get("page").is_some() {
-        service
-            .opening_page(&media_of(&query), page_of(&query))
-            .await
-    } else {
-        service.opening(&media_of(&query)).await
-    })
-}
-
 async fn feed(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> Response {
     let query = Query::parse(raw.as_deref());
     let service = service(&engine);
@@ -251,15 +200,6 @@ async fn feed(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> Response
         service.clear();
     }
     reply(service.feed(&media_of(&query), page, &query.object()).await)
-}
-
-async fn for_you(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> Response {
-    let query = Query::parse(raw.as_deref());
-    let service = service(&engine);
-    if query.get("refresh").as_deref() == Some("1") {
-        service.clear();
-    }
-    reply(service.for_you(&media_of(&query)).await)
 }
 
 async fn title(
@@ -279,115 +219,8 @@ async fn title(
     )
 }
 
-async fn poster(
-    State(engine): State<Shared>,
-    Path((kind, id)): Path<(String, String)>,
-) -> Response {
-    reply(
-        service(&engine)
-            .poster(&kind, jsv::number_from_str(&id))
-            .await,
-    )
-}
-
-async fn person(
-    State(engine): State<Shared>,
-    Path(id): Path<String>,
-    RawQuery(raw): RawQuery,
-) -> Response {
-    let query = Query::parse(raw.as_deref());
-    reply(
-        service(&engine)
-            .person_refresh(
-                jsv::number_from_str(&id),
-                query.get("refresh").as_deref() == Some("1"),
-            )
-            .await,
-    )
-}
-
-async fn likes(State(engine): State<Shared>) -> Response {
-    let service = service(&engine);
-    reply(
-        tokio::task::spawn_blocking(move || service.likes())
-            .await
-            .unwrap_or_else(|_| Err(Failure::new(500, "Your likes could not be read."))),
-    )
-}
-
-async fn series(
-    State(engine): State<Shared>,
-    Path((kind, id)): Path<(String, String)>,
-) -> Response {
-    reply(
-        service(&engine)
-            .series(&kind, jsv::number_from_str(&id))
-            .await,
-    )
-}
-
-async fn like_badges(State(engine): State<Shared>, body: Bytes) -> Response {
-    let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    reply(service(&engine).like_badges(&body).await)
-}
-
-async fn like_updates(State(engine): State<Shared>) -> Response {
-    let service = service(&engine);
-    reply(
-        tokio::task::spawn_blocking(move || service.like_updates())
-            .await
-            .unwrap_or_else(|_| Err(Failure::new(500, "Likes updates could not be read."))),
-    )
-}
-
-async fn check_like_updates(State(engine): State<Shared>) -> Response {
-    reply(service(&engine).check_like_updates().await)
-}
-
-async fn mark_like_updates(State(engine): State<Shared>, body: Bytes) -> Response {
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    let service = service(&engine);
-    reply(
-        tokio::task::spawn_blocking(move || service.mark_like_updates(&body))
-            .await
-            .unwrap_or_else(|_| Err(Failure::new(500, "Likes updates could not be saved."))),
-    )
-}
-
-async fn like(
-    State(engine): State<Shared>,
-    Path((kind, id)): Path<(String, String)>,
-    body: Bytes,
-) -> Response {
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-
-    let value = body
-        .get("title")
-        .filter(|v| truthy(Some(v)))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    reply(
-        service(&engine)
-            .like_blocking(kind, jsv::number_from_str(&id), Some(value))
-            .await,
-    )
-}
-
-async fn unlike(
-    State(engine): State<Shared>,
-    Path((kind, id)): Path<(String, String)>,
-) -> Response {
-    reply(
-        service(&engine)
-            .like_blocking(kind, jsv::number_from_str(&id), None)
-            .await,
-    )
-}
-
-const IMAGE_SIZES: &[&str] = &["w92", "w154", "w185", "w342", "w500", "w780", "w1280"];
 pub(super) const IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const IMAGE_CACHE_BYTES: usize = 64 * 1024 * 1024;
-pub(super) const DETAIL_ARTWORK_SLOTS: usize = 20;
 
 pub(super) fn accept_image(
     requested: &url::Url,
@@ -410,7 +243,7 @@ pub(super) async fn fetch_image(engine: &Shared, url: &str) -> Result<(Bytes, St
 
     let client = engine
         .net
-        .client_no_redirects(&parsed, None)
+        .client_no_redirects(&parsed)
         .await
         .map_err(|_| ())?;
     let mut response = client
@@ -436,156 +269,100 @@ pub(super) async fn fetch_image(engine: &Shared, url: &str) -> Result<(Bytes, St
     Ok((Bytes::from(body), mime))
 }
 
-pub(super) async fn image(State(engine): State<Shared>, RawQuery(raw): RawQuery) -> Response {
-    let query = Query::parse(raw.as_deref());
-    let path = artwork(query.single("path").map(Value::String).as_ref());
-    let size = query
-        .get("size")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "w342".into());
-    let detail = query.get("priority").as_deref() == Some("detail");
-    let Value::String(path) = path else {
-        return reply(Err(Failure::new(400, "Invalid image.")));
-    };
-    if !IMAGE_SIZES.contains(&size.as_str()) {
-        return reply(Err(Failure::new(400, "Invalid image.")));
+// Cloud is the only iPhone caller of the disk-backed TMDB image cache.
+pub(crate) async fn cloud_poster_bytes(engine: &Shared, path: &str) -> Result<(Bytes, String), ()> {
+    if !super::ARTWORK.is_match(path) {
+        return Err(());
     }
-    let key = format!("{size}{path}");
-    let discovery = state(&engine);
-    let hit = discovery.images.lock().get(&key);
-
-    let cached_only = query.get("cached").as_deref() == Some("1")
-        && !discovery.image_pending.lock().contains_key(&key);
-    let item = match hit {
-        Some(item) => Ok(item),
-        None if cached_only => match match discovery.disk.image(key.clone()).await {
-            Some(value) => Some(value),
-            None => larger_copy(&discovery, &size, &path).await,
-        } {
-            Some(value) => {
-                let mut cache = discovery.images.lock();
-                if !cache.items.contains_key(&key) {
-                    cache.insert(key.clone(), value.clone());
-                }
-                Ok(value)
-            }
-            None => return reply(Err(Failure::new(404, "Artwork is not saved yet."))),
-        },
-        None => {
-            let shared = {
-                let mut pending = discovery.image_pending.lock();
-                match pending.get(&key) {
-                    Some(existing) => existing.clone(),
-                    None => {
-                        let (engine, owner, task_key) =
-                            (engine.clone(), discovery.clone(), key.clone());
-                        let url = format!("https://image.tmdb.org/t/p/{size}{path}");
-                        let handle = tokio::spawn(async move {
-                            let result = async {
-                                let saved = match owner.disk.image(task_key.clone()).await {
-                                    Some(value) => Some(value),
-                                    None => larger_copy(&owner, &size, &path).await,
-                                };
-                                let value = match saved {
-                                    Some(value) => value,
-                                    None => {
-                                        let queue = if size == "w1280" {
-                                            &owner.backdrop_queue
-                                        } else if detail {
-                                            &owner.detail_artwork_queue
-                                        } else {
-                                            &owner.artwork_queue
-                                        };
-                                        let slot =
-                                            queue.clone().acquire_owned().await.map_err(|_| ())?;
-                                        let value = fetch_image(&engine, &url).await?;
-                                        drop(slot);
-
-                                        owner.disk.save_image_later(
-                                            task_key.clone(),
-                                            value.0.clone(),
-                                            value.1.clone(),
-                                        );
-                                        value
-                                    }
-                                };
-                                owner.images.lock().insert(task_key.clone(), value.clone());
-                                Ok(value)
-                            }
-                            .await;
-                            owner.image_pending.lock().remove(&task_key);
-                            result
-                        });
-                        let future: BoxFuture<'static, Result<(Bytes, String), ()>> =
-                            async move { handle.await.unwrap_or(Err(())) }.boxed();
-                        let shared = future.shared();
-                        pending.insert(key.clone(), shared.clone());
-                        shared
+    let key = format!("w342{path}");
+    let owner = state(engine);
+    if let Some(hit) = owner.images.lock().get(&key) {
+        return Ok(hit);
+    }
+    let pending = {
+        let mut tasks = owner.image_pending.lock();
+        tasks
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let (engine, owner, path) = (engine.clone(), owner.clone(), path.to_owned());
+                let handle = tokio::spawn(async move {
+                    let result = load_poster(&engine, &owner, &key, &path).await;
+                    if let Ok(value) = &result {
+                        owner.images.lock().insert(key.clone(), value.clone());
                     }
-                }
-            };
-            shared.await
-        }
+                    owner.image_pending.lock().remove(&key);
+                    result
+                });
+                async move { handle.await.unwrap_or(Err(())) }
+                    .boxed()
+                    .shared()
+            })
+            .clone()
     };
-    match item {
-        Ok((bytes, mime)) => ([(http::header::CONTENT_TYPE, mime)], bytes).into_response(),
-        Err(()) => reply(Err(Failure::new(
-            502,
-            "Artwork is temporarily unavailable.",
-        ))),
-    }
+    pending.await
 }
 
-async fn larger_copy(owner: &Arc<Discovery>, size: &str, path: &str) -> Option<(Bytes, String)> {
-    let start = IMAGE_SIZES.iter().position(|known| *known == size)? + 1;
-    for larger in &IMAGE_SIZES[start..] {
+async fn load_poster(
+    engine: &Shared,
+    owner: &Discovery,
+    key: &str,
+    path: &str,
+) -> Result<(Bytes, String), ()> {
+    if let Some(hit) = owner.disk.image(key.to_owned()).await {
+        return Ok(hit);
+    }
+    for larger in ["w500", "w780", "w1280"] {
         let key = format!("{larger}{path}");
         let hit = owner.images.lock().items.get(&key).cloned();
         if let Some(hit) = hit {
-            return Some(hit);
+            return Ok(hit);
         }
         if let Some(hit) = owner.disk.image(key).await {
-            return Some(hit);
+            return Ok(hit);
         }
     }
-    None
+    let _slot = owner.artwork_queue.acquire().await.map_err(|_| ())?;
+    let value = fetch_image(engine, &format!("https://image.tmdb.org/t/p/{key}")).await?;
+    owner
+        .disk
+        .save_image_later(key.to_owned(), value.0.clone(), value.1.clone());
+    Ok(value)
 }
 
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/api/discovery/rows/{row}", get(rows))
-        .route("/api/discovery/opening", get(opening))
         .route("/api/discovery/feed", get(feed))
-        .route("/api/discovery/for-you", get(for_you))
         .route("/api/discovery/title/{kind}/{id}", get(title))
-        .route("/api/discovery/series/{kind}/{id}", get(series))
-        .route("/api/discovery/poster/{kind}/{id}", get(poster))
-        .route("/api/discovery/person/{id}", get(person))
-        .route("/api/discovery/likes", get(likes))
-        .route(
-            "/api/discovery/likes/badges",
-            axum::routing::post(like_badges),
-        )
-        .route("/api/discovery/likes/updates", get(like_updates))
-        .route(
-            "/api/discovery/likes/updates/check",
-            axum::routing::post(check_like_updates),
-        )
-        .route(
-            "/api/discovery/likes/updates/mark",
-            axum::routing::post(mark_like_updates),
-        )
-        .route(
-            "/api/discovery/likes/{kind}/{id}",
-            axum::routing::put(like).delete(unlike),
-        )
-        .route("/api/discovery/image", get(image))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::fixture;
+
+    #[tokio::test]
+    async fn cloud_uses_cached_larger_artwork_without_exposing_the_desktop_route() {
+        let engine = fixture::engine().await;
+        let owner = state(&engine);
+        let bytes = Bytes::from_static(b"test poster");
+        owner
+            .disk
+            .save_image_later("w500/sample.jpg".into(), bytes.clone(), "image/jpeg".into());
+        owner.disk.flush(Duration::from_secs(3)).await;
+        let (poster, mime) = cloud_poster_bytes(&engine, "/sample.jpg").await.unwrap();
+        assert_eq!((poster, mime.as_str()), (bytes, "image/jpeg"));
+        assert!(cloud_poster_bytes(&engine, "/../bad.jpg").await.is_err());
+        assert!(owner.image_pending.lock().is_empty());
+        drop(owner);
+        for path in [
+            "/api/discovery/image",
+            "/api/discovery/likes",
+            "/api/discovery/opening",
+        ] {
+            assert_eq!(fixture::call(&engine, path, None).await.0, 404);
+        }
+        fixture::close(engine).await;
+    }
 
     #[tokio::test]
     async fn legacy_likes_preserve_valid_choices_and_never_break_the_feed() {

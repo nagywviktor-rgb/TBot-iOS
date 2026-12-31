@@ -50,8 +50,7 @@ pub fn read(file: &Path) -> Cookies {
                 }
             }
             Ok(_) => {}
-            Err(error) => {
-                crate::log::log(format!("Failed to read 115cookies.json: {error}"));
+            Err(_) => {
                 return Cookies {
                     unreadable: true,
                     ..Cookies::failed(

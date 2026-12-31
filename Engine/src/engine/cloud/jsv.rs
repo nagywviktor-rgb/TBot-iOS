@@ -5,25 +5,10 @@ pub use crate::engine::jsv::{
 };
 
 pub fn string(value: Option<&Value>) -> String {
-    match value {
-        None => "undefined".into(),
-        Some(Value::Null) => "null".into(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Number(n)) => number_to_string(n),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|item| {
-                if item.is_null() {
-                    String::new()
-                } else {
-                    string(Some(item))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        Some(Value::Object(_)) => "[object Object]".into(),
-    }
+    value.map_or_else(
+        || "undefined".into(),
+        |v| crate::engine::native_shared::string_with_numbers(v, number_to_string),
+    )
 }
 
 pub fn string_or_empty(value: Option<&Value>) -> String {
@@ -66,7 +51,7 @@ pub fn number(value: Option<&Value>) -> f64 {
         Some(Value::String(s)) => string_to_number(s),
         Some(Value::Array(items)) => match items.len() {
             0 => 0.0,
-            1 => number(Some(&Value::String(string(Some(&items[0]))))),
+            1 => string_to_number(&string(Some(&items[0]))),
             _ => f64::NAN,
         },
         Some(Value::Object(_)) => f64::NAN,

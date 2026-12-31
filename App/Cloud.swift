@@ -423,42 +423,36 @@ struct Cloud: View {
 private struct CloudThumbnail: View {
     let file: CloudFile
     @Environment(\.accessibilityReduceMotion) private var reduced
-    @State private var loaded: UIImage?
-    @State private var loadedID = ""
+    @State private var loaded: (id:String, image:UIImage)?
     private var identity:String { [file.key,file.imageKey ?? "",file.posterPath].joined(separator:"|") }
     var body: some View {
         ZStack {
-            if let loaded, loadedID == identity {
-                Image(uiImage:loaded).resizable().scaledToFill()
+            if let loaded, loaded.id == identity {
+                Image(uiImage:loaded.image).resizable().scaledToFill()
             } else {
                 Image(systemName:file.folder ? "folder.fill" : "film").font(.title2).foregroundStyle(.secondary)
             }
         }
-        .animation(reduced ? nil : Motion.artwork,value:loadedID == identity)
+        .animation(reduced ? nil : Motion.artwork,value:loaded?.id == identity)
         .task(id:identity) {
             let current = identity
-            if loadedID == current, loaded != nil { return }
-            let path = file.posterPath
-            if let key = file.imageKey, let result = try? await Engine.call("/api/115/poster-image",["key":key]),
-               let image = try? await ArtworkLoader.shared.cloudImage(result.str("image")) {
-                guard !Task.isCancelled, current == identity else { return }
-                loaded = image
-                loadedID = current
-                return
-            }
-            let relative = path.replacingOccurrences(of:#"^https://image\.tmdb\.org/t/p/(?:w\d+|original)/"#,with:"/",options:.regularExpression)
-            guard relative.hasPrefix("/") else { return }
-            for size in ["w342","w185"] {
-                guard !Task.isCancelled, let url = URL(string:artURL(relative,size:size)) else { return }
-                if let image = try? await ArtworkLoader.shared.image(at:url,pixels:360,timeout:8,
-                                                                    cachePolicy:.returnCacheDataElseLoad) {
-                    guard !Task.isCancelled, current == identity else { return }
-                    loaded = image
-                    loadedID = current
-                    return
-                }
-            }
+            guard loaded?.id != current, let image = await thumbnail(key:file.imageKey,path:file.posterPath),
+                  !Task.isCancelled, current == identity else { return }
+            loaded = (current,image)
         }
+    }
+
+    private func thumbnail(key:String?,path:String) async -> UIImage? {
+        if let key, let result = try? await Engine.call("/api/115/poster-image",["key":key]),
+           let image = try? await ArtworkLoader.shared.cloudImage(result.str("image")) { return image }
+        let relative = path.replacingOccurrences(of:#"^https://image\.tmdb\.org/t/p/(?:w\d+|original)/"#,with:"/",options:.regularExpression)
+        guard relative.hasPrefix("/") else { return nil }
+        for size in ["w342","w185"] {
+            guard !Task.isCancelled, let url = URL(string:artURL(relative,size:size)) else { return nil }
+            if let image = try? await ArtworkLoader.shared.image(at:url,pixels:360,timeout:8,
+                                                                cachePolicy:.returnCacheDataElseLoad) { return image }
+        }
+        return nil
     }
 }
 

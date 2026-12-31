@@ -6,36 +6,16 @@ pub struct Config {
     values: RwLock<HashMap<String, String>>,
 }
 
-pub fn usable_secret(value: &str) -> String {
-    let v = value.trim();
-    if v.is_empty() {
-        return String::new();
-    }
-    let lower = v.to_ascii_lowercase();
-    if lower.starts_with("your-") || lower.starts_with("your_") {
-        return String::new();
-    }
-    if v.starts_with("YOUR_")
-        && v.chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-    {
-        return String::new();
-    }
-    v.to_string()
-}
-
-fn parse_dot_env(text: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for raw in text.trim_start_matches('\u{feff}').lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+fn merged_values(
+    file_text: &str,
+    environment: impl IntoIterator<Item = (String, String)>,
+) -> HashMap<String, String> {
+    let mut values = HashMap::new();
+    for line in file_text.trim_start_matches('\u{feff}').lines() {
+        let Some((key, value)) = line.split_once('=') else {
             continue;
-        }
-        let Some(eq) = line.find('=') else { continue };
-        if eq == 0 {
-            continue;
-        }
-        let key = line[..eq].trim();
+        };
+        let key = key.trim();
         let valid = key
             .chars()
             .next()
@@ -44,29 +24,19 @@ fn parse_dot_env(text: &str) -> Vec<(String, String)> {
         if !valid {
             continue;
         }
-        let mut value = line[eq + 1..].trim();
+        let mut value = value.trim();
         if value.len() >= 2
             && ((value.starts_with('"') && value.ends_with('"'))
                 || (value.starts_with('\'') && value.ends_with('\'')))
         {
             value = &value[1..value.len() - 1];
         }
-        out.push((key.to_string(), value.to_string()));
+        // Keep the first value from the file, then apply environment overrides.
+        values
+            .entry(key.to_owned())
+            .or_insert_with(|| value.to_owned());
     }
-    out
-}
-
-pub(crate) fn merged_values(
-    file_text: &str,
-    environment: impl IntoIterator<Item = (String, String)>,
-) -> HashMap<String, String> {
-    let mut values = HashMap::new();
-    for (key, value) in parse_dot_env(file_text) {
-        values.entry(key).or_insert(value);
-    }
-    for (key, value) in environment {
-        values.insert(key, value);
-    }
+    values.extend(environment);
     values
 }
 
@@ -89,7 +59,18 @@ impl Config {
     }
 
     pub fn secret(&self, key: &str) -> String {
-        usable_secret(&self.raw(key).unwrap_or_default())
+        let values = self.values.read();
+        let Some(value) = values.get(key) else {
+            return String::new();
+        };
+        let value = value.trim();
+        if value
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("your-") || s.eq_ignore_ascii_case("your_"))
+        {
+            return String::new();
+        }
+        value.to_owned()
     }
 
     #[cfg(test)]
@@ -98,4 +79,20 @@ impl Config {
             .write()
             .insert(key.to_string(), value.to_string());
     }
+}
+
+#[test]
+fn file_defaults_and_private_overrides() {
+    let values = merged_values(
+        "\u{feff}A=' first = value '\nA=next\nB=default\n#Ignore=test\n1bad=test\nC=YoUr_Key",
+        [("B".to_owned(), "custom".to_owned())],
+    );
+    assert_eq!(values.len(), 3);
+    let config = Config {
+        values: RwLock::new(values),
+    };
+    assert_eq!(config.raw("A").unwrap(), " first = value ");
+    assert_eq!(config.secret("A"), "first = value");
+    assert_eq!(config.secret("B"), "custom");
+    assert!(config.secret("C").is_empty());
 }

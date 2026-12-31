@@ -148,12 +148,8 @@ fn parse_item(item: Item) -> CrawlResult<Row> {
     })))
 }
 
-fn endpoint(engine: &Shared) -> String {
-    let _ = engine;
-    BASE.into()
-}
 async fn fetch(engine: &Shared, query: &str) -> CrawlResult<(Vec<Row>, usize)> {
-    let req = Req::get(endpoint(engine))
+    let req = Req::get(BASE)
         .query("q", query)
         .query("orderby", "size")
         .query("page", "rss")
@@ -161,7 +157,7 @@ async fn fetch(engine: &Shared, query: &str) -> CrawlResult<(Vec<Row>, usize)> {
         .header("Accept", "application/rss+xml, application/xml, text/xml")
         .text()
         .timeout(TIMEOUT_MS);
-    let response = http::send(engine, Some(SOURCE), req, None).await?;
+    let response = http::send(engine, SOURCE, req, false).await?;
     super::runtime::blocking(move || parse(&response.text())).await
 }
 

@@ -117,7 +117,11 @@ pub(super) fn reparent_references(
             )?;
         }
     }
+    // Older libraries have desktop metadata. Keep it attached without creating new tables.
     for table in ["mini4k_subject_torrents", "smart_stack_feedback"] {
+        if !connection.table_exists(Some("main"), table)? {
+            continue;
+        }
         execute(
             connection,
             &format!("UPDATE {table} SET torrent_id = ? WHERE torrent_id = ?"),
@@ -285,4 +289,24 @@ pub async fn promote_pending_torrent(
         })
         .await
         .map_err(|message| message.trim_start_matches("Cannot convert to SQL: ").to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn merge_supports_fresh_and_legacy_libraries() -> rusqlite::Result<()> {
+    let c = rusqlite::Connection::open_in_memory()?;
+    c.execute_batch("CREATE TABLE torrent_alt_magnets (torrent_id INTEGER)")?;
+    reparent_references(&c, 7, 8)?;
+    for table in ["mini4k_subject_torrents", "smart_stack_feedback"] {
+        assert!(!c.table_exists(None, table)?);
+        c.execute_batch(&format!(
+            "CREATE TABLE {table} (torrent_id INTEGER); INSERT INTO {table} VALUES (8);"
+        ))?;
+    }
+    reparent_references(&c, 7, 8)?;
+    for table in ["mini4k_subject_torrents", "smart_stack_feedback"] {
+        let id: i64 = c.query_row(&format!("SELECT torrent_id FROM {table}"), [], |r| r.get(0))?;
+        assert_eq!(id, 7);
+    }
+    Ok(())
 }

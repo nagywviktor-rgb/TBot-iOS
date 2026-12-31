@@ -1,11 +1,7 @@
-use super::{guangya, now_ms, Bound, Fail, Guangya, DOWNLOADS_FOLDER};
-use crate::engine::Shared;
-use axum::body::{Body, Bytes};
-use axum::extract::State;
-use axum::response::Response;
-use axum::routing::{get, post};
-use axum::Router;
-use http::{StatusCode, Uri};
+use super::{now_ms, Bound, Fail, Guangya, DOWNLOADS_FOLDER};
+use crate::engine::cloud::routes::Route;
+use axum::body::Bytes;
+use http::Uri;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -15,71 +11,6 @@ use std::sync::Arc;
 const STALL_AFTER_MS: i64 = 5 * 60 * 1000;
 const ACTIVE_STATES: [i64; 3] = [0, 1, 3];
 const DONE_STATES: [i64; 2] = [2, 5];
-const PRESERVED: &str =
-    "Task stopped. Cloud files were preserved; select them in Cloud to move them to Recycle Bin.";
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Route {
-    AuthStatus,
-    Storage,
-    QrToken,
-    QrStatus,
-    YunList,
-    FolderSize,
-    OfflineAdd,
-    OfflineDownloads,
-    OfflineRemove,
-    OfflineCancel,
-    Delete,
-    SaveFile,
-    SignOut,
-}
-
-pub fn routes() -> Router<Shared> {
-    fn r(route: Route, method: &str) -> axum::routing::MethodRouter<Shared> {
-        let h = move |State(engine): State<Shared>, uri: Uri, body: Bytes| async move {
-            let (status, out) = handle(guangya(&engine), route, &uri, body).await;
-            respond(status, out)
-        };
-        let m = if method == "POST" { post(h) } else { get(h) };
-        m.fallback(crate::engine::unknown_route)
-    }
-    Router::new()
-        .route("/api/guangya/auth-status", r(Route::AuthStatus, "GET"))
-        .route("/api/guangya/storage", r(Route::Storage, "GET"))
-        .route("/api/guangya/qr/token", r(Route::QrToken, "GET"))
-        .route("/api/guangya/qr/status", r(Route::QrStatus, "GET"))
-        .route("/api/guangya/yun-list", r(Route::YunList, "GET"))
-        .route("/api/guangya/folder-size", r(Route::FolderSize, "GET"))
-        .route("/api/guangya/offline-add", r(Route::OfflineAdd, "POST"))
-        .route(
-            "/api/guangya/offline-downloads",
-            r(Route::OfflineDownloads, "GET"),
-        )
-        .route(
-            "/api/guangya/offline-remove",
-            r(Route::OfflineRemove, "POST"),
-        )
-        .route(
-            "/api/guangya/offline-cancel",
-            r(Route::OfflineCancel, "POST"),
-        )
-        .route("/api/guangya/delete", r(Route::Delete, "POST"))
-        .route("/api/guangya/save-file", r(Route::SaveFile, "POST"))
-        .route("/api/guangya/sign-out", r(Route::SignOut, "POST"))
-}
-
-fn respond(status: u16, body: Value) -> Response {
-    Response::builder()
-        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .header(
-            http::header::CONTENT_TYPE,
-            "application/json; charset=utf-8",
-        )
-        .body(Body::from(serde_json::to_vec(&body).unwrap_or_default()))
-        .unwrap_or_else(|_| Response::new(Body::empty()))
-}
-
 fn error(status: u16, message: &str) -> (u16, Value) {
     (status, json!({ "error": message }))
 }
@@ -110,10 +41,8 @@ pub async fn handle(g: Arc<Guangya>, route: Route, uri: &Uri, raw: Bytes) -> (u1
     let query = parse_query(uri);
     let g = g.bind();
     let session = g.session();
-    if matches!(
-        route,
-        Route::OfflineAdd | Route::Delete | Route::OfflineRemove | Route::OfflineCancel
-    ) && (session.is_none() || body["cloudSession"].as_str() != session.as_deref())
+    if route.mutates_listing()
+        && (session.is_none() || body["cloudSession"].as_str() != session.as_deref())
     {
         return error(409, "Refresh Cloud before changing this account.");
     }
@@ -139,22 +68,11 @@ pub async fn handle(g: Arc<Guangya>, route: Route, uri: &Uri, raw: Bytes) -> (u1
         Route::FolderSize => folder_size(&g, &query).await.unwrap_or_else(fail),
         Route::OfflineAdd => offline_add(&g, &body).await.unwrap_or_else(fail),
         Route::OfflineDownloads => offline_downloads(&g).await.unwrap_or_else(fail),
-        Route::OfflineRemove => offline_remove(&g, &body).await.unwrap_or_else(fail),
-        Route::OfflineCancel => offline_cancel(&g, &body).await.unwrap_or_else(fail),
         Route::Delete => delete(&g, &body).await.unwrap_or_else(fail),
-        Route::SaveFile => error(
-            400,
-            "115 share links can only be saved to 115 Cloud. Switch Cloud to 115 to save this one.",
-        ),
-        Route::SignOut => {
-            if let Err(e) = g.sign_out() {
-                return fail(e);
-            }
-            (200, json!({ "ok": true }))
-        }
+        Route::OfflineTasks => return error(404, "Not found"),
     };
 
-    if !matches!(route, Route::QrStatus | Route::SignOut) {
+    if !matches!(route, Route::QrStatus) {
         if let Err(e) = g.check() {
             return if status == 401 {
                 (status, out)
@@ -1028,7 +946,7 @@ async fn offline_add(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> 
                 crate::engine::cloud_posters::save_identity(&engine, body, &release).await;
             g.check()?;
             let cache = crate::engine::cloud_posters::cache(&engine);
-            if cache
+            let _ = cache
                 .remember(
                     &account,
                     crate::engine::cloud_posters::SavedRelease {
@@ -1040,13 +958,7 @@ async fn offline_add(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> 
                         identity: identity.as_ref(),
                     },
                 )
-                .await
-                .is_err()
-            {
-                crate::log::log(
-                    "[Cloud posters] The saved search identity could not be retained locally.",
-                );
-            }
+                .await;
             receipt["identity"] = identity.unwrap_or(Value::Null);
             g.operations
                 .lock()
@@ -1116,111 +1028,6 @@ async fn offline_downloads(g: &Bound<'_>) -> Result<(u16, Value), Fail> {
     }
     *g.progress.lock() = seen;
     Ok((200, json!({ "ok": true, "tasks": tasks })))
-}
-
-async fn stop_task(g: &Bound<'_>, task_id: &str) -> Result<(), Fail> {
-    g.call(
-        "/cloudcollection/v2/delete_task",
-        json!({ "taskIds": [task_id], "deleteFile": false }),
-        20000,
-    )
-    .await
-    .map(|_| ())
-}
-
-fn hash_of(body: &Value) -> Option<String> {
-    let raw = body
-        .get("hash")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if raw.starts_with("gytask-") && SAFE_ID.is_match(&raw[7..]) {
-        return Some(raw);
-    }
-    crate::engine::cloud::api::normalize_offline_hash(body.get("hash"))
-}
-
-fn task_id_of(hash: &str, task: Option<&Value>) -> Option<String> {
-    task.map(|t| id_text(&t["taskId"]))
-        .filter(|id| !id.is_empty())
-        .or_else(|| hash.strip_prefix("gytask-").map(str::to_string))
-}
-
-async fn offline_remove(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> {
-    let Some(hash) = hash_of(body) else {
-        return Ok(error(400, "A valid BTIH hash is required."));
-    };
-    if g.token().is_none() {
-        return Ok(error(
-            401,
-            "Sign in to Guangyapan before removing a download.",
-        ));
-    }
-    let tasks = all_tasks(g).await?;
-    let Some(task) = find_task(g, &tasks, &hash).cloned() else {
-        g.task_ids.lock().remove(&hash);
-        return Ok((
-            200,
-            json!({ "success": true, "hash": hash, "removed": true, "alreadyGone": true }),
-        ));
-    };
-    if DONE_STATES.contains(&task["status"].as_i64().unwrap_or(-1)) {
-        return Ok(error(
-            409,
-            "This download already finished. Its files are in Cloud.",
-        ));
-    }
-    let id = task_id_of(&hash, Some(&task))
-        .ok_or_else(|| Fail::new(502, "Guangyapan did not identify this download."))?;
-    stop_task(g, &id).await?;
-    g.task_ids.lock().remove(&hash);
-    g.progress.lock().remove(&hash);
-    Ok((
-        200,
-        json!({ "success": true, "hash": hash, "removed": true }),
-    ))
-}
-
-async fn offline_cancel(g: &Bound<'_>, body: &Value) -> Result<(u16, Value), Fail> {
-    let Some(hash) = hash_of(body) else {
-        return Ok(error(400, "A valid BTIH hash is required."));
-    };
-    if g.token().is_none() {
-        return Ok(error(401, "Sign in to Guangyapan before cancelling."));
-    }
-    let receipt = body
-        .get("operationId")
-        .and_then(Value::as_str)
-        .and_then(|op| g.operations.lock().get(op).cloned());
-    if receipt.as_ref().is_some_and(|r| {
-        r["duplicate"] == json!(true)
-            || (r["success"] == json!(false) && r["uncertain"] != json!(true))
-    }) {
-        return Ok((
-            200,
-            json!({ "success": true, "hash": hash, "taskCancelled": true, "cleanupPreserved": false }),
-        ));
-    }
-    let tasks = all_tasks(g).await?;
-    let task = find_task(g, &tasks, &hash).cloned();
-    let id = receipt
-        .as_ref()
-        .map(|r| id_text(&r["taskId"]))
-        .filter(|id| !id.is_empty())
-        .or_else(|| task_id_of(&hash, task.as_ref()));
-    let Some(id) = id.filter(|id| tasks.iter().any(|t| id_text(&t["taskId"]) == *id)) else {
-        return Ok((
-            200,
-            json!({ "success": true, "hash": hash, "taskCancelled": true, "cleanupPreserved": false }),
-        ));
-    };
-    stop_task(g, &id).await?;
-    g.task_ids.lock().remove(&hash);
-    Ok((
-        200,
-        json!({ "success": true, "hash": hash, "deletedFile": false, "taskCancelled": true, "cleanupPreserved": true, "warning": PRESERVED }),
-    ))
 }
 
 #[cfg(test)]

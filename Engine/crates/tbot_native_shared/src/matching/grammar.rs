@@ -106,18 +106,6 @@ fn boundary_only(p: &str) -> bool {
         && !OTHER.iter().any(|m| p.contains(m))
         && !(1..=9).any(|n| p.contains(&format!(r"\{n}")))
 }
-#[inline]
-fn checked<T: PartialEq + std::fmt::Debug>(
-    p: &str,
-    s: &str,
-    got: T,
-    fancy: impl FnOnce() -> T,
-) -> T {
-    if super::cross_checking() {
-        assert_eq!(got, fancy(), "the two engines differ for {p:?} on {s:?}")
-    }
-    got
-}
 fn groups<'a>(n: usize, get: impl Fn(usize) -> Option<&'a str>) -> Vec<String> {
     (0..n)
         .map(|k| get(k).unwrap_or_default().to_owned())
@@ -149,61 +137,41 @@ fn fancy_split(r: &fancy_regex::Regex, s: &str) -> Vec<String> {
 }
 pub fn test(p: &str, s: &str, i: bool) -> bool {
     match engine(p, i) {
-        Engine::Fast(r) => checked(p, s, r.is_match(s), || fancy_test(&rx(p, i), s)),
+        Engine::Fast(r) => r.is_match(s),
         Engine::Fancy(r) => fancy_test(&r, s),
     }
 }
 pub fn sub(p: &str, s: &str, to: &str, i: bool) -> String {
     match engine(p, i) {
-        Engine::Fast(r) if !to.contains('$') => checked(
-            p,
-            s,
-            r.replace_all(s, regex::NoExpand(to)).into_owned(),
-            || fancy_sub(&rx(p, i), s, to),
-        ),
+        Engine::Fast(r) if !to.contains('$') => r.replace_all(s, regex::NoExpand(to)).into_owned(),
         Engine::Fast(_) => fancy_sub(&rx(p, i), s, to),
         Engine::Fancy(r) => fancy_sub(&r, s, to),
     }
 }
 pub fn one(p: &str, s: &str, to: &str, i: bool) -> String {
     match engine(p, i) {
-        Engine::Fast(r) if !to.contains('$') => {
-            checked(p, s, r.replace(s, regex::NoExpand(to)).into_owned(), || {
-                fancy_one(&rx(p, i), s, to)
-            })
-        }
+        Engine::Fast(r) if !to.contains('$') => r.replace(s, regex::NoExpand(to)).into_owned(),
         Engine::Fast(_) => fancy_one(&rx(p, i), s, to),
         Engine::Fancy(r) => fancy_one(&r, s, to),
     }
 }
 pub fn cap(p: &str, s: &str, i: bool) -> Option<Vec<String>> {
     match engine(p, i) {
-        Engine::Fast(r) => checked(
-            p,
-            s,
-            r.captures(s)
-                .map(|c| groups(c.len(), |k| c.get(k).map(|m| m.as_str()))),
-            || fancy_cap(&rx(p, i), s),
-        ),
+        Engine::Fast(r) => r
+            .captures(s)
+            .map(|c| groups(c.len(), |k| c.get(k).map(|m| m.as_str()))),
         Engine::Fancy(r) => fancy_cap(&r, s),
     }
 }
 pub fn matches(p: &str, s: &str, i: bool) -> Vec<String> {
     match engine(p, i) {
-        Engine::Fast(r) => checked(
-            p,
-            s,
-            r.find_iter(s).map(|m| m.as_str().to_owned()).collect(),
-            || fancy_matches(&rx(p, i), s),
-        ),
+        Engine::Fast(r) => r.find_iter(s).map(|m| m.as_str().to_owned()).collect(),
         Engine::Fancy(r) => fancy_matches(&r, s),
     }
 }
 pub fn split(p: &str, s: &str, i: bool) -> Vec<String> {
     match engine(p, i) {
-        Engine::Fast(r) => checked(p, s, r.split(s).map(str::to_owned).collect(), || {
-            fancy_split(&rx(p, i), s)
-        }),
+        Engine::Fast(r) => r.split(s).map(str::to_owned).collect(),
         Engine::Fancy(r) => fancy_split(&r, s),
     }
 }

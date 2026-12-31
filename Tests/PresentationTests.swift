@@ -71,6 +71,11 @@ struct PresentationTests {
         precondition(TitleSearchPhase(active:true,term:"",displayedTerm:"Sh") == .blank)
         precondition(TitleSearchPhase(active:false,term:"",displayedTerm:"Sh") == .home)
 
+        precondition(MiniAccount.validated(user:"  example \n",password:" pass ") == MiniAccount(user:"example",password:" pass "))
+        precondition(MiniAccount.validated(user:"  ",password:"x") == nil)
+        precondition(MiniAccount.validated(user:"name",password:"bad\nvalue") == nil)
+        precondition(MiniAccount.validated(user:"name",password:String(repeating:"é",count:4096)) != nil)
+        precondition(MiniAccount.validated(user:"name",password:String(repeating:"é",count:4097)) == nil)
         precondition(MiniAccount.canReplace(submitted:true,authenticated:true,newSession:true,cancelled:false))
         precondition(!MiniAccount.canReplace(submitted:false,authenticated:true,newSession:true,cancelled:false))
         precondition(!MiniAccount.canReplace(submitted:true,authenticated:true,newSession:false,cancelled:false))

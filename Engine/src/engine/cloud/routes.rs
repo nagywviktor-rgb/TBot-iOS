@@ -1,8 +1,7 @@
 use super::api::{self, Tracked, LEGACY_YUN_DOWNLOADS_FOLDER, YUN_DOWNLOADS_FOLDER};
-use super::bitrate::{self, FolderKind};
-use super::http::{form, Req, BROWSER_UA};
+use super::http::{form, Req};
 use super::safety::{self, fail};
-use super::{jsv, Abort, Cloud, CloudError, Ctx};
+use super::{jsv, Cloud, CloudError, Ctx};
 use crate::engine::cloud_posters::SavedRelease;
 use crate::engine::Shared;
 use axum::body::{Body, Bytes};
@@ -18,7 +17,6 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 pub struct Out {
     pub status: u16,
@@ -55,59 +53,70 @@ fn parse_query(uri: &Uri) -> Query {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Route {
-    SaveFile,
     AuthStatus,
     Storage,
     QrToken,
     QrStatus,
     OfflineAdd,
     OfflineTasks,
-    OfflineLookup,
-    OfflineCancel,
     OfflineDownloads,
-    OfflineRemove,
     YunList,
-    FolderBitrate,
     FolderSize,
-    FileBitrate,
     Delete,
 }
 
 impl Route {
+    pub(crate) fn mutates_listing(self) -> bool {
+        matches!(self, Self::OfflineAdd | Self::Delete)
+    }
     fn is_qr(self) -> bool {
         matches!(self, Route::QrToken | Route::QrStatus)
     }
 }
 
+// A single route table keeps HTTP methods and session guards aligned. The
+// providers retain their own authentication, validation and query semantics.
 pub fn routes() -> Router<Shared> {
-    fn r(route: Route, method: &str) -> axum::routing::MethodRouter<Shared> {
-        let h = move |State(engine): State<Shared>, uri: Uri, body: Bytes| async move {
-            respond(handle(super::cloud(&engine), route, &uri, body).await)
-        };
-        let m = if method == "POST" { post(h) } else { get(h) };
-
-        m.fallback(crate::engine::unknown_route)
+    use crate::engine::guangya;
+    let mut router = Router::new();
+    for (path, route) in [
+        ("auth-status", Route::AuthStatus),
+        ("storage", Route::Storage),
+        ("qr/token", Route::QrToken),
+        ("qr/status", Route::QrStatus),
+        ("offline-add", Route::OfflineAdd),
+        ("offline-tasks", Route::OfflineTasks),
+        ("offline-downloads", Route::OfflineDownloads),
+        ("yun-list", Route::YunList),
+        ("folder-size", Route::FolderSize),
+        ("delete", Route::Delete),
+    ] {
+        for provider in ["115", "guangya"] {
+            if provider == "guangya" && route == Route::OfflineTasks {
+                continue;
+            }
+            let handler = move |State(engine): State<Shared>, uri: Uri, body: Bytes| async move {
+                let reply = if provider == "115" {
+                    handle(super::cloud(&engine), route, &uri, body).await
+                } else {
+                    let (status, value) =
+                        guangya::routes::handle(guangya::guangya(&engine), route, &uri, body).await;
+                    out(status, value)
+                };
+                respond(reply)
+            };
+            let method = if route.mutates_listing() {
+                post(handler)
+            } else {
+                get(handler)
+            };
+            router = router.route(
+                &format!("/api/{provider}/{path}"),
+                method.fallback(crate::engine::unknown_route),
+            );
+        }
     }
-    Router::new()
-        .route("/api/115/save-file", r(Route::SaveFile, "POST"))
-        .route("/api/115/auth-status", r(Route::AuthStatus, "GET"))
-        .route("/api/115/storage", r(Route::Storage, "GET"))
-        .route("/api/115/qr/token", r(Route::QrToken, "GET"))
-        .route("/api/115/qr/status", r(Route::QrStatus, "GET"))
-        .route("/api/115/offline-add", r(Route::OfflineAdd, "POST"))
-        .route("/api/115/offline-tasks", r(Route::OfflineTasks, "GET"))
-        .route("/api/115/offline-lookup", r(Route::OfflineLookup, "GET"))
-        .route("/api/115/offline-cancel", r(Route::OfflineCancel, "POST"))
-        .route(
-            "/api/115/offline-downloads",
-            r(Route::OfflineDownloads, "GET"),
-        )
-        .route("/api/115/offline-remove", r(Route::OfflineRemove, "POST"))
-        .route("/api/115/yun-list", r(Route::YunList, "GET"))
-        .route("/api/115/folder-bitrate", r(Route::FolderBitrate, "GET"))
-        .route("/api/115/folder-size", r(Route::FolderSize, "GET"))
-        .route("/api/115/file-bitrate", r(Route::FileBitrate, "GET"))
-        .route("/api/115/delete", r(Route::Delete, "POST"))
+    router
 }
 
 pub fn respond(o: Out) -> Response {
@@ -122,15 +131,6 @@ pub fn respond(o: Out) -> Response {
     }
     b.body(Body::from(serde_json::to_vec(&o.body).unwrap_or_default()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
-}
-
-struct CloseGuard(Arc<Abort>, bool);
-impl Drop for CloseGuard {
-    fn drop(&mut self) {
-        if !self.1 {
-            self.0.trigger("Save lookup disconnected.");
-        }
-    }
 }
 
 pub async fn handle(cloud: Arc<Cloud>, route: Route, uri: &Uri, raw: Bytes) -> Out {
@@ -153,15 +153,7 @@ pub async fn handle(cloud: Arc<Cloud>, route: Route, uri: &Uri, raw: Bytes) -> O
             Err(e) => return error(e.status.unwrap_or(503), &e.message),
         };
         let supplied = body.get("cloudSession");
-        let mutation = matches!(
-            route,
-            Route::OfflineAdd
-                | Route::Delete
-                | Route::SaveFile
-                | Route::OfflineCancel
-                | Route::OfflineRemove
-        );
-        if (mutation || supplied.is_some())
+        if (route.mutates_listing() || supplied.is_some())
             && supplied.and_then(Value::as_str) != Some(auth.session.as_str())
         {
             return out(
@@ -185,12 +177,8 @@ pub async fn handle(cloud: Arc<Cloud>, route: Route, uri: &Uri, raw: Bytes) -> O
         let ctx = Ctx {
             owner: owner.clone(),
         };
-        let abort = Arc::new(Abort::default());
-        let mut guard = CloseGuard(abort.clone(), false);
-
-        let task = tokio::spawn(run(cloud.clone(), route, ctx, query, body, abort));
+        let task = tokio::spawn(run(cloud.clone(), route, ctx, query, body));
         let mut result = task.await.unwrap_or_else(|e| error(500, &e.to_string()));
-        guard.1 = true;
 
         if !local
             && cloud.gate.remaining_ms() > 0
@@ -224,33 +212,20 @@ pub async fn handle(cloud: Arc<Cloud>, route: Route, uri: &Uri, raw: Bytes) -> O
     result
 }
 
-async fn run(
-    cloud: Arc<Cloud>,
-    route: Route,
-    ctx: Ctx,
-    q: Query,
-    body: Value,
-    abort: Arc<Abort>,
-) -> Out {
+async fn run(cloud: Arc<Cloud>, route: Route, ctx: Ctx, q: Query, body: Value) -> Out {
     match route {
-        Route::SaveFile => save_file(&cloud, &ctx, &body, &abort).await,
         Route::AuthStatus => auth_status(&cloud, &ctx).await,
         Route::Storage => catch_status(storage(&cloud, &ctx).await),
         Route::QrToken => qr_token(&cloud).await,
         Route::QrStatus => qr_status(&cloud, &q).await,
         Route::OfflineAdd => offline_add(&cloud, &ctx, &body).await,
         Route::OfflineTasks => offline_tasks(&cloud, &ctx).await,
-        Route::OfflineLookup => catch_status(offline_lookup(&cloud, &ctx, &q).await),
-        Route::OfflineCancel => offline_cancel(&cloud, &ctx, &body).await,
         Route::OfflineDownloads => catch_status(offline_downloads(&cloud, &ctx).await),
-        Route::OfflineRemove => catch_status(offline_remove(&cloud, &ctx, &body).await),
         Route::YunList if saved_listing(route, &q) => {
             catch_status(yun_list_saved(&cloud, &ctx).await)
         }
         Route::YunList => catch_status(yun_list(&cloud, &ctx, &q).await),
-        Route::FolderBitrate => catch_status(folder_bitrate(&cloud, &ctx, &q).await),
         Route::FolderSize => catch_status(folder_size(&cloud, &ctx, &q).await),
-        Route::FileBitrate => catch_status(file_bitrate(&cloud, &ctx, &q).await),
         Route::Delete => catch_status(delete(&cloud, &ctx, &body).await),
     }
 }
@@ -270,267 +245,6 @@ fn catch_status(result: Result<Out, CloudError>) -> Out {
         result.retry_after = e.retry_after;
         result
     })
-}
-
-static SHARE_CODE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"/s/([a-zA-Z0-9]{5,32})(?:[^a-zA-Z0-9]|$)").unwrap());
-static PASSWORD: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"[?&]password=([a-zA-Z0-9]{1,16})(?:[^a-zA-Z0-9]|$)").unwrap());
-static FID_IN_URL: Lazy<Regex> = Lazy::new(|| Regex::new(r"[?&]fid=([0-9]+)").unwrap());
-static CID_IN_URL: Lazy<Regex> = Lazy::new(|| Regex::new(r"[?&]cid=([0-9]+)").unwrap());
-
-pub fn parse_share_link(link: &str) -> (String, String) {
-    let raw = link.trim();
-    if raw.is_empty() || raw.encode_utf16().count() > 2048 {
-        return (String::new(), String::new());
-    }
-    let Some(share) = SHARE_CODE.captures(raw) else {
-        return (String::new(), String::new());
-    };
-    let pass = PASSWORD
-        .captures(raw)
-        .map(|c| c[1].to_string())
-        .unwrap_or_default();
-    (share[1].to_string(), pass)
-}
-
-const SHARE_UNCERTAIN: &str = "115 did not confirm the save. It may already be in your 115 downloads folder; check Cloud before trying again.";
-const SHARE_UNCERTAIN_MS: i64 = 10 * 60 * 1000;
-
-fn share_uncertain(cloud: &Cloud, key: &str) -> bool {
-    let now = cloud.now();
-    let mut s = cloud.state.lock();
-    s.uncertain_shares
-        .retain(|_, at| now - *at < SHARE_UNCERTAIN_MS);
-    s.uncertain_shares.contains_key(key)
-}
-
-fn mark_share_uncertain(cloud: &Cloud, key: &str) {
-    let now = cloud.now();
-    cloud
-        .state
-        .lock()
-        .uncertain_shares
-        .insert(key.to_string(), now);
-}
-
-async fn save_file(cloud: &Arc<Cloud>, ctx: &Ctx, body: &Value, abort: &Abort) -> Out {
-    let result = save_file_inner(cloud, ctx, body, abort).await;
-    match result {
-        Ok(o) => o,
-        Err(err) => {
-            if abort.aborted() {
-                return error(499, &err.message);
-            }
-            let status = err
-                .status
-                .filter(|s| (400..=599).contains(s))
-                .unwrap_or(502);
-            let message = if err.timed_out() {
-                "115 did not answer the file lookup in time. No save was submitted.".to_string()
-            } else if status == 429 {
-                "115 is rate-limiting requests. Please wait before trying again.".to_string()
-            } else {
-                err.message.clone()
-            };
-            crate::log::log(format!("[115 share save] {message}"));
-            error(status, &message)
-        }
-    }
-}
-
-async fn save_file_inner(
-    cloud: &Arc<Cloud>,
-    ctx: &Ctx,
-    body: &Value,
-    abort: &Abort,
-) -> Result<Out, CloudError> {
-    let url = body.get("url");
-    if !jsv::truthy(url) {
-        return Ok(error(400, "Share URL is required."));
-    }
-    let url = jsv::string(url);
-    let filename = body.get("filename");
-
-    let identity_task = {
-        let (engine, body, release) = (cloud.engine.upgrade(), body.clone(), jsv::string(filename));
-        tokio::spawn(async move {
-            match engine {
-                Some(engine) => {
-                    crate::engine::cloud_posters::save_identity(&engine, &body, &release).await
-                }
-                None => None,
-            }
-        })
-    };
-
-    let (share_code, receive_code) = parse_share_link(&url);
-    if share_code.is_empty() || receive_code.is_empty() {
-        return Ok(error(
-            400,
-            "Could not parse 115 share code / password from the link.",
-        ));
-    }
-    let ck = cloud.read_latest(ctx).await?;
-    if !ck.ok() {
-        return Ok(error(
-            401,
-            &format!(
-                "115 login unavailable ({}). Open 115Chrome and sign in, then try again.",
-                ck.cookies.error
-            ),
-        ));
-    }
-    let cookie = ck.header().to_string();
-    let recv_headers = vec![
-        ("User-Agent".to_string(), BROWSER_UA.to_string()),
-        ("Cookie".into(), cookie.clone()),
-        ("Referer".into(), "https://115.com/".into()),
-        ("Accept".into(), "application/json, text/plain, */*".into()),
-        (
-            "Content-Type".into(),
-            "application/x-www-form-urlencoded".into(),
-        ),
-    ];
-    let owner = ck.session.clone();
-    let receive_one = |file_id: String, label: String| {
-        let recv_headers = recv_headers.clone();
-        let (share_code, receive_code, cookie) =
-            (share_code.clone(), receive_code.clone(), cookie.clone());
-        let uncertain_key = format!("{owner}:{share_code}:{file_id}");
-        async move {
-            abort.check()?;
-
-            if share_uncertain(cloud, &uncertain_key) {
-                return Ok(error(409, SHARE_UNCERTAIN));
-            }
-
-            let (save_cid, before) = cloud
-                .resolve_and_list_folder(ctx, &cookie, YUN_DOWNLOADS_FOLDER, None, Some(50))
-                .await?;
-            let before_ids = before
-                .items
-                .iter()
-                .map(|i| safety::normalize_item(i, &save_cid).map(|i| i.id))
-                .collect::<Result<Vec<_>, _>>()?;
-            let post = form(&[
-                ("share_code", share_code),
-                ("receive_code", receive_code),
-                ("file_id", file_id),
-                ("cid", save_cid.clone()),
-            ]);
-            abort.check()?;
-            let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let request = Req::post("https://webapi.115.com/share/receive", post, 15000)
-                .headers(recv_headers)
-                .track_dispatch(sent.clone());
-            let r = match cloud.send_unless_aborted(ctx, request, abort).await {
-                Ok(r) => r,
-
-                Err(e) if sent.load(std::sync::atomic::Ordering::SeqCst) => {
-                    mark_share_uncertain(cloud, &uncertain_key);
-                    if abort.aborted() {
-                        return Err(e);
-                    }
-                    return Ok(error(502, SHARE_UNCERTAIN));
-                }
-                Err(e) if abort.aborted() => return Err(e),
-                Err(e) => return Ok(error(502, &format!("Save request failed: {}", e.message))),
-            };
-
-            if !r.data.is_object() {
-                mark_share_uncertain(cloud, &uncertain_key);
-                return Ok(error(502, SHARE_UNCERTAIN));
-            }
-            let d = r.body_or_empty();
-            if safety::successful(&d) {
-                let received = api::received_id(&d);
-                let cleanup_unneeded = !received.is_empty() && before_ids.contains(&received);
-                let identity = identity_task.await.ok().flatten();
-                if !cleanup_unneeded {
-                    let save_key = super::session::random_uuid();
-                    crate::engine::cloud_posters::remember_save(
-                        cloud,
-                        ctx,
-                        SavedRelease {
-                            id: &save_key,
-                            hash: "",
-                            parent: &save_cid,
-                            name: &label,
-                            before_ids,
-                            identity: identity.as_ref(),
-                        },
-                    )
-                    .await;
-                }
-                return Ok(ok(
-                    json!({ "success": true, "identity": identity, "message": format!("Saved \"{label}\" to your 115 cloud downloads folder"), "fileId": null, "parentCid": save_cid, "cleanupUnneeded": cleanup_unneeded, "cleanupPreserved": !cleanup_unneeded, "warning": if cleanup_unneeded { "" } else { "Cloud files were preserved; select them in Cloud to move them to Recycle Bin." } }),
-                ));
-            }
-            let detail = if jsv::truthy(d.get("error")) {
-                jsv::string(d.get("error"))
-            } else if d.get("errno").is_some() {
-                format!("errno {}", jsv::string(d.get("errno")))
-            } else {
-                "unknown".into()
-            };
-            cloud.invalidate_folder_cid(ctx, &cookie, YUN_DOWNLOADS_FOLDER, Some(&save_cid));
-            Ok(error(500, &format!("115 rejected the save ({detail}).")))
-        }
-    };
-
-    let fid = FID_IN_URL.captures(&url).map(|c| c[1].to_string());
-    let cid = CID_IN_URL.captures(&url).map(|c| c[1].to_string());
-    if let Some(exact) = fid.clone().or(cid) {
-        let kind = if fid.is_some() { "file" } else { "folder" };
-        if jsv::truthy(body.get("dryRun")) {
-            let item = if jsv::truthy(filename) {
-                filename.cloned().unwrap_or(Value::Null)
-            } else {
-                json!(format!("(by {kind} id)"))
-            };
-            return Ok(ok(
-                json!({ "success": true, "dryRun": true, "item": item, "id": exact, "kind": kind, "viaId": true }),
-            ));
-        }
-        let label = if jsv::truthy(filename) {
-            jsv::string(filename)
-        } else {
-            kind.to_string()
-        };
-        return receive_one(exact, label).await;
-    }
-    let target = super::share_lookup::find_share_file(
-        |params, timeout| {
-            let headers = recv_headers.clone();
-            async move {
-                let request = Req {
-                    query: params,
-                    headers,
-                    ..Req::get(
-                        "https://webapi.115.com/share/search",
-                        timeout.as_millis() as u64,
-                    )
-                };
-                tokio::select! {
-                    result = cloud.send(ctx, request) => result.map(|r| r.data),
-                    reason = abort.wait() => Err(reason),
-                }
-            }
-        },
-        &share_code,
-        &receive_code,
-        &jsv::string_or_empty(filename),
-        abort,
-        || cloud.now(),
-    )
-    .await?;
-    if jsv::truthy(body.get("dryRun")) {
-        return Ok(ok(
-            json!({ "success": true, "dryRun": true, "file": target.name, "fid": target.fid }),
-        ));
-    }
-    receive_one(target.fid, jsv::string(Some(&target.name))).await
 }
 
 async fn auth_status(cloud: &Arc<Cloud>, ctx: &Ctx) -> Out {
@@ -681,7 +395,6 @@ async fn qr_token(cloud: &Arc<Cloud>) -> Out {
     }
     .await;
     result.unwrap_or_else(|e| {
-        crate::log::log(format!("Error in /api/115/qr/token: {}", e.message));
         out(
             e.status.unwrap_or(502),
             json!({ "ok": false, "error": e.message }),
@@ -858,10 +571,6 @@ async fn qr_exchange(cloud: &Arc<Cloud>, attempt: &Arc<QrAttempt>) -> Result<Val
 
 static DUPLICATE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)任务已存在|重复|duplicate|already exists").unwrap());
-static ALREADY_GONE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)not\s*found|not\s*exist|deleted|cancelled|canceled|不存在|已删除").unwrap()
-});
-
 async fn offline_sign(cloud: &Cloud, ctx: &Ctx, cookie: &str) -> Result<api::Sign, CloudError> {
     cloud
         .get_offline_sign(ctx, cookie, 120_000, false)
@@ -1124,26 +833,10 @@ async fn add_work(
         }
     }
 
-    let task_fingerprint = if duplicate {
-        None
-    } else {
-        cloud
-            .fetch_offline_task_list(&ctx, &cookie, true)
-            .await
-            .ok()
-            .and_then(|list| {
-                api::find_task_by_hash(&list, &hash)
-                    .filter(|t| jsv::string(t.get("wp_path_id")) == jsv::string(Some(&folder_cid)))
-                    .and_then(api::task_fingerprint)
-            })
-    };
     cloud.key(&ctx, &cookie)?;
     let op_id = {
         let mut r = op.lock();
         r.state = if duplicate { "duplicate" } else { "confirmed" }.into();
-        r.ownership = if duplicate { "preexisting" } else { "created" }.into();
-        r.parent_cid = jsv::string_if_truthy(Some(&folder_cid));
-        r.task_fingerprint = task_fingerprint;
         r.id.clone()
     };
     let name = jsv::first_truthy(&[body.get("title"), data.get("name")])
@@ -1155,7 +848,6 @@ async fn add_work(
         &cookie,
         Tracked {
             owner,
-            operation_id: op_id.clone(),
             hash: hash.clone(),
             name: name.clone(),
             percent: 0.0,
@@ -1216,226 +908,6 @@ async fn offline_tasks(cloud: &Arc<Cloud>, ctx: &Ctx) -> Out {
     ok(json!({ "tasks": tasks, "backoff": backoff }))
 }
 
-async fn offline_lookup(cloud: &Arc<Cloud>, ctx: &Ctx, q: &Query) -> Result<Out, CloudError> {
-    let Some(hash) =
-        api::normalize_offline_hash(q.get("hash").map(|h| Value::String(h.clone())).as_ref())
-    else {
-        return Ok(error(400, "A valid BTIH hash is required."));
-    };
-    let ck = cloud.read_latest(ctx).await?;
-    if !ck.ok() {
-        return Ok(error(401, &login_unavailable(&ck.cookies.error)));
-    }
-    let list = cloud
-        .fetch_offline_task_list(ctx, ck.header(), true)
-        .await?;
-    let Some(remote) = api::find_task_by_hash(&list, &hash) else {
-        return Ok(out(
-            404,
-            json!({ "ok": false, "error": "115 task not found." }),
-        ));
-    };
-    let parent = jsv::digits(&jsv::string_if_truthy(remote.get("wp_path_id")));
-    let root = api::root_name(remote);
-    let (mut item, mut cloud_error) = (None, String::new());
-    if !parent.is_empty() && !root.is_empty() {
-        match cloud
-            .find_item_by_name(ctx, ck.header(), &parent, &root)
-            .await
-        {
-            Ok(found) => item = found,
-            Err(e) => cloud_error = e.message,
-        }
-    }
-    let percent = api::parse_percent(remote);
-    let status_text = jsv::first_truthy(&[remote.get("status_text"), remote.get("statusText")])
-        .cloned()
-        .unwrap_or_else(|| json!(""));
-    let task = json!({
-        "name": jsv::first_truthy(&[remote.get("name")]).cloned().unwrap_or_else(|| json!("")),
-        "percent": jsv::num(percent),
-        "status": remote.get("status"),
-        "statusText": status_text,
-        "done": api::remote_done(remote),
-        "parentCid": parent,
-        "rootName": root,
-        "taskFileId": Some(api::task_file_id(remote)).filter(|v| !v.is_empty()),
-        "deleteFileId": Some(api::delete_id(remote)).filter(|v| !v.is_empty()),
-        "delPath": jsv::first_truthy(&[remote.get("del_path")]).cloned().unwrap_or_else(|| json!("")),
-    });
-    let mut task = task;
-    if remote.get("status").is_none() {
-        task.as_object_mut().map(|t| t.remove("status"));
-    }
-    Ok(ok(json!({
-        "ok": true,
-        "hash": hash,
-        "task": task,
-        "cloudReady": item.is_some(),
-        "cloudMissing": item.is_none() && cloud_error.is_empty(),
-        "cloudError": cloud_error,
-        "cloudItem": item.map(|i| i.to_json()),
-    })))
-}
-
-async fn offline_cancel(cloud: &Arc<Cloud>, ctx: &Ctx, body: &Value) -> Out {
-    catch_status(
-        async {
-            let Some(hash) = api::normalize_offline_hash(body.get("hash")) else {
-                return Ok(error(400, "A valid BTIH hash is required."));
-            };
-            let ck = cloud.read_latest(ctx).await?;
-            if !ck.ok() {
-                return Ok(error(401, "Sign in to 115 before cancelling."));
-            }
-            let cookie = ck.header().to_string();
-            let owner = cloud.key(ctx, &cookie)?;
-            let operation_id = jsv::string(body.get("operationId"));
-            let (c, x, k, h, o) = (
-                cloud.clone(),
-                ctx.clone(),
-                cookie.clone(),
-                hash.clone(),
-                owner.clone(),
-            );
-            let result = cloud
-                .saves
-                .rollback(&owner, &operation_id, &hash, move |op| {
-                    cancel_work(c, x, k, h, o, op).boxed()
-                })
-                .await?;
-            cloud.key(ctx, &cookie)?;
-            Ok(ok(result))
-        }
-        .await,
-    )
-}
-
-async fn cancel_work(
-    cloud: Arc<Cloud>,
-    ctx: Ctx,
-    cookie: String,
-    hash: String,
-    owner: String,
-    op: super::save_ops::Operation,
-) -> Result<Value, CloudError> {
-    let (op_id, parent_cid, fingerprint) = {
-        let r = op.lock();
-        (
-            r.id.clone(),
-            r.parent_cid.clone(),
-            r.task_fingerprint.clone(),
-        )
-    };
-    let Some(fingerprint) = fingerprint else {
-        return Err(fail("This save's task identity could not be verified. Check Cloud before removing anything.", 409));
-    };
-    cloud.key(&ctx, &cookie)?;
-    let list = cloud.fetch_offline_task_list(&ctx, &cookie, true).await?;
-    cloud.key(&ctx, &cookie)?;
-    let remote = api::find_task_by_hash(&list, &hash).cloned();
-    let tracked_seq = {
-        let s = cloud.state.lock();
-        match s.offline_tasks.get(&hash) {
-            Some(t) if t.owner != owner || t.operation_id != op_id => {
-                return Err(fail(
-                    "This task belongs to a different save. Refresh Cloud before cancelling.",
-                    409,
-                ))
-            }
-            Some(t) => Some(t.seq),
-            None => None,
-        }
-    };
-    if let Some(remote) = &remote {
-        if api::task_fingerprint(remote).as_ref() != Some(&fingerprint) {
-            return Err(fail("The task was replaced or changed since this save. Check Cloud before removing anything.", 409));
-        }
-        if jsv::truthy(remote.get("wp_path_id"))
-            && jsv::string(remote.get("wp_path_id")) != parent_cid
-        {
-            return Err(fail(
-                "The task moved since this save. Check Cloud before removing anything.",
-                409,
-            ));
-        }
-        cloud.update_tracked(remote);
-    }
-    if remote.is_some() && !op.lock().task_delete_started {
-        let st = offline_sign(&cloud, &ctx, &cookie).await?;
-        let request = Req::post(
-            "https://115.com/web/lixian/?ct=lixian&ac=task_del",
-            form(&[
-                ("hash[0]", api::provider_task_hash(&hash)),
-                ("sign", jsv::string(Some(&st.sign))),
-                ("time", jsv::string(Some(&st.time))),
-                ("flag", "0".into()),
-            ]),
-            15000,
-        )
-        .headers(cloud.headers(&ctx, &cookie, true)?);
-
-        let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        op.lock().task_delete_started = true;
-        let sent = cloud
-            .send(&ctx, request.track_dispatch(dispatched.clone()))
-            .await;
-        if sent.is_err() && !dispatched.load(std::sync::atomic::Ordering::SeqCst) {
-            op.lock().task_delete_started = false;
-        }
-        let r = sent?;
-        cloud.key(&ctx, &cookie)?;
-        let data = r.body_or_empty();
-        let detail = detail_of(&data, "unknown");
-        let already_gone = ALREADY_GONE.is_match(&detail);
-        if !safety::successful(&data) && !already_gone {
-            if data.get("state") == Some(&Value::Bool(false)) {
-                op.lock().task_delete_started = false;
-            }
-            return Err(fail(format!("115 rejected cancellation ({detail})."), 502));
-        }
-    }
-    if let Some(seq) = tracked_seq {
-        if let Some(t) = cloud
-            .state
-            .lock()
-            .offline_tasks
-            .get_mut(&hash)
-            .filter(|t| t.seq == seq)
-        {
-            t.cancel_pending = true;
-        }
-    }
-
-    let mut warning = String::new();
-    let mut task_cancelled = false;
-    let after = cloud.fetch_offline_task_list(&ctx, &cookie, true).await;
-    cloud.key(&ctx, &cookie)?;
-    match after {
-        Ok(after) => {
-            if api::find_task_by_hash(&after, &hash).is_some() && warning.is_empty() {
-                warning = "115 still lists this task. Check Cloud; cancellation will not be submitted again.".into();
-            } else {
-                task_cancelled = true;
-            }
-        }
-        Err(e) => {
-            if warning.is_empty() {
-                warning = format!("Could not confirm task removal: {}", e.message);
-            }
-        }
-    }
-    cloud.key(&ctx, &cookie)?;
-    if task_cancelled {
-        cloud.state.lock().remove_task(&hash);
-        warning = "Task stopped. Cloud files were preserved; select them in Cloud to move them to Recycle Bin.".into();
-    }
-    cloud.clear_task_list_cache();
-    Ok(
-        json!({ "success": true, "hash": hash, "deletedFile": false, "deleteRequested": remote.is_some(), "taskCancelled": task_cancelled, "cleanupPreserved": task_cancelled, "warning": warning }),
-    )
-}
-
 const STALL_AFTER_MS: i64 = 5 * 60 * 1000;
 
 async fn offline_downloads(cloud: &Arc<Cloud>, ctx: &Ctx) -> Result<Out, CloudError> {
@@ -1494,71 +966,6 @@ async fn offline_downloads(cloud: &Arc<Cloud>, ctx: &Ctx) -> Result<Out, CloudEr
     }
     s.progress_seen = seen;
     Ok(ok(json!({ "ok": true, "tasks": tasks })))
-}
-
-async fn offline_remove(cloud: &Arc<Cloud>, ctx: &Ctx, body: &Value) -> Result<Out, CloudError> {
-    let Some(hash) = api::normalize_offline_hash(body.get("hash")) else {
-        return Ok(error(400, "A valid BTIH hash is required."));
-    };
-    let ck = cloud.read_latest(ctx).await?;
-    if !ck.ok() {
-        return Ok(error(401, "Sign in to 115 before removing a download."));
-    }
-    let cookie = ck.header().to_string();
-    let forget = || {
-        let mut s = cloud.state.lock();
-        s.remove_task(&hash);
-        s.progress_seen.remove(&hash);
-    };
-    let list = cloud.fetch_offline_task_list(ctx, &cookie, true).await?;
-    cloud.key(ctx, &cookie)?;
-    let Some(remote) = api::find_task_by_hash(&list, &hash).cloned() else {
-        forget();
-        return Ok(ok(
-            json!({ "success": true, "hash": hash, "removed": true, "alreadyGone": true }),
-        ));
-    };
-    if api::remote_done(&remote) && !api::remote_failed(&remote) {
-        return Ok(error(
-            409,
-            "This download already finished. Its files are in Cloud.",
-        ));
-    }
-    let st = offline_sign(cloud, ctx, &cookie).await?;
-    let request = Req::post(
-        "https://115.com/web/lixian/?ct=lixian&ac=task_del",
-        form(&[
-            ("hash[0]", api::provider_task_hash(&hash)),
-            ("sign", jsv::string(Some(&st.sign))),
-            ("time", jsv::string(Some(&st.time))),
-            ("flag", "0".into()),
-        ]),
-        15000,
-    )
-    .headers(cloud.headers(ctx, &cookie, true)?);
-    let r = cloud.send(ctx, request).await?;
-    cloud.key(ctx, &cookie)?;
-    let data = r.body_or_empty();
-    let detail = detail_of(&data, "unknown");
-    if !safety::successful(&data) && !ALREADY_GONE.is_match(&detail) {
-        return Err(fail(
-            format!("115 did not remove the download ({detail})."),
-            502,
-        ));
-    }
-    cloud.clear_task_list_cache();
-    let after = cloud.fetch_offline_task_list(ctx, &cookie, true).await?;
-    cloud.key(ctx, &cookie)?;
-    if api::find_task_by_hash(&after, &hash).is_some() {
-        return Err(fail(
-            "115 still lists this download. Try again in a moment.",
-            502,
-        ));
-    }
-    forget();
-    Ok(ok(
-        json!({ "success": true, "hash": hash, "removed": true }),
-    ))
 }
 
 async fn yun_list(cloud: &Arc<Cloud>, ctx: &Ctx, q: &Query) -> Result<Out, CloudError> {
@@ -1707,123 +1114,101 @@ async fn yun_list(cloud: &Arc<Cloud>, ctx: &Ctx, q: &Query) -> Result<Out, Cloud
             .iter()
             .filter_map(|(_, parent)| parent.clone())
             .collect();
-        match cache
+        if let Ok(true) = cache
             .reconcile(&owner, ticket, items.clone(), poster_scopes)
             .await
         {
-            Err(_) => {
-                crate::log::log("[Cloud posters] Could not update the local cache; existing artwork was preserved.");
-            }
-            Ok(false) => {}
-            Ok(true) => {
-                listing_store = Some((cache.clone(), owner.clone(), ticket));
+            listing_store = Some((cache.clone(), owner.clone(), ticket));
 
-                let pending = cache.pending(&owner).await.unwrap_or_default();
-                let observed = chrono::Utc::now().timestamp();
-                let tasks = if pending.iter().any(|save| !save.hash.is_empty()) {
-                    cloud.fetch_offline_task_list(ctx, cookie, false).await.ok()
-                } else {
-                    None
-                };
-                cloud.key(ctx, cookie)?;
-                if let Some(tasks) = &tasks {
-                    let mut states = HashMap::new();
-                    for task in tasks.iter() {
-                        let hash = api::task_hash(task);
-                        if !hash.is_empty() {
-                            *states.entry(hash).or_insert(true) &=
-                                api::remote_done(task) || api::remote_failed(task);
-                        }
+            let pending = cache.pending(&owner).await.unwrap_or_default();
+            let observed = chrono::Utc::now().timestamp();
+            let tasks = if pending.iter().any(|save| !save.hash.is_empty()) {
+                cloud.fetch_offline_task_list(ctx, cookie, false).await.ok()
+            } else {
+                None
+            };
+            cloud.key(ctx, cookie)?;
+            if let Some(tasks) = &tasks {
+                let mut states = HashMap::new();
+                for task in tasks.iter() {
+                    let hash = api::task_hash(task);
+                    if !hash.is_empty() {
+                        *states.entry(hash).or_insert(true) &=
+                            api::remote_done(task) || api::remote_failed(task);
                     }
-                    let _ = cache.reconcile_saves(&owner, states, observed).await;
                 }
-                let rows: Vec<_> = items
+                let _ = cache.reconcile_saves(&owner, states, observed).await;
+            }
+            let rows: Vec<_> = items
+                .iter()
+                .filter(|item| {
+                    item["parentCid"]
+                        .as_str()
+                        .is_some_and(|parent| complete.contains(parent))
+                })
+                .filter_map(|item| {
+                    Some(safety::Item {
+                        id: item["id"].as_str()?.to_owned(),
+                        parent_cid: item["parentCid"].as_str()?.to_owned(),
+                        name: item["name"].as_str()?.to_owned(),
+                        is_folder: item["isFolder"].as_bool()?,
+                        size: item["size"].as_f64().unwrap_or(0.0),
+                    })
+                })
+                .collect();
+            for save in pending {
+                let candidates: Vec<_> = rows
                     .iter()
                     .filter(|item| {
-                        item["parentCid"]
-                            .as_str()
-                            .is_some_and(|parent| complete.contains(parent))
+                        item.parent_cid == save.parent && !save.before_ids.contains(&item.id)
                     })
-                    .filter_map(|item| {
-                        Some(safety::Item {
-                            id: item["id"].as_str()?.to_owned(),
-                            parent_cid: item["parentCid"].as_str()?.to_owned(),
-                            name: item["name"].as_str()?.to_owned(),
-                            is_folder: item["isFolder"].as_bool()?,
-                            size: item["size"].as_f64().unwrap_or(0.0),
-                        })
-                    })
+                    .cloned()
                     .collect();
-                for save in pending {
-                    let candidates: Vec<_> = rows
-                        .iter()
-                        .filter(|item| {
-                            item.parent_cid == save.parent && !save.before_ids.contains(&item.id)
+                let root = if save.hash.is_empty() {
+                    api::match_item_by_name(&candidates, &save.name)
+                        .ok()
+                        .flatten()
+                } else {
+                    tasks
+                        .as_ref()
+                        .and_then(|list| api::find_task_by_hash(list, &save.hash))
+                        .filter(|task| {
+                            api::remote_done(task)
+                                && !api::remote_failed(task)
+                                && jsv::string(task.get("wp_path_id")) == save.parent
                         })
-                        .cloned()
-                        .collect();
-                    let root = if save.hash.is_empty() {
-                        api::match_item_by_name(&candidates, &save.name)
-                            .ok()
-                            .flatten()
-                    } else {
-                        tasks
-                            .as_ref()
-                            .and_then(|list| api::find_task_by_hash(list, &save.hash))
-                            .filter(|task| {
-                                api::remote_done(task)
-                                    && !api::remote_failed(task)
-                                    && jsv::string(task.get("wp_path_id")) == save.parent
-                            })
-                            .and_then(|task| {
-                                let id = api::task_file_id(task);
-                                if !id.is_empty() {
-                                    candidates
-                                        .iter()
-                                        .find(|item| item.id == id)
-                                        .filter(|item| {
-                                            api::match_item_by_name(
-                                                std::slice::from_ref(*item),
-                                                &api::root_name(task),
-                                            )
-                                            .ok()
-                                            .flatten()
-                                            .is_some()
-                                        })
-                                        .cloned()
-                                } else {
-                                    api::match_item_by_name(&candidates, &api::root_name(task))
+                        .and_then(|task| {
+                            let id = api::task_file_id(task);
+                            if !id.is_empty() {
+                                candidates
+                                    .iter()
+                                    .find(|item| item.id == id)
+                                    .filter(|item| {
+                                        api::match_item_by_name(
+                                            std::slice::from_ref(*item),
+                                            &api::root_name(task),
+                                        )
                                         .ok()
                                         .flatten()
-                                }
-                            })
-                    };
-                    if let Some(root) = root {
-                        if cache
-                            .bind(&owner, ticket, &save.id, &root.id, &root.name, &save.parent)
-                            .await
-                            .is_err()
-                        {
-                            crate::log::log("[Cloud posters] Could not associate the saved search with its downloaded item.");
-                        }
-                    }
+                                        .is_some()
+                                    })
+                                    .cloned()
+                            } else {
+                                api::match_item_by_name(&candidates, &api::root_name(task))
+                                    .ok()
+                                    .flatten()
+                            }
+                        })
+                };
+                if let Some(root) = root {
+                    let _ = cache
+                        .bind(&owner, ticket, &save.id, &root.id, &root.name, &save.parent)
+                        .await;
                 }
             }
         }
 
-        if let Ok(stats) = cache.stats(&owner).await {
-            for item in items.iter_mut() {
-                let Some(stat) = item["id"].as_str().and_then(|id| stats.get(id)).copied() else {
-                    continue;
-                };
-                if let Some(size) = stat.size.filter(|_| item["isFolder"] == json!(true)) {
-                    item["totalSize"] = jsv::num(size);
-                }
-                if let Some(mbps) = stat.mbps.filter(|m| *m > 0.0) {
-                    item["mbps"] = jsv::num(mbps);
-                }
-            }
-        }
+        apply_cached_stats(&cache, &owner, &mut items).await;
     }
     cloud.key(ctx, cookie)?;
     let listing = json!({
@@ -1836,20 +1221,37 @@ async fn yun_list(cloud: &Arc<Cloud>, ctx: &Ctx, q: &Query) -> Result<Out, Cloud
     });
 
     if let Some((cache, owner, ticket)) = listing_store {
-        if cache
+        let _ = cache
             .save_listing_for_ticket(
                 &owner,
                 ticket,
                 &listing,
                 chrono::Utc::now().timestamp_millis(),
             )
-            .await
-            .is_err()
-        {
-            crate::log::log("[Cloud] Could not keep this listing for the next launch.");
-        }
+            .await;
     }
     Ok(ok(listing))
+}
+
+async fn apply_cached_stats(
+    cache: &crate::engine::cloud_posters::Cache,
+    owner: &str,
+    items: &mut [Value],
+) {
+    let Ok(stats) = cache.stats(owner).await else {
+        return;
+    };
+    for item in items {
+        let Some(stat) = item["id"].as_str().and_then(|id| stats.get(id)) else {
+            continue;
+        };
+        if let Some(size) = stat.size.filter(|_| item["isFolder"] == true) {
+            item["totalSize"] = jsv::num(size);
+        }
+        if let Some(mbps) = stat.mbps.filter(|m| *m > 0.0) {
+            item["mbps"] = jsv::num(mbps);
+        }
+    }
 }
 
 async fn yun_list_saved(cloud: &Arc<Cloud>, ctx: &Ctx) -> Result<Out, CloudError> {
@@ -1868,18 +1270,8 @@ async fn yun_list_saved(cloud: &Arc<Cloud>, ctx: &Ctx) -> Result<Out, CloudError
     let Ok(Some((mut listing, at))) = cache.listing(&owner).await else {
         return missing();
     };
-    if let (Ok(stats), Some(items)) = (cache.stats(&owner).await, listing["items"].as_array_mut()) {
-        for item in items.iter_mut() {
-            let Some(stat) = item["id"].as_str().and_then(|id| stats.get(id)).copied() else {
-                continue;
-            };
-            if let Some(size) = stat.size.filter(|_| item["isFolder"] == json!(true)) {
-                item["totalSize"] = jsv::num(size);
-            }
-            if let Some(mbps) = stat.mbps.filter(|m| *m > 0.0) {
-                item["mbps"] = jsv::num(mbps);
-            }
-        }
+    if let Some(items) = listing["items"].as_array_mut() {
+        apply_cached_stats(&cache, &owner, items).await;
     }
     listing["saved"] = json!(true);
     listing["savedAt"] = json!(at);
@@ -1891,8 +1283,6 @@ fn parse_cid(value: Option<&String>) -> Option<String> {
     (!s.is_empty() && s.len() <= 19 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.to_string())
 }
 
-const FOLDER_BITRATE_DEADLINE: Duration = Duration::from_secs(20);
-
 fn stat_store(
     cloud: &Arc<Cloud>,
     ck: &super::session::Auth,
@@ -1901,16 +1291,13 @@ fn stat_store(
     let owner = crate::engine::subtitles::account(ck).ok()?;
     Some((crate::engine::cloud_posters::cache(&engine), owner))
 }
-async fn keep_stat(
+async fn keep_size(
     store: Option<(crate::engine::cloud_posters::Cache, String)>,
     item: &str,
-    stat: crate::engine::cloud_posters::Stat,
     value: f64,
 ) {
     let Some((cache, owner)) = store else { return };
-    if cache.keep_stat(&owner, item, stat, value).await.is_err() {
-        crate::log::log("[Cloud] Could not remember a measured size or bitrate; it will be measured again next time.");
-    }
+    let _ = cache.keep_size(&owner, item, value).await;
 }
 
 fn summary_bytes(summary: &Value) -> Option<f64> {
@@ -1977,277 +1364,8 @@ async fn folder_size(cloud: &Arc<Cloud>, ctx: &Ctx, q: &Query) -> Result<Out, Cl
     let Some(size) = summary_bytes(&summary) else {
         return Ok(error(502, "115 did not provide a folder size."));
     };
-    keep_stat(store, &cid, crate::engine::cloud_posters::Stat::Size, size).await;
+    keep_size(store, &cid, size).await;
     Ok(ok(json!({"ok":true,"size":jsv::num(size)})))
-}
-
-struct PendingProbe {
-    size: i64,
-    pickcode: String,
-    fallback: bool,
-    name: String,
-}
-
-async fn folder_bitrate(cloud: &Arc<Cloud>, ctx: &Ctx, q: &Query) -> Result<Out, CloudError> {
-    let Some(cid) = parse_cid(q.get("cid")) else {
-        return Ok(error(400, "cid must be a non-negative integer"));
-    };
-    let ck = cloud.read_latest(ctx).await?;
-    if !ck.ok() {
-        return Ok(error(401, "115 login unavailable."));
-    }
-    let store = stat_store(cloud, &ck);
-    if let Some((cache, owner)) = &store {
-        if let Ok(crate::engine::cloud_posters::Stats {
-            mbps: Some(mbps), ..
-        }) = cache.stat(owner, &cid).await
-        {
-            return Ok(ok(
-                json!({ "ok": true, "mbps": jsv::num(mbps), "files": 0, "partial": false }),
-            ));
-        }
-    }
-    let cookie = ck.header();
-
-    let deadline = tokio::time::Instant::now() + FOLDER_BITRATE_DEADLINE;
-    let (mut total_bytes, mut total_secs, mut files, mut listings) = (0f64, 0f64, 0i64, 0);
-
-    let mut partial = false;
-    let mut pending: Vec<PendingProbe> = Vec::new();
-    let mut queue: std::collections::VecDeque<String> =
-        std::collections::VecDeque::from([cid.clone()]);
-    while !queue.is_empty() && listings < 6 {
-        if listings > 0 && tokio::time::Instant::now() >= deadline {
-            partial = true;
-            break;
-        }
-        let c = queue.pop_front().unwrap_or_default();
-        listings += 1;
-        let listed = async {
-            let request = Req::get("https://webapi.115.com/files", 12000)
-                .query(&[
-                    ("aid", "1".into()),
-                    ("cid", c.clone()),
-                    ("o", "user_ptime".into()),
-                    ("asc", "0".into()),
-                    ("offset", "0".into()),
-                    ("show_dir", "1".into()),
-                    ("limit", "1000".into()),
-                    ("format", "json".into()),
-                ])
-                .headers(cloud.headers(ctx, cookie, false)?);
-            cloud.send(ctx, request).await
-        }
-        .await;
-        let items = match listed {
-            Ok(r) => r
-                .data
-                .get("data")
-                .filter(|d| jsv::truthy(Some(d)))
-                .cloned()
-                .unwrap_or_else(|| json!([])),
-            Err(e) if e.rate_limited() => {
-                return Ok(error(429, "115 is rate-limiting. Try again shortly."))
-            }
-            Err(_) if listings == 1 => {
-                return Ok(error(502, "Could not list this 115 folder. Try again."))
-            }
-            Err(_) => {
-                partial = true;
-                continue;
-            }
-        };
-        let Some(items) = items.as_array() else {
-            return Err(CloudError::plain("items is not iterable"));
-        };
-        for it in items {
-            if jsv::truthy(it.get("fid")) {
-                let size = jsv::int_or_zero(it.get("s"));
-                if size <= 0 {
-                    continue;
-                }
-                let pc = it.get("pc").filter(|v| jsv::truthy(Some(v)));
-                let name = jsv::string_if_truthy(it.get("n"));
-                if bitrate::is_cloud_video_file(it) {
-                    let play = bitrate::parse_play_seconds(it.get("play_long"));
-                    if play > 0.0 {
-                        total_bytes += size as f64;
-                        total_secs += play;
-                        files += 1;
-                    } else if let Some(pc) = pc {
-                        pending.push(PendingProbe {
-                            size,
-                            pickcode: jsv::string(Some(pc)),
-                            fallback: false,
-                            name,
-                        });
-                    }
-                } else if size >= 1_000_000_000 {
-                    if let Some(pc) = pc {
-                        pending.push(PendingProbe {
-                            size,
-                            pickcode: jsv::string(Some(pc)),
-                            fallback: true,
-                            name,
-                        });
-                    }
-                }
-            } else if jsv::truthy(it.get("cid")) && queue.len() + listings < 6 {
-                let child = jsv::string(it.get("cid"));
-                match bitrate::folder_enqueue_kind(&jsv::string_or_empty(it.get("n"))) {
-                    FolderKind::Skip => continue,
-                    FolderKind::Prefer => queue.push_front(child),
-                    FolderKind::Normal => queue.push_back(child),
-                }
-            }
-        }
-        if !queue.is_empty() && cloud.setup.pacing {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-    let any_real = pending.iter().any(|p| !p.fallback);
-    let mut usable: Vec<&PendingProbe> = pending
-        .iter()
-        .filter(|p| !any_real || !p.fallback)
-        .collect();
-    usable.sort_by_key(|p| std::cmp::Reverse(p.size));
-    let max_probes = (if usable.iter().any(|p| p.fallback) {
-        2
-    } else {
-        6
-    })
-    .min(usable.len());
-    for (i, it) in usable.iter().take(max_probes).enumerate() {
-        let Ok(play) =
-            tokio::time::timeout_at(deadline, cloud.get_play_seconds(ctx, cookie, &it.pickcode))
-                .await
-        else {
-            partial = true;
-            break;
-        };
-        let play = play?;
-        if play > 0.0 {
-            total_bytes += it.size as f64;
-            total_secs += play;
-            files += 1;
-        }
-        if i + 1 < max_probes && cloud.setup.pacing {
-            tokio::time::sleep(Duration::from_millis(180)).await;
-        }
-    }
-    if total_secs <= 0.0 {
-        let mut names: Vec<String> = Vec::new();
-        let mut push = |n: &str| {
-            let s = n.trim().to_string();
-            if !s.is_empty() && !names.contains(&s) {
-                names.push(s);
-            }
-        };
-        let mut sorted: Vec<&PendingProbe> = pending.iter().collect();
-        sorted.sort_by(|a, b| {
-            let ai = if bitrate::ISO_NAME.is_match(&a.name) {
-                0
-            } else {
-                1
-            };
-            let bi = if bitrate::ISO_NAME.is_match(&b.name) {
-                0
-            } else {
-                1
-            };
-            ai.cmp(&bi).then(b.size.cmp(&a.size))
-        });
-        for p in sorted {
-            push(&p.name);
-        }
-        push(&jsv::slice_utf16(
-            q.get("name").map(String::as_str).unwrap_or(""),
-            400,
-        ));
-        let mut secs = 0.0;
-        for n in &names {
-            let Ok(found) = tokio::time::timeout_at(deadline, cloud.tmdb_runtime_seconds(n)).await
-            else {
-                partial = true;
-                break;
-            };
-            secs = found;
-            if secs > 0.0 {
-                break;
-            }
-        }
-        if secs > 0.0 {
-            let pool: Vec<&PendingProbe> = pending
-                .iter()
-                .filter(|p| bitrate::ISO_NAME.is_match(&p.name) || !p.fallback)
-                .collect();
-            let sized: Vec<&PendingProbe> = if pool.is_empty() {
-                pending.iter().collect()
-            } else {
-                pool
-            };
-            total_bytes = sized.iter().map(|p| p.size).max().unwrap_or(0).max(0) as f64;
-            total_secs = secs;
-            files = if total_bytes > 0.0 { 1 } else { 0 };
-        }
-    }
-    let mbps = bitrate::mbps_from_size_duration(total_bytes, total_secs);
-
-    if mbps > 0.0 && !partial {
-        keep_stat(store, &cid, crate::engine::cloud_posters::Stat::Mbps, mbps).await;
-    }
-    Ok(ok(
-        json!({ "ok": true, "mbps": jsv::num(mbps), "files": files, "partial": partial }),
-    ))
-}
-
-async fn file_bitrate(cloud: &Arc<Cloud>, ctx: &Ctx, q: &Query) -> Result<Out, CloudError> {
-    let Some(pickcode) =
-        bitrate::parse_pickcode(q.get("pickcode").map(|v| Value::String(v.clone())).as_ref())
-    else {
-        return Ok(error(400, "pickcode is required"));
-    };
-    let size_hint = q
-        .get("size")
-        .and_then(|v| jsv::parse_int_str(v))
-        .unwrap_or(0);
-    let name = jsv::slice_utf16(q.get("name").map(String::as_str).unwrap_or(""), 400);
-    let ck = cloud.read_latest(ctx).await?;
-    if !ck.ok() {
-        return Ok(error(401, "115 login unavailable."));
-    }
-
-    let id = parse_cid(q.get("id"));
-    let store = id.as_ref().and_then(|_| stat_store(cloud, &ck));
-    if let (Some((cache, owner)), Some(id)) = (&store, &id) {
-        if let Ok(crate::engine::cloud_posters::Stats {
-            mbps: Some(mbps), ..
-        }) = cache.stat(owner, id).await
-        {
-            return Ok(ok(
-                json!({ "ok": true, "mbps": jsv::num(mbps), "size": size_hint }),
-            ));
-        }
-    }
-    let meta = match cloud.get_video_meta(ctx, ck.header(), &pickcode).await {
-        Ok(m) => m,
-        Err(e) if e.rate_limited() => {
-            return Ok(error(429, "115 is rate-limiting - try again shortly."))
-        }
-        Err(e) => return Ok(error(502, &format!("Video lookup failed: {}", e.message))),
-    };
-    let size = if size_hint != 0 { size_hint } else { meta.size };
-    let mut play = meta.play_long;
-    if play == 0.0 && bitrate::iso_runtime_lookup_allowed(&name) {
-        play = cloud.tmdb_runtime_seconds(&name).await;
-    }
-    let mbps = bitrate::mbps_from_size_duration(size as f64, play);
-    if let (Some(id), true) = (&id, mbps > 0.0) {
-        keep_stat(store, id, crate::engine::cloud_posters::Stat::Mbps, mbps).await;
-    }
-    Ok(ok(
-        json!({ "ok": true, "mbps": jsv::num(mbps), "playLong": jsv::num(play), "size": size }),
-    ))
 }
 
 async fn delete(cloud: &Arc<Cloud>, ctx: &Ctx, body: &Value) -> Result<Out, CloudError> {

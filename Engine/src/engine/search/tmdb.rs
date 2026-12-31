@@ -140,7 +140,7 @@ async fn same_title(keys: &mut Keys, item: &Value, title_key: &str) -> bool {
 }
 
 pub async fn resolve_title_identity(engine: &Shared, query: &str, pick: &Value) -> Value {
-    let mut value = resolve(engine, query, pick, true).await;
+    let mut value = resolve(engine, query, pick).await;
     if value.is_object()
         && value["id"] == pick["id"]
         && value["mediaType"] == "tv"
@@ -152,11 +152,7 @@ pub async fn resolve_title_identity(engine: &Shared, query: &str, pick: &Value) 
     value
 }
 
-pub async fn warm_title_identity(engine: &Shared, query: &str, pick: &Value) {
-    crate::engine::breaker::warm_up(resolve(engine, query, pick, false)).await;
-}
-
-async fn resolve(engine: &Shared, query: &str, pick: &Value, keep_failure: bool) -> Value {
+async fn resolve(engine: &Shared, query: &str, pick: &Value) -> Value {
     let raw_title = pick
         .get("title")
         .and_then(Value::as_str)
@@ -200,10 +196,10 @@ async fn resolve(engine: &Shared, query: &str, pick: &Value, keep_failure: bool)
             .cloned()
             .unwrap_or(Value::Null);
     }
-    let (cell, created) = {
+    let cell = {
         let mut cache = IDENTITY_CACHE.lock();
         match cache.get(&key) {
-            Some(entry) if entry.until > now_ms() => (entry.value.clone(), false),
+            Some(entry) if entry.until > now_ms() => entry.value.clone(),
             _ => {
                 let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
                 cache.shift_remove(&key);
@@ -217,19 +213,18 @@ async fn resolve(engine: &Shared, query: &str, pick: &Value, keep_failure: bool)
                 if cache.len() > 300 {
                     cache.shift_remove_index(0);
                 }
-                (cell, true)
+                cell
             }
         }
     };
     let task_engine = engine.clone();
     let task_token = token.clone();
-    let key_for_ttl = key.clone();
     let identity = cell
         .get_or_init(|| async move {
             let identity =
                 compute_identity(&task_engine, &title, &year, &media, id, &task_token).await;
             if !identity.is_null() {
-                if let Some(entry) = IDENTITY_CACHE.lock().get_mut(&key_for_ttl) {
+                if let Some(entry) = IDENTITY_CACHE.lock().get_mut(&key) {
                     entry.until = now_ms() + 24 * 60 * 60 * 1000;
                 }
             }
@@ -239,15 +234,6 @@ async fn resolve(engine: &Shared, query: &str, pick: &Value, keep_failure: bool)
         .clone();
     if crate::engine::credentials::tmdb_read_token(engine) != token {
         return Value::Null;
-    }
-    if identity.is_null() && created && !keep_failure {
-        let mut cache = IDENTITY_CACHE.lock();
-        if cache
-            .get(&key)
-            .is_some_and(|entry| std::sync::Arc::ptr_eq(&entry.value, &cell))
-        {
-            cache.shift_remove(&key);
-        }
     }
     identity
 }

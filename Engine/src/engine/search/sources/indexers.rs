@@ -1,12 +1,11 @@
 use super::runtime::{
-    self, cancellation, create_request_session, is_challenge, map_limit, normalize_row, now,
-    spread, AdapterOpts, Transport,
+    self, cancellation, is_challenge, map_limit, normalize_row, now, spread, AdapterOpts, Transport,
 };
+use super::torrentela::{self, BASE, SOURCE};
 use crate::engine::search::http::{Req, Resp};
 use crate::engine::search::task::{CrawlError, CrawlResult, Signal};
 use crate::engine::search::util::{js_string, squash, Row};
 use crate::engine::search::Log;
-use futures::future::BoxFuture;
 use indexmap::{IndexMap, IndexSet};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -15,7 +14,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub const DETAIL_TTL: i64 = 15 * 60 * 1000;
 pub const TTL: i64 = 15 * 60 * 1000;
 
 pub fn selector(css: &str) -> Selector {
@@ -55,63 +53,65 @@ pub fn category(title: &str, label: &str) -> &'static str {
     }
 }
 
-static DETAIL_IDENTITIES: Lazy<Mutex<IndexMap<String, (Row, i64)>>> =
-    Lazy::new(|| Mutex::new(IndexMap::new()));
+// Different sites have different parsers and independent cache limits.
+#[derive(Default)]
+struct DetailCache(Mutex<IndexMap<String, (Row, i64)>>);
 
-pub fn cached_detail_identity(source: &str, url: &str, opts: &AdapterOpts) -> Option<Row> {
-    if !opts.caching() {
-        return None;
-    }
-    let key = format!("{source}:{url}");
-    let mut cache = DETAIL_IDENTITIES.lock();
-    match cache.get(&key) {
-        Some((data, expires)) if *expires > now() => Some(data.clone()),
-        Some(_) => {
-            cache.shift_remove(&key);
-            None
+impl DetailCache {
+    fn get(&self, url: &str) -> Option<Row> {
+        let mut cache = self.0.lock();
+        match cache.get(url) {
+            Some((data, expires)) if *expires > now() => Some(data.clone()),
+            Some(_) => {
+                cache.shift_remove(url);
+                None
+            }
+            None => None,
         }
-        None => None,
     }
-}
 
-pub async fn resolve_detail_identity(
-    source: &str,
-    url: &str,
-    get: &HtmlGet,
-    opts: &AdapterOpts,
-) -> CrawlResult<Row> {
-    cancellation(opts.signal.as_ref())?;
-    if let Some(cached) = cached_detail_identity(source, url, opts) {
-        return Ok(cached);
-    }
-    let data = magnet_from(&get.get(url).await?);
-    cancellation(opts.signal.as_ref())?;
-    let hash = data
-        .as_ref()
-        .map(|d| {
-            runtime::info_hash(&crate::engine::search::util::str_or_empty(
-                runtime::first_truthy(d, &["info_hash", "magnet_link"]),
-            ))
-        })
-        .unwrap_or_default();
-    if hash.is_empty() {
-        return Err(CrawlError::new("detail page has no valid torrent hash"));
-    }
-    let mut identity = Map::new();
-    identity.insert("info_hash".into(), json!(hash));
-    if let Some(link) = data.as_ref().and_then(|d| d.get("magnet_link")) {
-        identity.insert("magnet_link".into(), link.clone());
-    }
-    if opts.caching() {
-        let mut cache = DETAIL_IDENTITIES.lock();
-        cache.insert(
-            format!("{source}:{url}"),
-            (identity.clone(), now() + DETAIL_TTL),
-        );
-        while cache.len() > 8192 {
+    fn insert(&self, url: &str, row: &Row) {
+        let mut cache = self.0.lock();
+        cache.insert(url.to_string(), (row.clone(), now() + TTL));
+        if cache.len() > 8192 {
             cache.shift_remove_index(0);
         }
     }
+}
+
+static TORRENTELA_DETAILS: Lazy<DetailCache> = Lazy::new(Default::default);
+static WATCHSOMUCH_DETAILS: Lazy<DetailCache> = Lazy::new(Default::default);
+
+pub(super) async fn resolved_link(
+    mut value: Row,
+    source: &str,
+    title: &str,
+) -> CrawlResult<(String, String)> {
+    let title = if title.is_empty() {
+        format!("{source} release")
+    } else {
+        title.to_string()
+    };
+    value.insert("title".into(), Value::String(title));
+    let row = normalize_row(&value, source)
+        .await
+        .ok_or_else(|| CrawlError::new(format!("{source} release has no valid magnet")))?;
+    Ok((
+        row["info_hash"].as_str().unwrap_or_default().to_owned(),
+        row["magnet_link"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+pub(super) async fn resolve_detail_identity(url: &str, get: &HtmlGet) -> CrawlResult<Row> {
+    cancellation(get.signal.as_ref())?;
+    if let Some(cached) = TORRENTELA_DETAILS.get(url) {
+        return Ok(cached);
+    }
+    let identity = magnet_from(&get.get(url).await?);
+    cancellation(get.signal.as_ref())?;
+    let identity =
+        identity.ok_or_else(|| CrawlError::new("detail page has no valid torrent hash"))?;
+    TORRENTELA_DETAILS.insert(url, &identity);
     Ok(identity)
 }
 
@@ -211,26 +211,22 @@ pub fn same_search(left: &url::Url, right: &url::Url, page_keys: &[&str]) -> boo
 
 pub struct HtmlGet {
     budget: Arc<runtime::RequestBudget>,
-    torrentela: bool,
     send: Transport,
     cookies: Mutex<HashMap<String, IndexMap<String, String>>>,
-    timeout: u64,
     signal: Option<crate::engine::search::task::Signal>,
 }
 
 impl HtmlGet {
-    pub fn new(engine: &crate::engine::Shared, source: &str, opts: &AdapterOpts) -> HtmlGet {
+    pub fn new(engine: &crate::engine::Shared, opts: &AdapterOpts) -> HtmlGet {
         HtmlGet {
-            torrentela: source == "Torrentela",
             budget: opts.budget.clone(),
-            send: create_request_session(opts.transport(engine, source), opts.signal.clone()),
+            send: opts.transport(engine, SOURCE),
             cookies: Mutex::new(HashMap::new()),
-            timeout: 10_000,
             signal: opts.signal.clone(),
         }
     }
 
-    pub async fn raw(&self, url: &str, headers: Vec<(String, String)>) -> CrawlResult<Resp> {
+    async fn raw(&self, url: &str) -> CrawlResult<String> {
         cancellation(self.signal.as_ref())?;
         let origin = url::Url::parse(url)
             .map(|u| u.origin().ascii_serialization())
@@ -238,7 +234,7 @@ impl HtmlGet {
         let mut req = Req::get(url)
             .text()
             .any_status()
-            .timeout(self.timeout)
+            .timeout(10_000)
             .header("Accept", "text/html,application/xhtml+xml");
         let jar = self
             .cookies
@@ -254,8 +250,11 @@ impl HtmlGet {
         if let Some(cookie) = jar {
             req = req.header("Cookie", cookie);
         }
-        req = req.headers(headers);
-        let response = (self.send)(req, self.signal.clone()).await?;
+        let response = crate::engine::search::task::guarded(
+            self.signal.as_ref(),
+            (self.send)(req, self.signal.clone()),
+        )
+        .await?;
         cancellation(self.signal.as_ref())?;
         let html = response.text();
         if is_challenge(&html) {
@@ -291,11 +290,11 @@ impl HtmlGet {
                 }
             }
         }
-        Ok(response)
+        Ok(html)
     }
 
     pub async fn get(&self, url: &str) -> CrawlResult<String> {
-        let html = if self.torrentela && crate::web::uses_session("Torrentela") {
+        let html = if crate::web::uses_session(SOURCE) {
             cancellation(self.signal.as_ref())?;
             let html = crate::engine::search::task::guarded(self.signal.as_ref(), async {
                 self.budget.run(crate::web::torrentela_page(url)).await
@@ -309,7 +308,7 @@ impl HtmlGet {
             }
             html
         } else {
-            self.raw(url, Vec::new()).await?.text()
+            self.raw(url).await?
         };
         if html.trim().is_empty() {
             return Err(CrawlError::new("empty or non-HTML response"));
@@ -370,28 +369,6 @@ pub struct Expansion {
     pub url: String,
     pub capacity: i64,
     pub source_count: usize,
-}
-
-pub type FirstPage = Arc<
-    dyn for<'a> Fn(
-            String,
-            String,
-            &'a AdapterOpts,
-            &'a HtmlGet,
-        ) -> BoxFuture<'a, CrawlResult<(String, Page)>>
-        + Send
-        + Sync,
->;
-pub type ParsePage =
-    Arc<dyn Fn(String, String) -> BoxFuture<'static, CrawlResult<Page>> + Send + Sync>;
-
-pub struct HtmlConfig {
-    pub name: &'static str,
-    pub bases: Vec<String>,
-    pub cache_detail_identity: bool,
-    pub pending_link: Option<fn(&str) -> CrawlResult<String>>,
-    pub first_page: FirstPage,
-    pub parse_page: ParsePage,
 }
 
 fn http_status_error(response: &Resp, message: impl Into<String>) -> CrawlError {
@@ -470,9 +447,8 @@ struct QueuedPage {
     expansion: Option<Expansion>,
 }
 
-pub async fn crawl_html(
+pub async fn fetch_torrentela_rows(
     engine: &crate::engine::Shared,
-    config: &HtmlConfig,
     keyword: &str,
     log: &Log,
     opts: &AdapterOpts,
@@ -481,142 +457,136 @@ pub async fn crawl_html(
     if query.is_empty() {
         return Ok(Vec::new());
     }
-    let get = HtmlGet::new(engine, config.name, opts);
-    let bases = opts.bases.clone().unwrap_or_else(|| config.bases.clone());
+    let get = HtmlGet::new(engine, opts);
     let state = Mutex::new(CrawlState::default());
     let report = || opts.report(state.lock().to_json());
-    let mut first: Option<(String, Page, String)> = None;
-    let mut last_error: Option<CrawlError> = None;
-    let mut rate_limit_error: Option<CrawlError> = None;
-    for candidate in &bases {
-        cancellation(opts.signal.as_ref())?;
-        match (config.first_page)(candidate.clone(), query.clone(), opts, &get).await {
-            Ok((url, page)) => {
-                first = Some((url, page, candidate.clone()));
-                break;
-            }
-            Err(err) => {
-                cancellation(opts.signal.as_ref())?;
-                log(&format!("{}: {candidate}: {}", config.name, err.message));
-                if rate_limit_error.is_none()
-                    && crate::engine::search::scheduler::is_rate_limit_error(&err)
-                {
-                    rate_limit_error = Some(err.clone());
-                }
-                let stop = super::additional::stops_alias_loop(&err);
-                last_error = Some(err);
-                if stop {
-                    break;
-                }
-            }
+    cancellation(opts.signal.as_ref())?;
+    let (first_url, first_page) = match torrentela::first_page(&query, opts, &get).await {
+        Ok(first) => first,
+        Err(err) => {
+            cancellation(opts.signal.as_ref())?;
+            log(&format!("{SOURCE}: {BASE}: {}", err.message));
+            let message = if err.message.is_empty() {
+                "no verified endpoint"
+            } else {
+                &err.message
+            };
+            let reason = format!("{SOURCE} unavailable: {message}");
+            state.lock().fail(reason.clone(), false);
+            report();
+            return Err(wrap_source_error(reason, Some(&err)));
         }
-    }
-    let Some((first_url, first_page, base)) = first else {
-        let reason = format!(
-            "{} unavailable: {}",
-            config.name,
-            last_error
-                .as_ref()
-                .map(|e| e.message.as_str())
-                .filter(|m| !m.is_empty())
-                .unwrap_or("no verified endpoint")
-        );
-        {
-            let mut s = state.lock();
-            s.partial = true;
-            s.reason = reason.clone();
-        }
-        report();
-        let cause = rate_limit_error.as_ref().or(last_error.as_ref());
-        return Err(wrap_source_error(reason, cause));
     };
     let base_url =
-        url::Url::parse(&base).map_err(|_| CrawlError::new(format!("Invalid URL: {base}")))?;
-    let all_rows: Mutex<Vec<Row>> = Mutex::new(Vec::new());
-    let seen_items: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
-    let mut seen_pages: HashSet<String> = HashSet::from([first_url.clone()]);
+        url::Url::parse(BASE).map_err(|_| CrawlError::new(format!("Invalid URL: {BASE}")))?;
+    let mut all_rows = Vec::new();
+    let mut seen_items = HashSet::new();
+    let mut seen_pages: HashSet<String> = HashSet::from([first_url]);
     let mut fingerprints: HashSet<String> = HashSet::new();
     let mut queue: Vec<QueuedPage> = Vec::new();
-    let detail_limit = 4;
-
-    macro_rules! consume {
-        ($page:expr, $expansion:expr) => {{
-            let page: Page = $page;
-            let expansion: Option<Expansion> = $expansion;
-
+    let mut pages: Vec<Option<(Page, Option<Expansion>)>> = vec![Some((first_page, None))];
+    loop {
+        for (page, expansion) in pages.into_iter().flatten() {
             cancellation(opts.signal.as_ref())?;
             state.lock().pages_fetched += 1;
             let mut keys: Vec<String> = page
                 .items
                 .iter()
-                .map(|item| crate::engine::search::util::str_or_empty(runtime::first_truthy(item, &["href", "info_hash", "magnet_link", "title"])))
+                .map(|item| {
+                    crate::engine::search::util::str_or_empty(runtime::first_truthy(
+                        item,
+                        &["href", "info_hash", "magnet_link", "title"],
+                    ))
+                })
                 .collect();
             keys.sort();
             let fingerprint = keys.join("|");
             let repeated = !fingerprint.is_empty() && fingerprints.contains(&fingerprint);
             if repeated && expansion.is_none() {
-                state.lock().fail("source repeated a search page; remaining coverage could not be verified".into(), false);
+                state.lock().fail(
+                    "source repeated a search page; remaining coverage could not be verified"
+                        .into(),
+                    false,
+                );
                 report();
-            } else {
-                if !fingerprint.is_empty() {
-                    fingerprints.insert(fingerprint);
-                }
-                for next in &page.next {
-                    if seen_pages.insert(next.clone()) {
-                        queue.push(QueuedPage { url: next.clone(), expansion: None });
-                    }
-                }
-                for more in &page.expansions {
-                    if seen_pages.insert(more.url.clone()) {
-                        queue.push(QueuedPage { url: more.url.clone(), expansion: Some(more.clone()) });
-                    }
-                }
-
-                if let Some(expansion) = &expansion {
-                    if repeated && expansion.source_count as i64 >= expansion.capacity && page.next.is_empty() {
-                        state.lock().fail("Increasing the result limit returned the same full page; the site may have ignored the larger limit".into(), false);
-                    }
-                }
-                if let Some(limit) = &page.listing_limit {
-                    let mut s = state.lock();
-                    s.listing_limit = Some(limit.clone());
-                    s.fail(limit.clone(),false);
-                }
-                let mut candidates = Vec::new();
-                for item in page.items {
-                    let key = crate::engine::search::util::str_or_empty(runtime::first_truthy(&item, &["info_hash", "magnet_link", "href", "title"]));
-                    if key.is_empty() || !seen_items.lock().insert(key) {
-                        continue;
-                    }
-                    if item.get("category").and_then(Value::as_str) == Some("Other") {
-                        continue;
-                    }
-                    candidates.push(item);
-                }
-
-                let filter_workers = 4;
-
-                let relevant = map_limit(candidates, filter_workers, |item, _| async move {
-                    let mut probe = item.clone();
-                    probe.insert("source".into(), json!(config.name));
-                    Ok::<_, CrawlError>(opts.filter(&probe).await.then_some(item))
-                }).await?.into_iter().flatten().collect();
-                let resolved = map_limit(relevant, detail_limit, |item, _| resolve_item(config, &get, &base_url, &state, opts, item)).await?;
-                let rows = runtime::dedupe_rows(resolved.into_iter().flatten().collect()).await;
-                all_rows.lock().extend(rows.iter().cloned());
-                if !rows.is_empty() {
-                    if let Some(on_rows) = &opts.on_rows {
-                        on_rows(rows).await?;
-                    }
-                }
-                report();
+                continue;
             }
-        }};
-    }
+            if !fingerprint.is_empty() {
+                fingerprints.insert(fingerprint);
+            }
+            for next in &page.next {
+                if seen_pages.insert(next.clone()) {
+                    queue.push(QueuedPage {
+                        url: next.clone(),
+                        expansion: None,
+                    });
+                }
+            }
+            for more in &page.expansions {
+                if seen_pages.insert(more.url.clone()) {
+                    queue.push(QueuedPage {
+                        url: more.url.clone(),
+                        expansion: Some(more.clone()),
+                    });
+                }
+            }
 
-    consume!(first_page, None);
-    opts.budget.check()?;
-    while !queue.is_empty() {
+            if let Some(expansion) = &expansion {
+                if repeated
+                    && expansion.source_count as i64 >= expansion.capacity
+                    && page.next.is_empty()
+                {
+                    state.lock().fail("Increasing the result limit returned the same full page; the site may have ignored the larger limit".into(), false);
+                }
+            }
+            if let Some(limit) = &page.listing_limit {
+                let mut s = state.lock();
+                s.listing_limit = Some(limit.clone());
+                s.fail(limit.clone(), false);
+            }
+            let mut candidates = Vec::new();
+            for item in page.items {
+                let key = crate::engine::search::util::str_or_empty(runtime::first_truthy(
+                    &item,
+                    &["info_hash", "magnet_link", "href", "title"],
+                ));
+                if key.is_empty() || !seen_items.insert(key) {
+                    continue;
+                }
+                if item.get("category").and_then(Value::as_str) == Some("Other") {
+                    continue;
+                }
+                candidates.push(item);
+            }
+
+            let filter_workers = 4;
+
+            let relevant = map_limit(candidates, filter_workers, |item, _| async move {
+                let mut probe = item.clone();
+                probe.insert("source".into(), json!(SOURCE));
+                Ok::<_, CrawlError>(opts.filter(&probe).await.then_some(item))
+            })
+            .await?
+            .into_iter()
+            .flatten()
+            .collect();
+            let resolved = map_limit(relevant, 4, |item, _| {
+                resolve_item(&base_url, &state, opts, item)
+            })
+            .await?;
+            let rows = runtime::dedupe_rows(resolved.into_iter().flatten().collect()).await;
+            all_rows.extend(rows.iter().cloned());
+            if !rows.is_empty() {
+                if let Some(on_rows) = &opts.on_rows {
+                    on_rows(rows).await?;
+                }
+            }
+            report();
+        }
+        opts.budget.check()?;
+        if queue.is_empty() {
+            break;
+        }
         cancellation(opts.signal.as_ref())?;
         let stop = state.lock().rate_limit_error.clone();
         if let Some(err) = stop {
@@ -626,12 +596,12 @@ pub async fn crawl_html(
         let take = queue.len().min(3);
         let chunk: Vec<QueuedPage> = queue.drain(..take).collect();
 
-        let fetched = map_limit(chunk, 3, |task, _| {
+        pages = map_limit(chunk, 3, |task, _| {
             let get = &get;
             let state = &state;
             async move {
                 let result = match get.get(&task.url).await {
-                    Ok(html) => (config.parse_page)(html, task.url.clone()).await,
+                    Ok(html) => torrentela::parse_torrentela_page(&html, &task.url).await,
                     Err(e) => Err(e),
                 };
                 match result {
@@ -651,25 +621,19 @@ pub async fn crawl_html(
             }
         })
         .await?;
-        for (page, expansion) in fetched.into_iter().flatten() {
-            consume!(page, expansion);
-        }
     }
     report();
-    let rows = runtime::dedupe_rows(all_rows.into_inner()).await;
+    let rows = runtime::dedupe_rows(all_rows).await;
     let s = state.into_inner();
     if let Some(err) = s.rate_limit_error {
         return Err(err);
     }
     if rows.is_empty() && s.failed_requests > 0 {
-        return Err(wrap_source_error(
-            format!("{}: {}", config.name, s.reason),
-            None,
-        ));
+        return Err(wrap_source_error(format!("{}: {}", SOURCE, s.reason), None));
     }
     log(&format!(
         "{}: {} unique releases across {} pages{}.",
-        config.name,
+        SOURCE,
         rows.len(),
         s.pages_fetched,
         if s.partial { " (partial)" } else { "" }
@@ -678,8 +642,6 @@ pub async fn crawl_html(
 }
 
 async fn resolve_item(
-    config: &HtmlConfig,
-    get: &HtmlGet,
     base: &url::Url,
     state: &Mutex<CrawlState>,
     opts: &AdapterOpts,
@@ -687,7 +649,7 @@ async fn resolve_item(
 ) -> CrawlResult<Option<Row>> {
     cancellation(opts.signal.as_ref())?;
     let attempt: CrawlResult<Option<Row>> = async {
-        let mut row = normalize_row(&item, Some(config.name)).await;
+        let mut row = normalize_row(&item, SOURCE).await;
         let href = crate::engine::search::util::str_or_empty(item.get("href"));
         if row.is_none() && !href.is_empty() {
             let detail = base
@@ -696,36 +658,15 @@ async fn resolve_item(
             if detail.origin() != base.origin() {
                 return Err(CrawlError::new("detail link changed to an unverified host"));
             }
-            let detail_url = detail.to_string();
-
-            let mut data = if config.cache_detail_identity {
-                cached_detail_identity(config.name, &detail_url, opts)
+            if let Some(data) = TORRENTELA_DETAILS.get(detail.as_str()) {
+                row = normalize_row(&spread(&item, &data), SOURCE).await;
             } else {
-                None
-            };
-            if data.is_none() && opts.defer_details {
-                if let Some(pending_link) = config.pending_link {
-                    let link = pending_link(detail.path())?;
-                    {
-                        let mut s = state.lock();
-                        s.deferred_details = Some(s.deferred_details.unwrap_or(0) + 1);
-                    }
-                    let mut pending = item.clone();
-                    pending.insert("magnet_link".into(), json!(link));
-                    return Ok(normalize_row(&pending, Some(config.name)).await);
-                }
+                let link = torrentela::pending_link(detail.path())?;
+                *state.lock().deferred_details.get_or_insert(0) += 1;
+                let mut pending = item;
+                pending.insert("magnet_link".into(), json!(link));
+                return Ok(normalize_row(&pending, SOURCE).await);
             }
-            if data.is_none() {
-                data = if config.cache_detail_identity {
-                    Some(resolve_detail_identity(config.name, &detail_url, get, opts).await?)
-                } else {
-                    magnet_from(&get.get(&detail_url).await?)
-                };
-            }
-            let Some(data) = data else {
-                return Err(CrawlError::new("detail page has no valid torrent hash"));
-            };
-            row = normalize_row(&spread(&item, &data), Some(config.name)).await;
         }
         let Some(row) = row else {
             return Err(CrawlError::new("no valid torrent hash"));
@@ -754,9 +695,6 @@ async fn resolve_item(
         }
     }
 }
-
-static HASH_CACHE: Lazy<Mutex<IndexMap<String, (Row, i64)>>> =
-    Lazy::new(|| Mutex::new(IndexMap::new()));
 
 pub struct Context {
     pub source: &'static str,
@@ -816,19 +754,20 @@ impl Context {
     }
 
     pub fn add_page(&self) {
-        let n = self.pages_fetched() + 1;
-        self.set_stat("pagesFetched", json!(n));
+        let mut stats = self.stats.lock();
+        let pages = stats
+            .get("pagesFetched")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        stats.insert("pagesFetched".into(), json!(pages + 1));
     }
 
     pub fn reason(&self) -> String {
         js_string(self.stats.lock().get("reason"))
     }
 
-    pub async fn get(&self, url: &str, timeout: Option<u64>) -> CrawlResult<String> {
-        let req = Req::get(url)
-            .text()
-            .timeout(timeout.unwrap_or(15_000))
-            .header("Accept", "*/*");
+    pub async fn get(&self, url: &str) -> CrawlResult<String> {
+        let req = Req::get(url).text().timeout(15_000).header("Accept", "*/*");
         Ok(get_page(&self.transport, req, self.opts.signal.as_ref())
             .await?
             .0)
@@ -842,10 +781,10 @@ impl Context {
         cancellation(self.opts.signal.as_ref())?;
         let mut fresh = Vec::new();
         for raw in batch {
-            let Some(row) = normalize_row(&raw, Some(self.source)).await else {
+            let Some(row) = normalize_row(&raw, self.source).await else {
                 continue;
             };
-            if self.opts.filter.is_some() && !self.opts.filter(&row).await {
+            if !self.opts.filter(&row).await {
                 continue;
             }
             let hash = js_string(row.get("info_hash"));
@@ -925,35 +864,75 @@ pub fn detail_hash(html: &str) -> Option<Row> {
     }
 }
 
-pub fn cached_detail(c: &Context, url: &str) -> Option<Row> {
-    if !c.opts.caching() {
-        return None;
-    }
-    let mut cache = HASH_CACHE.lock();
-    match cache.get(url) {
-        Some((value, expires)) if *expires > now() => Some(value.clone()),
-        Some(_) => {
-            cache.shift_remove(url);
-            None
-        }
-        None => None,
-    }
+pub(super) fn cached_detail(url: &str) -> Option<Row> {
+    WATCHSOMUCH_DETAILS.get(url)
 }
 
-pub async fn resolve_detail(c: &Context, url: &str) -> CrawlResult<Row> {
+pub(super) async fn resolve_detail(c: &Context, url: &str) -> CrawlResult<Row> {
     cancellation(c.opts.signal.as_ref())?;
-    let caching = c.opts.caching();
-    if let Some(cached) = cached_detail(c, url) {
+    if let Some(cached) = cached_detail(url) {
         return Ok(cached);
     }
-    let value = detail_hash(&c.get(url, None).await?)
+    let value = detail_hash(&c.get(url).await?)
         .ok_or_else(|| CrawlError::new("Release has no public magnet or info hash"))?;
-    if caching {
-        let mut cache = HASH_CACHE.lock();
-        cache.insert(url.to_string(), (value.clone(), now() + TTL));
-        while cache.len() > 8192 {
-            cache.shift_remove_index(0);
+    WATCHSOMUCH_DETAILS.insert(url, &value);
+    Ok(value)
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn deferred_and_cached_links_stay_on_the_verified_host() {
+        let base = url::Url::parse(BASE).unwrap();
+        let state = Mutex::new(CrawlState::default());
+        let opts = AdapterOpts::default();
+        let href = "/torrent/987654/example.html";
+        let item = |path: &str| runtime::row_of(json!({"title":"Sample", "href":path}));
+        let pending = resolve_item(&base, &state, &opts, item(href))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending["magnet_link"], format!("pending:torrentela:{href}"));
+        assert_eq!(state.lock().deferred_details, Some(1));
+
+        let url = base.join(href).unwrap();
+        let hash = "01234567".repeat(5);
+        let detail = magnet_from(&format!(r#"<input name="infohash" value="{hash}">"#)).unwrap();
+        TORRENTELA_DETAILS.insert(url.as_str(), &detail);
+        assert!(cached_detail(url.as_str()).is_none());
+        let row = resolve_item(&base, &state, &opts, item(href))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row["info_hash"], hash);
+        assert_eq!(state.lock().deferred_details, Some(1));
+        let foreign = item("https://example.invalid/torrent/987654/example.html");
+        assert!(resolve_item(&base, &state, &opts, foreign)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state.lock().partial);
+    }
+
+    #[tokio::test]
+    async fn detail_parsers_use_the_same_validated_output() {
+        let hash = "89abcdef".repeat(5);
+        assert!(magnet_from(&format!(
+            r#"<input name="infohash" value="{}">"#,
+            "b".repeat(40)
+        ))
+        .is_none());
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        let a = magnet_from(&format!(r#"<a href="{magnet}"></a>"#)).unwrap();
+        let b = detail_hash(&format!("<textarea>{magnet}</textarea>")).unwrap();
+        for (source, detail) in [(SOURCE, a), ("WatchSoMuch", b)] {
+            assert_eq!(
+                resolved_link(detail, source, "").await.unwrap(),
+                (hash.clone(), magnet.clone())
+            );
+            assert!(resolved_link(Row::new(), source, "Title").await.is_err());
         }
     }
-    Ok(value)
 }

@@ -1,5 +1,4 @@
 use super::db::{execute, query_rows, Db};
-use crate::log::log;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -31,28 +30,6 @@ CREATE TABLE IF NOT EXISTS torrent_alt_magnets (
   added_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(torrent_id, info_hash)
 );
-CREATE TABLE IF NOT EXISTS mini4k_subjects (
-  subject_url TEXT PRIMARY KEY,
-  subject_key TEXT NOT NULL,
-  subject_title TEXT NOT NULL,
-  subject_type TEXT,
-  release_year INTEGER,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-CREATE TABLE IF NOT EXISTS mini4k_subject_torrents (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  subject_url TEXT NOT NULL,
-  torrent_id INTEGER,
-  info_hash TEXT,
-  magnet_link TEXT,
-  torrent_path TEXT,
-  title TEXT NOT NULL,
-  title_key TEXT NOT NULL,
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(subject_url, title_key)
-);
 CREATE VIRTUAL TABLE IF NOT EXISTS torrents_fts USING fts5(
   title,
   content='torrents',
@@ -68,23 +45,6 @@ CREATE TABLE IF NOT EXISTS crawler_status (
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT
-);
-CREATE TABLE IF NOT EXISTS smart_stack_feedback (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  query TEXT NOT NULL,
-  query_norm TEXT NOT NULL,
-  feedback_group TEXT NOT NULL DEFAULT 'primary',
-  stack_key TEXT,
-  title_key TEXT NOT NULL,
-  torrent_id INTEGER,
-  info_hash TEXT,
-  title TEXT NOT NULL,
-  clean_title TEXT,
-  proposed_stack_key TEXT,
-  decision TEXT NOT NULL CHECK(decision IN ('include', 'discard')),
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(query_norm, feedback_group, title_key)
 );
 "#;
 
@@ -116,58 +76,14 @@ const INDEXES: &[(&str, &str)] = &[
         "idx_alt_magnets_info_hash",
         "torrent_alt_magnets(info_hash)",
     ),
-    ("idx_mini4k_subjects_key", "mini4k_subjects(subject_key)"),
-    (
-        "idx_mini4k_subjects_title",
-        "mini4k_subjects(subject_title)",
-    ),
-    (
-        "idx_mini4k_subject_torrents_subject",
-        "mini4k_subject_torrents(subject_url)",
-    ),
-    (
-        "idx_mini4k_subject_torrents_hash",
-        "mini4k_subject_torrents(info_hash)",
-    ),
-    (
-        "idx_mini4k_subject_torrents_path",
-        "mini4k_subject_torrents(torrent_path)",
-    ),
-    (
-        "idx_mini4k_subject_torrents_key",
-        "mini4k_subject_torrents(title_key)",
-    ),
-    (
-        "idx_mini4k_subject_torrents_torrent",
-        "mini4k_subject_torrents(torrent_id)",
-    ),
-    (
-        "idx_smart_stack_feedback_query",
-        "smart_stack_feedback(query_norm)",
-    ),
-    (
-        "idx_smart_stack_feedback_hash",
-        "smart_stack_feedback(info_hash)",
-    ),
-    (
-        "idx_smart_stack_feedback_decision",
-        "smart_stack_feedback(decision)",
-    ),
-    (
-        "idx_smart_stack_feedback_torrent",
-        "smart_stack_feedback(torrent_id)",
-    ),
 ];
 
 const REQUIRED_TABLES: &[&str] = &[
     "torrents",
     "torrent_alt_magnets",
-    "mini4k_subjects",
-    "mini4k_subject_torrents",
     "torrents_fts",
     "crawler_status",
     "settings",
-    "smart_stack_feedback",
 ];
 
 pub fn cjk_segment_sql(expr: &str) -> String {
@@ -296,8 +212,6 @@ fn setting(connection: &Connection, key: &str) -> rusqlite::Result<Option<String
 }
 
 pub fn prepare(connection: &Connection, db: &Db) -> rusqlite::Result<()> {
-    let started = std::time::Instant::now();
-
     let objects = query_rows(connection, "SELECT type, name, sql FROM sqlite_master", &[])?;
     let names: HashSet<String> = objects
         .iter()
@@ -394,9 +308,6 @@ pub fn prepare(connection: &Connection, db: &Db) -> rusqlite::Result<()> {
         transaction.commit()?;
     }
     db.cjk_fts_ready.store(cjk, Ordering::SeqCst);
-    if cjk {
-        log("[Database] CJK substring index active.");
-    }
 
     if setting(connection, "migration_tv_fix_done")?.is_none() {
         let transaction =
@@ -418,11 +329,6 @@ pub fn prepare(connection: &Connection, db: &Db) -> rusqlite::Result<()> {
     if columns.contains("release_company") {
         retire_label_indexes(connection)?;
     }
-    log(format!(
-        "[Database] Schema checked in {}ms ({} DDL statement group(s)).",
-        started.elapsed().as_millis(),
-        ddl.len() + stale as usize
-    ));
     Ok(())
 }
 
@@ -440,12 +346,7 @@ fn retire_label_indexes(connection: &Connection) -> rusqlite::Result<()> {
     }
     let transaction =
         rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
-    let filled = crate::engine::search::library::fill_unclassified_years(&transaction)?;
-    if filled > 0 {
-        log(format!(
-            "[Migration] Filled release years for {filled} unclassified rows."
-        ));
-    }
+    crate::engine::search::library::fill_unclassified_years(&transaction)?;
     for index in LABEL_INDEXES {
         transaction.execute_batch(&format!("DROP INDEX IF EXISTS {index}"))?;
     }
@@ -466,19 +367,12 @@ fn drop_label_columns(connection: &mut Connection) -> rusqlite::Result<()> {
     if present.is_empty() || setting(connection, LABELS_KEY)?.is_none() {
         return Ok(());
     }
-    let started = std::time::Instant::now();
-    log("[Migration] Removing the unused country, genre and studio columns (one time)...");
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for column in &present {
         transaction.execute_batch(&format!("ALTER TABLE torrents DROP COLUMN {column}"))?;
     }
     transaction.execute("DELETE FROM settings WHERE key = ?", [LABELS_KEY])?;
-    transaction.commit()?;
-    log(format!(
-        "[Migration] Removed them in {}ms.",
-        started.elapsed().as_millis()
-    ));
-    Ok(())
+    transaction.commit()
 }
 
 const RETIRED: &[&str] = &[
@@ -529,7 +423,6 @@ fn retire_sources(connection: &Connection) -> rusqlite::Result<()> {
     if setting(connection, RETIRE_KEY)?.is_some() {
         return Ok(());
     }
-    log("[Migration] Updating retired-source cache entries before startup (one time)...");
     let transaction =
         rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
     let placeholders = |n: usize| vec!["?"; n].join(",");
@@ -656,25 +549,17 @@ fn backfill_cjk_index(connection: &mut Connection, db: &Db) -> rusqlite::Result<
     )?;
     transaction.commit()?;
     db.cjk_fts_ready.store(true, Ordering::SeqCst);
-    log("[Migration] CJK substring index activated.");
     Ok(())
 }
 
 pub fn background(connection: &mut Connection, db: &Db) -> rusqlite::Result<()> {
-    if let Err(error) = backfill_cjk_index(connection, db) {
-        log(format!("[CJK Migration Error] {error}"));
-    }
-
-    if let Err(error) = drop_label_columns(connection) {
-        log(format!("[Migration Error] {error}"));
-    }
-    if std::env::var("FORCE_FTS_CHECK").as_deref() != Ok("1")
-        && setting(connection, "fts_index_verified_v2")?.is_some()
-    {
+    // Each optional migration can be retried on a later launch.
+    let _ = backfill_cjk_index(connection, db);
+    let _ = drop_label_columns(connection);
+    let force = std::env::var("FORCE_FTS_CHECK").as_deref() == Ok("1");
+    if !force && setting(connection, "fts_index_verified_v2")?.is_some() {
         return Ok(());
     }
-    log("[Migration] Verifying FTS5 against library content...");
-    let force = std::env::var("FORCE_FTS_CHECK").as_deref() == Ok("1");
 
     connection.execute(
         "DELETE FROM settings WHERE key = 'fts_index_verified_v2'",
@@ -708,9 +593,7 @@ pub fn background(connection: &mut Connection, db: &Db) -> rusqlite::Result<()> 
         "INSERT OR REPLACE INTO settings (key, value) VALUES ('fts_index_verified_v2', ?)",
         [chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)],
     )?;
-    transaction.commit()?;
-    log("[Migration] FTS5 index verified successfully.");
-    Ok(())
+    transaction.commit()
 }
 
 #[cfg(test)]

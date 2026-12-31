@@ -1,14 +1,13 @@
-use crate::engine::search::crawl_utils::guess_category;
+use super::runtime::{attach_activity, publication_date, row_of};
+use crate::engine::search::crawl_utils::{dedupe_torrent_rows, guess_category};
 use crate::engine::search::http::{self, Req, CRAWLER_UA};
 use crate::engine::search::library::write::save_torrents;
-use crate::engine::search::sources::runtime::row_of;
+use crate::engine::search::scheduler::is_rate_limit_error;
 use crate::engine::search::task::{CrawlError, CrawlResult};
 use crate::engine::search::util::{
-    encode_uri_component, format_bytes, int_or_zero, iso, js_string, number_or_zero, parse_date,
-    Row,
+    encode_uri_component, format_bytes, int_or_zero, js_string, number_or_zero, Row,
 };
 use crate::engine::search::{Log, ReportFn};
-use crate::engine::shared;
 use crate::engine::Shared;
 use serde_json::{json, Value};
 
@@ -18,33 +17,7 @@ const KNABEN_API: &str = "https://api.knaben.org/v1";
 const MOVIES: u32 = 3000000;
 const TV: u32 = 2000000;
 
-pub(crate) async fn source_meta(source: &str, seeders: Value, leechers: Value) -> Option<Value> {
-    match shared::call_blocking(
-        "result-activity.sourceMeta",
-        json!([source, seeders, leechers]),
-    ) {
-        Ok(value @ Value::String(_)) => Some(value),
-        _ => None,
-    }
-}
-
-pub(crate) fn publication_date(value: Option<&Value>) -> Option<String> {
-    let ms = match value? {
-        Value::Number(n) => n.as_i64(),
-        Value::String(s) => parse_date(s),
-        _ => None,
-    }?;
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
-        .filter(|d| d.timestamp() > 0)
-        .map(|_| iso(ms))
-}
-
-fn endpoint(engine: &Shared) -> String {
-    let _ = engine;
-    KNABEN_API.to_string()
-}
-
-async fn rows_from_hits(hits: &[Value]) -> CrawlResult<Vec<Row>> {
+fn rows_from_hits(hits: &[Value]) -> Vec<Row> {
     let mut rows = Vec::new();
     for h in hits {
         let Some(title) = h
@@ -90,12 +63,10 @@ async fn rows_from_hits(hits: &[Value]) -> CrawlResult<Vec<Row>> {
             "source": SOURCE,
             "published_date": published,
         }));
-        if let Some(meta) = source_meta(SOURCE, seeders, peers).await {
-            row.insert("resource_meta".into(), meta);
-        }
+        attach_activity(&mut row, SOURCE, seeders, peers);
         rows.push(row);
     }
-    Ok(rows)
+    rows
 }
 
 async fn category_hits(engine: &Shared, keyword: &str, category: u32) -> CrawlResult<Vec<Value>> {
@@ -111,7 +82,7 @@ async fn category_hits(engine: &Shared, keyword: &str, category: u32) -> CrawlRe
         "hide_unsafe": true,
         "hide_xxx": true
     });
-    let req = Req::post_json(endpoint(engine), body)
+    let req = Req::post_json(KNABEN_API, body)
         .header("Content-Type", "application/json")
         .header("User-Agent", CRAWLER_UA)
         .timeout(8000);
@@ -122,7 +93,7 @@ async fn category_hits(engine: &Shared, keyword: &str, category: u32) -> CrawlRe
         |left, backup| {
             let req = req.clone().timeout(left.as_millis() as u64);
             async move {
-                let response = http::send_copy(engine, Some(SOURCE), req, None, backup).await?;
+                let response = http::send(engine, SOURCE, req, backup).await?;
                 super::runtime::blocking(move || {
                     let mut data = response.data();
                     if let Some(Value::Array(hits)) = data.get_mut("hits") {
@@ -151,41 +122,59 @@ pub async fn search_with_report(
 ) -> CrawlResult<usize> {
     log(&format!("Querying Knaben API for \"{keyword}\"..."));
     let result = async {
-        let (movies, tv) = tokio::join!(category_hits(engine, keyword, MOVIES), category_hits(engine, keyword, TV));
-        let answered=usize::from(movies.is_ok())+usize::from(tv.is_ok());
-        let limited=[movies.as_ref().err(),tv.as_ref().err()].into_iter().flatten().find(|err|crate::engine::search::scheduler::is_rate_limit_error(err)).cloned();
-        let (movies, tv) = match (movies, tv) {
-            (Ok(movies), Ok(tv)) => (movies, tv),
-            (Ok(movies), Err(err)) => {
+        let (movies, tv) = tokio::join!(
+            category_hits(engine, keyword, MOVIES),
+            category_hits(engine, keyword, TV)
+        );
+        let (hits, failure) = match (movies, tv) {
+            (Ok(mut movies), Ok(tv)) => {
+                movies.extend(tv);
+                (movies, None)
+            }
+            (Ok(hits), Err(err)) => {
                 log(&format!("Knaben TV request failed: {}", err.message));
-                (movies, Vec::new())
+                (hits, Some(err))
             }
-            (Err(err), Ok(tv)) => {
+            (Err(err), Ok(hits)) => {
                 log(&format!("Knaben movie request failed: {}", err.message));
-                (Vec::new(), tv)
+                (hits, Some(err))
             }
-            (Err(movie_err), Err(tv_err)) => {
-                if crate::engine::search::scheduler::is_rate_limit_error(&tv_err) && !crate::engine::search::scheduler::is_rate_limit_error(&movie_err) {
-                    return Err(tv_err);
-                }
-                return Err(movie_err);
+            (Err(movie), Err(show)) => {
+                return Err(
+                    if is_rate_limit_error(&show) && !is_rate_limit_error(&movie) {
+                        show
+                    } else {
+                        movie
+                    },
+                );
             }
         };
-
-        let mut rows=rows_from_hits(&movies).await?;
-        let mut shows=rows_from_hits(&tv).await?;
-        let rejected=movies.len()+tv.len()-rows.len()-shows.len();
-        rows.append(&mut shows);
-        rows=crate::engine::search::crawl_utils::dedupe_torrent_rows(rows);
-        if let Some(report)=&report {
-            report(json!({"pagesRequested":2,"pagesFetched":answered,"rejected":rejected,"partial":answered<2||rejected>0,
-                "reason":if answered<2 {"A Knaben category failed."}else if rejected>0 {"Some Knaben rows were malformed."}else{""}}));
+        let rows = rows_from_hits(&hits);
+        let rejected = hits.len() - rows.len();
+        let rows = dedupe_torrent_rows(rows);
+        if let Some(report) = &report {
+            let reason = if failure.is_some() {
+                "A Knaben category failed."
+            } else if rejected > 0 {
+                "Some Knaben rows were malformed."
+            } else {
+                ""
+            };
+            report(json!({
+                "pagesRequested": 2, "pagesFetched": if failure.is_some() { 1 } else { 2 },
+                "rejected": rejected, "partial": !reason.is_empty(), "reason": reason
+            }));
         }
-        if rows.is_empty() && rejected>0{return Err(limited.unwrap_or_else(||CrawlError::new("Invalid Knaben results.")));}
-        log(&format!("Knaben search: Found {} results. Saving...", rows.len()));
-        let saved=save_torrents(engine, rows).await.map_err(CrawlError::new)?;
-        if let Some(err)=limited {return Err(err);}
-        Ok(saved)
+        let limited = failure.filter(is_rate_limit_error);
+        if rows.is_empty() && rejected > 0 {
+            return Err(limited.unwrap_or_else(|| CrawlError::new("Invalid Knaben results.")));
+        }
+        log(&format!(
+            "Knaben search: Found {} results. Saving...",
+            rows.len()
+        ));
+        let saved = save_torrents(engine, rows).await.map_err(CrawlError::new)?;
+        limited.map_or(Ok(saved), Err)
     }
     .await;
     if let Err(err) = &result {
@@ -197,13 +186,13 @@ pub async fn search_with_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn bad_optional_date_is_unknown() {
+    #[test]
+    fn bad_optional_date_is_unknown() {
         let hits = vec![
             json!({"title":"Example","hash":"a".repeat(40),"bytes":500,"date":"not a date"}),
             json!({"title":"Other","bytes":2,"hash":"invalid"}),
         ];
-        let rows = rows_from_hits(&hits).await.unwrap();
+        let rows = rows_from_hits(&hits);
         assert_eq!(rows.len(), 1);
         assert!(rows[0]["published_date"].is_null());
     }

@@ -17,7 +17,6 @@ use crate::engine::search::util::{
 };
 use crate::engine::search::Log;
 use crate::engine::Shared;
-use crate::log::log as console_log;
 use crate::re;
 use futures::FutureExt;
 use serde_json::{json, Value};
@@ -211,9 +210,6 @@ pub async fn get_raw_url(engine: &Shared, file_path: &str) -> CrawlResult<Option
             format!("{parent}/")
         }
     );
-    if real_path != file_path {
-        console_log(format!("[AList self-heal] \"{base}\" → \"{real_path}\""));
-    }
     resolve_path(engine, &real_path).await
 }
 

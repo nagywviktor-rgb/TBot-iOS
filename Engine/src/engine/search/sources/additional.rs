@@ -1,33 +1,21 @@
 use super::runtime::{cancellation, AdapterOpts, OnRows, RowFilter};
-use super::{torrentela, watchsomuch};
+use super::{indexers, watchsomuch};
 use crate::engine::search::library::write::save_torrents;
 use crate::engine::search::task::{current_signal, CrawlError, CrawlResult, Signal};
 use crate::engine::search::util::{js_string, json_num, nfkc, number_or_zero, squash, truthy, Row};
 use crate::engine::search::{Log, ReportFn};
 use crate::engine::shared;
 use crate::engine::Shared;
-use futures::future::BoxFuture;
 use futures::FutureExt;
 use futures::{stream, StreamExt};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub use crate::engine::native_shared::catalogue::ADDITIONAL_SOURCES;
-
-pub struct SearchOptions {
-    pub listing_filter: Option<Value>,
-    pub category: String,
-    pub defer_details: bool,
-    pub signal: Option<Signal>,
-    pub report: Option<ReportFn>,
-}
-
-pub fn search_keywords(keywords: &[String], identity: Option<&Value>) -> Vec<String> {
+fn search_keywords(keywords: &[String], identity: Option<&Value>) -> Vec<String> {
     let mut all: Vec<String> = keywords.to_vec();
     if let Some(aliases) = identity
         .and_then(|i| i.get("searchAliases"))
@@ -59,13 +47,12 @@ pub fn search_keywords(keywords: &[String], identity: Option<&Value>) -> Vec<Str
     out
 }
 
-pub async fn create_listing_filter(options: Value) -> RowFilter {
+async fn create_listing_filter(mut options: Value) -> RowFilter {
     if !options.get("query").is_some_and(truthy) {
         return Arc::new(|_| async { true }.boxed());
     }
-    let mut opts = options.clone();
     if !options.get("exactPickMeta").is_some_and(truthy) {
-        opts["exactPickMeta"] = shared::call(
+        options["exactPickMeta"] = shared::call(
             "stack-filter.pickMetaFromSearch",
             json!([options.get("query"), options.get("category")]),
         )
@@ -73,7 +60,7 @@ pub async fn create_listing_filter(options: Value) -> RowFilter {
         .unwrap_or(Value::Null);
     }
     let memo: Arc<Mutex<HashMap<String, bool>>> = Arc::default();
-    let opts = Arc::new(opts);
+    let opts = Arc::new(options);
     Arc::new(move |row: Row| {
         let memo = memo.clone();
         let opts = opts.clone();
@@ -112,13 +99,7 @@ pub async fn create_listing_filter(options: Value) -> RowFilter {
                     memo.lock().insert(title, belongs);
                     belongs
                 }
-
-                Err(error) => {
-                    crate::log::log(format!(
-                        "[Search] Listing relevance check failed; keeping \"{title}\": {error}"
-                    ));
-                    true
-                }
+                Err(_) => true,
             }
         }
         .boxed()
@@ -137,126 +118,48 @@ fn merge_reasons(values: &[Option<&Value>]) -> String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdditionalSource {
+pub enum AdditionalSource {
     WatchSoMuch,
     Torrentela,
 }
 
 impl AdditionalSource {
-    const ALL: [AdditionalSource; 2] =
-        [AdditionalSource::WatchSoMuch, AdditionalSource::Torrentela];
+    pub const ALL: [Self; 2] = [Self::WatchSoMuch, Self::Torrentela];
 
-    fn parse(name: &str) -> Option<AdditionalSource> {
-        AdditionalSource::ALL
-            .into_iter()
-            .find(|source| source.name() == name)
-    }
-
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
-            AdditionalSource::WatchSoMuch => "WatchSoMuch",
-            AdditionalSource::Torrentela => "Torrentela",
+            Self::WatchSoMuch => watchsomuch::SOURCE,
+            Self::Torrentela => super::torrentela::SOURCE,
         }
     }
 
-    fn overlaps_title_queries(self) -> bool {
-        self == AdditionalSource::Torrentela
+    pub fn is_progressive(name: &str) -> bool {
+        Self::ALL.iter().any(|source| source.name() == name)
     }
-}
 
-struct QueryPlan {
-    identity: Option<Value>,
-    category: String,
-    media_type: String,
-    queries: Vec<String>,
-}
-
-async fn plan_queries(
-    source: AdditionalSource,
-    keywords: &[String],
-    options: &SearchOptions,
-) -> CrawlResult<QueryPlan> {
-    let identity = options
-        .listing_filter
-        .as_ref()
-        .and_then(|f| f.get("exactPickMeta"))
-        .filter(|v| truthy(v))
-        .cloned();
-    let category = if !options.category.is_empty() {
-        options.category.clone()
-    } else {
-        options
-            .listing_filter
-            .as_ref()
-            .and_then(|f| f.get("category"))
-            .and_then(Value::as_str)
-            .unwrap_or("All")
-            .to_string()
-    };
-    let media_type = match identity
-        .as_ref()
-        .and_then(|i| i.get("mediaType"))
-        .and_then(Value::as_str)
-        .filter(|m| !m.is_empty())
-    {
-        Some(m) => m.to_string(),
-        None => shared::call("stack-filter.mediaTypeFromSuggestion", json!([category]))
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default(),
-    };
-    let mut queries = search_keywords(keywords, identity.as_ref());
-    let imdb = identity
-        .as_ref()
-        .and_then(|i| i.get("imdbId"))
-        .filter(|v| truthy(v))
-        .map(|v| js_string(Some(v)));
-    if queries.is_empty() && source == AdditionalSource::WatchSoMuch {
-        if let Some(imdb) = &imdb {
-            queries = vec![imdb.clone()];
+    pub fn queries(self, keywords: &[String], listing: &Value) -> Vec<String> {
+        let identity = listing.get("exactPickMeta").filter(|v| truthy(v));
+        let mut queries = search_keywords(keywords, identity);
+        if self == Self::WatchSoMuch {
+            if let Some(imdb) = identity.and_then(|i| i.get("imdbId")).filter(|v| truthy(v)) {
+                // The ID already selects the film. Only one catalogue query is needed.
+                if queries.is_empty() {
+                    queries.push(js_string(Some(imdb)));
+                }
+                queries.truncate(1);
+            }
         }
-    }
-    if queries.is_empty() {
-        return Err(CrawlError::new(format!(
-            "{}: no usable title translation is available",
-            source.name()
-        )));
-    }
-
-    if imdb.is_some() && source == AdditionalSource::WatchSoMuch {
-        queries.truncate(1);
-    }
-    Ok(QueryPlan {
-        identity,
-        category,
-        media_type,
-        queries,
-    })
-}
-
-impl QueryPlan {
-    fn listing(&self, options: &SearchOptions) -> Value {
-        options.listing_filter.clone().unwrap_or_else(|| {
-            let query = self
-                .identity
-                .as_ref()
-                .and_then(|i| i.get("title"))
-                .filter(|v| truthy(v))
-                .cloned()
-                .unwrap_or_else(|| json!(self.queries[0]));
-            json!({ "query": query, "category": self.category, "exactPickMeta": self.identity })
-        })
+        queries
     }
 }
 
 struct Coverage {
     queries: Mutex<IndexMap<String, Value>>,
-    outer: Option<ReportFn>,
+    outer: ReportFn,
 }
 
 impl Coverage {
-    fn new(outer: Option<ReportFn>) -> Arc<Coverage> {
+    fn new(outer: ReportFn) -> Arc<Coverage> {
         Arc::new(Coverage {
             queries: Mutex::default(),
             outer,
@@ -302,9 +205,7 @@ impl Coverage {
                 "listingLimit": values.iter().find_map(|v| v.get("listingLimit").filter(|s| truthy(s)).cloned()).unwrap_or(Value::Null),
             })
         };
-        if let Some(report) = &self.outer {
-            report(aggregate);
-        }
+        (self.outer)(aggregate);
     }
 
     fn for_query(self: &Arc<Self>, query: &str) -> ReportFn {
@@ -338,10 +239,8 @@ fn combined_signal(signal: Option<Signal>) -> (Option<Signal>, Option<AbortRelay
     }
 }
 
-type Save = Arc<dyn Fn(Vec<Row>) -> BoxFuture<'static, Result<usize, String>> + Send + Sync>;
-
 struct ResultSink {
-    save: Save,
+    engine: Shared,
     media_type: String,
     signal: Option<Signal>,
     seen: Mutex<IndexMap<String, Row>>,
@@ -351,13 +250,8 @@ struct ResultSink {
 
 impl ResultSink {
     fn for_source(engine: &Shared, media_type: String, signal: Option<Signal>) -> ResultSink {
-        let engine = engine.clone();
-        let save: Save = Arc::new(move |rows: Vec<Row>| {
-            let engine = engine.clone();
-            async move { save_torrents(&engine, rows).await }.boxed()
-        });
         ResultSink {
-            save,
+            engine: engine.clone(),
             media_type,
             signal,
             seen: Mutex::default(),
@@ -451,7 +345,7 @@ impl ResultSink {
             rows: rows.clone(),
             armed: true,
         };
-        match (self.save)(rows).await {
+        match save_torrents(&self.engine, rows).await {
             Ok(saved) => {
                 guard.armed = false;
                 {
@@ -482,52 +376,47 @@ impl ResultSink {
 
 pub async fn search_source(
     engine: &Shared,
-    name: &str,
-    keywords: &[String],
+    source: AdditionalSource,
+    queries: &[String],
     log: &Log,
-    options: SearchOptions,
+    listing: Value,
+    signal: Option<Signal>,
+    report: ReportFn,
 ) -> CrawlResult<usize> {
-    let Some(source) = AdditionalSource::parse(name) else {
-        return Err(CrawlError::new(format!("Unknown source: {name}")));
-    };
-    let plan = plan_queries(source, keywords, &options).await?;
-    let coverage = Coverage::new(options.report.clone());
-    let (signal, _relay) = combined_signal(options.signal.clone());
-    let listing_options = plan.listing(&options);
-    let filter = create_listing_filter(listing_options).await;
-    let sink = Arc::new(ResultSink::for_source(
-        engine,
-        plan.media_type.clone(),
-        signal.clone(),
-    ));
-    let requested_year = options
-        .listing_filter
+    let identity = listing.get("exactPickMeta").filter(|v| truthy(v)).cloned();
+    let category = listing["category"].as_str().unwrap_or("All").to_owned();
+    let media_type = match identity
         .as_ref()
-        .and_then(|f| f.get("query"))
+        .and_then(|i| i.get("mediaType"))
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    {
+        Some(m) => m.to_string(),
+        None => shared::call("stack-filter.mediaTypeFromSuggestion", json!([category]))
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default(),
+    };
+    let requested_year = listing
+        .get("query")
         .and_then(Value::as_str)
         .and_then(|q| crate::re!(r"\b(?:19|20)[0-9]{2}\b").find_iter(q).last())
         .map(|m| m.as_str().to_owned());
+    let coverage = Coverage::new(report);
+    let (signal, _relay) = combined_signal(signal);
+    let filter = create_listing_filter(listing).await;
+    let sink = Arc::new(ResultSink::for_source(engine, media_type, signal.clone()));
     let opts = AdapterOpts {
         requested_year,
         signal,
         filter: Some(filter),
         on_rows: Some(sink.on_rows()),
-        defer_details: options.defer_details,
-        identity: plan.identity.clone(),
-        category: plan.category.clone(),
+        identity,
+        category,
         ..Default::default()
     };
-    let fetch = move |query: String, opts: AdapterOpts| async move {
-        match source {
-            AdditionalSource::WatchSoMuch => {
-                watchsomuch::fetch_watchsomuch_rows(engine, &query, log, &opts).await
-            }
-            AdditionalSource::Torrentela => {
-                torrentela::fetch_torrentela_rows(engine, &query, log, &opts).await
-            }
-        }
-    };
-    run_aliases(source, &plan.queries, &coverage, &sink, log, opts, fetch).await
+    run_aliases(source, queries, &coverage, &sink, log, opts).await
 }
 
 struct AliasAbort(Signal);
@@ -539,19 +428,14 @@ impl Drop for AliasAbort {
     }
 }
 
-async fn run_aliases<F, Fut>(
+async fn run_aliases(
     source: AdditionalSource,
     queries: &[String],
     coverage: &Arc<Coverage>,
     sink: &ResultSink,
     log: &Log,
     opts: AdapterOpts,
-    fetch: F,
-) -> CrawlResult<usize>
-where
-    F: Fn(String, AdapterOpts) -> Fut,
-    Fut: Future<Output = CrawlResult<Vec<Row>>>,
-{
+) -> CrawlResult<usize> {
     let name = source.name();
     let signal = opts.signal.clone();
 
@@ -559,7 +443,7 @@ where
     let _abort = AliasAbort(local.clone());
     let mut failures: Vec<CrawlError> = Vec::new();
     let mut completed = 0;
-    let concurrent = source.overlaps_title_queries();
+    let concurrent = source == AdditionalSource::Torrentela;
     let concurrency = if concurrent { 2 } else { 1 };
     let pending: Vec<_> = queries
         .iter()
@@ -583,13 +467,21 @@ where
             } else {
                 query_opts.on_rows = opts.on_rows.clone();
             }
-            let fetch = &fetch;
             let local = &local;
             let query_key = query.clone();
             async move {
                 cancellation(Some(local))?;
                 coverage.report(&query, json!({ "pagesFetched": 0 }));
-                let rows = fetch(query.clone(), query_opts).await?;
+                let rows = match source {
+                    AdditionalSource::WatchSoMuch => {
+                        watchsomuch::fetch_watchsomuch_rows(&sink.engine, &query, log, &query_opts)
+                            .await
+                    }
+                    AdditionalSource::Torrentela => {
+                        indexers::fetch_torrentela_rows(&sink.engine, &query, log, &query_opts)
+                            .await
+                    }
+                }?;
                 cancellation(Some(local))?;
                 sink.deliver(rows).await
             }
@@ -652,5 +544,30 @@ fn forget_unsaved(seen: &mut IndexMap<String, Row>, rows: &[Row]) {
         if seen.get(&hash).is_some_and(|r| r == row) {
             seen.shift_remove(&hash);
         }
+    }
+}
+
+#[cfg(test)]
+mod planning_tests {
+    use super::*;
+
+    #[test]
+    fn progressive_sources_keep_alias_order_and_imdb_fallback() {
+        use AdditionalSource::*;
+        let listing = json!({"exactPickMeta":{"imdbId":"tt1234567","searchAliases":["Other", "EXAMPLE", "Other (2020)"]}});
+        let terms = vec!["Example (2020)".to_owned()];
+        assert_eq!(WatchSoMuch.queries(&terms, &listing), ["Example"]);
+        assert_eq!(Torrentela.queries(&terms, &listing), ["Example", "Other"]);
+        let id_only = json!({"exactPickMeta":{"imdbId":"tt1234567"}});
+        assert_eq!(WatchSoMuch.queries(&[], &id_only), ["tt1234567"]);
+        assert!(Torrentela.queries(&[], &id_only).is_empty());
+        let live = crate::engine::native_shared::catalogue::LIVE;
+        assert_eq!(
+            live.iter()
+                .copied()
+                .filter(|s| AdditionalSource::is_progressive(s))
+                .collect::<Vec<_>>(),
+            AdditionalSource::ALL.map(|s| s.name())
+        );
     }
 }

@@ -13,10 +13,6 @@ use std::sync::Arc;
 
 static YEAR: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[0-9]{4}$").unwrap());
 
-fn saved_wall_key(media: &str, page: i64) -> String {
-    format!("saved-opening-v1:{media}:{page}")
-}
-
 struct Source {
     endpoint: String,
     kind: String,
@@ -72,20 +68,11 @@ fn feed_sources(media: &str) -> Vec<Source> {
     sources
 }
 
+#[derive(Clone)]
 struct Stream {
     kind: String,
     next: Option<i64>,
     items: VecDeque<Title>,
-}
-
-impl Clone for Stream {
-    fn clone(&self) -> Self {
-        Stream {
-            kind: self.kind.clone(),
-            next: self.next,
-            items: self.items.clone(),
-        }
-    }
 }
 
 struct SessionData {
@@ -454,89 +441,14 @@ impl Service {
         Ok(result)
     }
 
-    fn without_likes(&self, items: Vec<Title>, media: &str) -> Result<Vec<Title>, Failure> {
-        // The iPhone keeps current Likes separately. A damaged legacy file
-        // must not turn a valid discovery response into a server error.
-        let liked = self.store.keys().unwrap_or_default();
-        Ok(items
+    fn without_likes(&self, items: Vec<Title>, media: &str) -> Vec<Title> {
+        let liked = self.legacy_likes.keys().unwrap_or_default();
+        items
             .into_iter()
             .filter(|t| {
                 !liked.contains(&key_of(t)) && (media == "all" || s(t, "mediaType") == media)
             })
-            .collect())
-    }
-
-    pub async fn opening_page(self: &Arc<Self>, media: &str, page: f64) -> Result<Value, Failure> {
-        let page = Self::check_feed(media, page)?;
-        if page > 2 {
-            return Err(Failure::new(400, "Invalid Discovery opening page."));
-        }
-        let source = feed_sources(media).remove(0);
-        let data = self
-            .list(&source.endpoint, &source.kind, page, &source.params)
-            .await?;
-
-        if let Some(disk) = self
-            .disk
-            .clone()
-            .filter(|_| !truthy(data.get("stale")) && !items_of(&data).is_empty())
-        {
-            let (key, value, at) = (saved_wall_key(media, page), data.clone(), self.now_ms());
-            tokio::spawn(async move { disk.save_metadata(key, &value, at).await });
-        }
-        let items = self.without_likes(unique(items_of(&data)), media)?;
-        let mut data = obj(data);
-        data.insert("items".into(), titles(&items));
-        Ok(Value::Object(data))
-    }
-
-    pub async fn saved_opening_page(
-        self: &Arc<Self>,
-        media: &str,
-        page: f64,
-    ) -> Result<Value, Failure> {
-        let page = Self::check_feed(media, page)?;
-        if page > 2 {
-            return Err(Failure::new(400, "Invalid Discovery opening page."));
-        }
-        let saved = match &self.disk {
-            Some(disk) => disk.metadata(saved_wall_key(media, page)).await,
-            None => None,
-        };
-        let Some(saved) = saved else {
-            return Ok(json!({ "items": [], "saved": true, "savedAt": Value::Null }));
-        };
-        let items = self.without_likes(unique(items_of(&saved.value)), media)?;
-        Ok(json!({ "items": titles(&items), "saved": true, "savedAt": saved.at }))
-    }
-
-    pub async fn opening(self: &Arc<Self>, media: &str) -> Result<Value, Failure> {
-        Self::check_feed(media, 1.0)?;
-        let source = feed_sources(media).remove(0);
-        let (first, second) = futures::future::join(
-            self.list(&source.endpoint, &source.kind, 1, &source.params),
-            self.list(&source.endpoint, &source.kind, 2, &source.params),
-        )
-        .await;
-        let first = first?;
-        let next = match second {
-            Ok(value) if truthy(first.get("hasMore")) => Some(value),
-            _ => None,
-        };
-        let is_stale = truthy(first.get("stale"))
-            || next
-                .as_ref()
-                .map(|n| truthy(n.get("stale")))
-                .unwrap_or(false);
-        let mut all = items_of(&first);
-        if let Some(next) = &next {
-            all.extend(items_of(next));
-        }
-        let items = self.without_likes(unique(all), media)?;
-        let mut data = obj(first);
-        data.insert("stale".into(), json!(is_stale));
-        data.insert("items".into(), titles(&items));
-        Ok(Value::Object(data))
+            .collect()
     }
 
     pub async fn feed(
@@ -593,7 +505,7 @@ impl Service {
         }
         let data = self.cached(key, MINUTES_15, work).await?;
 
-        let items = self.without_likes(items_of(&data), media)?;
+        let items = self.without_likes(items_of(&data), media);
         let mut data = obj(data);
         data.insert("items".into(), titles(&items));
         Ok(Value::Object(data))

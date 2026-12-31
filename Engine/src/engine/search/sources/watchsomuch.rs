@@ -2,9 +2,8 @@ use super::indexers::{
     cached_detail, count, get_page, resolve_detail, selector, text, text_of, Context, TTL,
 };
 use super::runtime::{
-    blocking, cancellation, map_limit, normalize_row, now, row_of, spread, AdapterOpts, Transport,
+    blocking, cancellation, map_limit, now, row_of, spread, AdapterOpts, Transport,
 };
-use crate::engine::net::Route;
 use crate::engine::search::http::Req;
 use crate::engine::search::task::{guarded, CrawlError, CrawlResult, Signal};
 use crate::engine::search::util::{js_string, str_or_empty, strip_marks, Row};
@@ -159,16 +158,10 @@ impl Catalogue {
     async fn save(self: &Arc<Self>, segment: i32, copy: Segment) {
         self.remember(segment, copy.clone());
         let file = self.file(segment);
-        let written = blocking(move || {
+        let _ = blocking(move || {
             write_segment(&file, &copy).map_err(|e| CrawlError::new(e.to_string()))
         })
         .await;
-        if let Err(error) = written {
-            crate::log::log(format!(
-                "[{SOURCE}] Could not save catalogue segment {segment}: {}",
-                error.message
-            ));
-        }
     }
 
     async fn segment(
@@ -249,8 +242,7 @@ async fn download(transport: &Transport, signal: Option<&Signal>, n: i32) -> Cra
     let request = Req::get(format!("{BASE}/Includes/MovieData.aspx?t={n}"))
         .text()
         .timeout(30_000)
-        .header("Accept", "*/*")
-        .route(Route::Proxy);
+        .header("Accept", "*/*");
     let (script, headers) = get_page(transport, request, signal).await?;
     let fetched = now();
     let recent_since = if n == 0 {
@@ -510,15 +502,11 @@ pub(super) fn validate_listing_body(html: &str) -> CrawlResult<()> {
     listing_document(html).map(|_| ())
 }
 
-fn parse_releases_sync(
-    html: &str,
-    movie: &Movie,
-    base: &str,
-) -> CrawlResult<Vec<(Row, String, String)>> {
+fn parse_releases_sync(html: &str, movie: &Movie, base: &str) -> CrawlResult<Vec<Row>> {
     let doc = listing_document(html)?;
     let base_url =
         url::Url::parse(base).map_err(|_| CrawlError::new(format!("Invalid URL: {base}")))?;
-    let mut found: Vec<(Row, String, String)> = Vec::new();
+    let mut found: Vec<Row> = Vec::new();
     let mut ids = HashSet::new();
     for item in doc.select(&RELEASES) {
         let id = item.value().attr("data-torrent").unwrap_or("").to_string();
@@ -533,8 +521,9 @@ fn parse_releases_sync(
         if !crate::re!(r"^[0-9]+$").is_match(&id) || title.is_empty() || ids.contains(&id) {
             continue;
         }
-        let peers: Vec<String> = item.select(&SEEDS).map(|e| text_of(&e)).collect();
-        let peer = |i: usize| peers.get(i).cloned().unwrap_or_default();
+        let mut peers = item.select(&SEEDS).map(|e| text_of(&e));
+        let seeds = peers.next().unwrap_or_default();
+        let leeches = peers.next().unwrap_or_default();
         let href = item
             .value()
             .attr("href")
@@ -542,19 +531,20 @@ fn parse_releases_sync(
             .map(str::to_string)
             .unwrap_or_else(|| format!("/Movie/{}/Download-{id}", movie.id));
         let detail_url = base_url.join(&href).map(|u| u.to_string()).unwrap_or(href);
-        let row = row_of(json!({
+        let mut row = row_of(json!({
             "torrentId": id,
             "movieId": movie.id,
             "title": title,
             "category": movie.category,
             "size_text": text(&item.select(&SIZE).map(|e| text_of(&e)).collect::<String>()),
-            "seeders": count(&peer(0)),
-            "leechers": count(&peer(1)),
-            "detail_url": detail_url,
-            "imdb_id": format!("tt{:0>7}", movie.id),
+            "seeders": count(&seeds),
+            "leechers": count(&leeches),
         }));
+        super::runtime::attach_activity(&mut row, SOURCE, seeds.into(), leeches.into());
+        row.insert("detail_url".into(), detail_url.into());
+        row.insert("imdb_id".into(), format!("tt{:0>7}", movie.id).into());
         ids.insert(id);
-        found.push((row, peer(0), peer(1)));
+        found.push(row);
     }
 
     if found.is_empty() && doc.select(&RELEASES).next().is_some() {
@@ -566,23 +556,7 @@ fn parse_releases_sync(
 #[allow(clippy::result_large_err)]
 pub async fn parse_releases(html: &str, movie: &Movie, base: &str) -> CrawlResult<Vec<Row>> {
     let (html, blocking_movie, base) = (html.to_owned(), movie.clone(), base.to_owned());
-    let found = blocking(move || parse_releases_sync(&html, &blocking_movie, &base)).await?;
-    let mut out = Vec::with_capacity(found.len());
-    for (row, seeds, leeches) in found {
-        let meta = super::knaben::source_meta(SOURCE, Value::String(seeds), Value::String(leeches))
-            .await
-            .unwrap_or(Value::Null);
-
-        let mut ordered = Row::new();
-        for (k, v) in row {
-            if k == "detail_url" && !meta.is_null() {
-                ordered.insert("resource_meta".into(), meta.clone());
-            }
-            ordered.insert(k, v);
-        }
-        out.push(ordered);
-    }
-    Ok(out)
+    blocking(move || parse_releases_sync(&html, &blocking_movie, &base)).await
 }
 
 async fn release_listing(
@@ -598,15 +572,14 @@ async fn release_listing(
     };
     let url = format!("{base}/Movies/{endpoint}?mid={}", movie.id);
     if movie.category != "TV Shows" {
-        return c.get(&url, None).await;
+        return c.get(&url).await;
     }
     Ok(get_page(
         c.transport(),
         Req::get(&url)
             .text()
             .timeout(15_000)
-            .header("Accept", "*/*")
-            .route(Route::Proxy),
+            .header("Accept", "*/*"),
         signal,
     )
     .await?
@@ -727,17 +700,13 @@ async fn fetch_inner(
                         "Releases for {} failed: {}",
                         movie.title, error.message
                     ));
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
             };
             *found.lock() += rows.len();
-            if !opts.defer_details {
-                return Ok(rows);
-            }
-
             let mut batch = Vec::with_capacity(rows.len());
             for row in rows {
-                match cached_detail(c, &details_url(base, &row)) {
+                match cached_detail(&details_url(base, &row)) {
                     Some(known) => batch.push(spread(&row, &known)),
                     None => {
                         let Ok(link) = pending_link(
@@ -753,12 +722,10 @@ async fn fetch_inner(
                     }
                 }
             }
-            c.emit(batch).await?;
-            Ok(Vec::new())
+            c.emit(batch).await
         }
     };
     let titles: usize;
-    let listings: Vec<Vec<Row>>;
     if let Some(id) = imdb {
         let title = str_or_empty(identity.get("title")).to_string();
         let movie = Movie {
@@ -776,7 +743,7 @@ async fn fetch_inner(
             search_text: String::new(),
         };
         titles = 1;
-        listings = vec![list(movie).await?];
+        list(movie).await?;
     } else {
         let terms = keywords(keyword);
         if terms.is_empty() {
@@ -800,7 +767,7 @@ async fn fetch_inner(
                     .map(|m| m.as_str().to_owned())
             });
 
-        let catalogue = opts.catalog_caching().then(|| Catalogue::of(engine));
+        let catalogue = Catalogue::of(engine);
         let recent = RecentSince::new();
 
         let segments = map_limit(vec![0, 1, 2], 3, |segment: i32, _| {
@@ -816,14 +783,9 @@ async fn fetch_inner(
                 let attempt: CrawlResult<Vec<(u8, Movie)>> = async {
                     let loaded = async {
                         cancellation(signal)?;
-                        match catalogue {
-                            Some(catalogue) => {
-                                catalogue
-                                    .segment(c.transport(), signal, segment, recent)
-                                    .await
-                            }
-                            None => download(c.transport(), signal, segment).await,
-                        }
+                        catalogue
+                            .segment(c.transport(), signal, segment, recent)
+                            .await
                     }
                     .await;
 
@@ -893,37 +855,12 @@ async fn fetch_inner(
             }
         }
         titles = candidates.len();
-        listings = map_limit(candidates, 3, |movie, _| list(movie)).await?;
+        map_limit(candidates, 3, |movie, _| list(movie)).await?;
     }
-    let candidates: Vec<Row> = listings.into_iter().flatten().collect();
     let matched = matched.into_inner();
     c.set_stat("titlesMatched", json!(matched));
     c.set_stat("releasesFound", json!(found.into_inner()));
-    if opts.defer_details {
-        c.set_stat("deferredDetails", json!(deferred.into_inner()));
-    } else {
-        map_limit(candidates, 6, |row: Row, _| {
-            let (base, rate_limit) = (&base, &rate_limit);
-            async move {
-                let attempt: CrawlResult<()> = async {
-                    let hash = resolve_detail(c, &details_url(base, &row)).await?;
-                    c.emit(vec![spread(&row, &hash)]).await
-                }
-                .await;
-                if let Err(error) = attempt {
-                    cancellation(signal)?;
-                    record_rate_limit(rate_limit, &error);
-                    c.partial(&format!(
-                        "Release {} failed: {}",
-                        js_string(row.get("torrentId")),
-                        error.message
-                    ));
-                }
-                Ok(())
-            }
-        })
-        .await?;
-    }
+    c.set_stat("deferredDetails", json!(deferred.into_inner()));
     opts.budget.check()?;
     if (titles > 0 && matched == 0) || rate_limit.lock().is_some() {
         let cause = rate_limit.lock().clone();
@@ -935,52 +872,21 @@ async fn fetch_inner(
     Ok(c.rows.lock().values().cloned().collect())
 }
 
-pub async fn resolve_watchsomuch_magnet(
-    engine: &Shared,
-    base: &str,
-    link: &str,
-    log: &Log,
-    opts: &AdapterOpts,
-) -> CrawlResult<Row> {
-    let (movie_id, torrent_id) = parse_pending(link)
-        .ok_or_else(|| CrawlError::new("Invalid WatchSoMuch release reference"))?;
-    let c = Context::new(engine, SOURCE, log, opts);
-    let mut value = resolve_detail(
-        &c,
-        &format!("{base}/Movies/ajTorrentDetails.aspx?movie={movie_id}&key={torrent_id}"),
-    )
-    .await?;
-    value.insert(
-        "title".into(),
-        json!(opts
-            .title
-            .clone()
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "WatchSoMuch release".into())),
-    );
-    let row = normalize_row(&value, Some(SOURCE))
-        .await
-        .ok_or_else(|| CrawlError::new("WatchSoMuch release has no valid magnet"))?;
-    Ok(row_of(
-        json!({ "info_hash": row["info_hash"], "magnet_link": row["magnet_link"] }),
-    ))
-}
-
 pub async fn resolve_magnet(
     engine: &Shared,
     link: &str,
     title: &str,
 ) -> CrawlResult<(String, String)> {
-    let opts = AdapterOpts {
-        title: Some(title.to_string()),
-        ..Default::default()
-    };
-    let log = crate::engine::search::noop_log();
-    let row = resolve_watchsomuch_magnet(engine, BASE, link, &log, &opts).await?;
-    Ok((
-        row["info_hash"].as_str().unwrap_or("").to_string(),
-        row["magnet_link"].as_str().unwrap_or("").to_string(),
-    ))
+    let (movie_id, torrent_id) = parse_pending(link)
+        .ok_or_else(|| CrawlError::new("Invalid WatchSoMuch release reference"))?;
+    let c = Context::new(
+        engine,
+        SOURCE,
+        &crate::engine::search::noop_log(),
+        &AdapterOpts::default(),
+    );
+    let url = format!("{BASE}/Movies/ajTorrentDetails.aspx?movie={movie_id}&key={torrent_id}");
+    super::indexers::resolved_link(resolve_detail(&c, &url).await?, SOURCE, title).await
 }
 
 #[cfg(test)]
@@ -1016,6 +922,19 @@ mod matching_tests {
             }
         }
     }
+    #[test]
+    fn release_activity_requires_both_counts() {
+        let movie = catalog_movie(json!([42, "Example", ""])).unwrap();
+        let html = r#"<div id="TorrentsList">
+          <a class="torrent" data-torrent="1" data-title="A"><span class="info"><b class="seed">0</b><b class="seed">5</b></span></a>
+          <a class="torrent" data-torrent="2" data-title="B"><span class="info"><b class="seed">4</b></span></a></div>"#;
+        let rows = parse_releases_sync(html, &movie, BASE).unwrap();
+        let meta: Value = serde_json::from_str(rows[0]["resource_meta"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["activity"]["total"], 5);
+        assert_eq!(rows[0]["imdb_id"], "tt0000042");
+        assert!(!rows[1].contains_key("resource_meta"));
+    }
+
     #[test]
     fn loading_markup_is_not_empty() {
         assert!(listing_document("<div id=TorrentsList>Loading...</div>").is_err());

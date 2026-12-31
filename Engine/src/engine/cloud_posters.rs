@@ -37,12 +37,6 @@ pub(crate) struct Stats {
     pub size: Option<f64>,
     pub mbps: Option<f64>,
 }
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum Stat {
-    Size,
-    Mbps,
-}
-
 pub(crate) fn cache(engine: &Shared) -> Cache {
     engine
         .ext(|| Cache::new(engine.paths.data.join("cache/cloud-posters.sqlite")))
@@ -183,21 +177,12 @@ impl Cache {
         })
         .await
     }
-    pub async fn keep_stat(
-        &self,
-        account: &str,
-        item: &str,
-        stat: Stat,
-        value: f64,
-    ) -> Result<(), String> {
+    pub async fn keep_size(&self, account: &str, item: &str, value: f64) -> Result<(), String> {
         if !value.is_finite() || value < 0.0 {
             return Ok(());
         }
         let (account, item) = (account.to_owned(), item.to_owned());
-        let sql = match stat {
-            Stat::Size => "INSERT INTO stats(account,item,size) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM items WHERE account=?1 AND item=?2) ON CONFLICT(account,item) DO UPDATE SET size=excluded.size",
-            Stat::Mbps => "INSERT INTO stats(account,item,mbps) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM items WHERE account=?1 AND item=?2) ON CONFLICT(account,item) DO UPDATE SET mbps=excluded.mbps",
-        };
+        let sql = "INSERT INTO stats(account,item,size) SELECT ?1,?2,?3 WHERE EXISTS(SELECT 1 FROM items WHERE account=?1 AND item=?2) ON CONFLICT(account,item) DO UPDATE SET size=excluded.size";
         self.run(move |c| c.execute(sql, params![account, item, value]).map(|_| ()))
             .await
     }
@@ -300,27 +285,50 @@ impl Cache {
         lock
     }
     pub async fn attach(&self, lease: &Lease, art: Artwork) -> Result<Option<Value>, String> {
-        let Some(key) = artwork_key(&art.metadata) else {
+        let Some(key) = art.validated_key() else {
             return Ok(None);
         };
-        if art.bytes.is_empty()
-            || art.bytes.len() > MAX_IMAGE
-            || !valid_mime(&art.mime)
-            || !valid_path(&art.metadata)
-        {
-            return Ok(None);
-        }
         let lease = lease.clone();
         self.run(move |c| {
             let tx = c.transaction()?;
             let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM items WHERE account=?1 AND item=?2 AND name=?3 AND revision=?4)",params![lease.account,lease.item,lease.name,lease.revision],|row|row.get(0))?;
             if !current { return Ok(None); }
-            tx.execute("INSERT INTO posters VALUES(?1,?2,?3,?4,?5) ON CONFLICT(key) DO NOTHING",params![key,art.metadata.to_string(),art.bytes.as_ref(),art.mime,hex::encode(Sha256::digest(&art.bytes))])?;
-            let stored: String = tx.query_row("SELECT metadata FROM posters WHERE key=?1",[&key],|row|row.get(0))?;
+            let stored = art.store(&tx, &key)?;
             tx.execute("UPDATE items SET poster=?5,previous=NULL WHERE account=?1 AND item=?2 AND name=?3 AND revision=?4",params![lease.account,lease.item,lease.name,lease.revision,key])?;
             prune(&tx)?; tx.commit()?;
             Ok(Some(answer(serde_json::from_str(&stored).map_err(|_|rusqlite::Error::InvalidQuery)?,&key)))
         }).await
+    }
+}
+
+impl Artwork {
+    fn validated_key(&self) -> Option<String> {
+        if self.bytes.is_empty()
+            || self.bytes.len() > MAX_IMAGE
+            || !valid_mime(&self.mime)
+            || !valid_path(&self.metadata)
+        {
+            return None;
+        }
+        artwork_key(&self.metadata)
+    }
+
+    // A concurrent lookup can already own this key. Return the metadata
+    // belonging to the bytes that were actually kept.
+    fn store(&self, tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<String> {
+        tx.execute(
+            "INSERT INTO posters VALUES(?1,?2,?3,?4,?5) ON CONFLICT(key) DO NOTHING",
+            params![
+                key,
+                self.metadata.to_string(),
+                self.bytes.as_ref(),
+                self.mime,
+                hex::encode(Sha256::digest(&self.bytes))
+            ],
+        )?;
+        tx.query_row("SELECT metadata FROM posters WHERE key=?1", [key], |row| {
+            row.get(0)
+        })
     }
 }
 

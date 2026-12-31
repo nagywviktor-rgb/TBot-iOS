@@ -1,18 +1,13 @@
 use super::indexers::{
-    self, category, clean, count, crawl_html, linked_pages, same_search, selector, text_of,
-    HtmlConfig, HtmlGet, Page,
+    self, category, clean, count, linked_pages, same_search, selector, text_of, HtmlGet, Page,
 };
-use super::runtime::{blocking, cancellation, normalize_row, parse_size, row_of, AdapterOpts};
+use super::runtime::{blocking, cancellation, parse_size, row_of, AdapterOpts};
 use crate::engine::search::task::{CrawlError, CrawlResult};
-use crate::engine::search::util::{encode_uri_component, json_num, Row};
-use crate::engine::search::Log;
-use crate::engine::shared;
+use crate::engine::search::util::{encode_uri_component, json_num};
 use crate::engine::Shared;
-use futures::future::{BoxFuture, FutureExt};
 use once_cell::sync::Lazy;
 use scraper::{ElementRef, Html, Selector};
-use serde_json::{json, Value};
-use std::sync::Arc;
+use serde_json::json;
 
 pub const SOURCE: &str = "Torrentela";
 pub const BASE: &str = "https://torrentela.com";
@@ -73,12 +68,11 @@ static SELECTS: Lazy<Selector> = Lazy::new(|| selector("select[name]"));
 static OPTIONS: Lazy<Selector> = Lazy::new(|| selector("option[value]"));
 static SELECTED: Lazy<Selector> = Lazy::new(|| selector("option[selected]"));
 
-fn parse_sync(html: &str, url: &str) -> CrawlResult<(Page, Vec<(String, String)>)> {
+fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
     let doc = Html::parse_document(html);
     let current =
         url::Url::parse(url).map_err(|_| CrawlError::new(format!("Invalid URL: {url}")))?;
     let mut items = Vec::new();
-    let mut meta = Vec::new();
     for row in doc.select(&ROWS) {
         let cells: Vec<ElementRef> = row
             .children()
@@ -107,14 +101,16 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<(Page, Vec<(String, String)>
         let cell_text = |i: usize| cells.get(i).map(text_of).unwrap_or_default();
         let size_text = clean(&cell_text(2));
         let label: String = row.select(&KIND_LINKS).map(|e| text_of(&e)).collect();
+        let (seeds, peers) = (cell_text(3), cell_text(4));
         let mut item = row_of(json!({
             "title": title,
             "href": name.value().attr("href").unwrap_or(""),
             "size_text": size_text,
             "size_bytes": json_num(parse_size(Some(&json!(size_text)))),
-            "seeders": count(&cell_text(3)),
-            "leechers": count(&cell_text(4)),
+            "seeders": count(&seeds),
+            "leechers": count(&peers),
         }));
+        super::runtime::attach_activity(&mut item, SOURCE, seeds.into(), peers.into());
         item.insert("category".into(), json!(category(&title, &label)));
         if let Some(magnet) = row
             .select(&MAGNETS)
@@ -123,7 +119,6 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<(Page, Vec<(String, String)>
         {
             item.insert("magnet_link".into(), json!(magnet));
         }
-        meta.push((cell_text(3), cell_text(4)));
         items.push(item);
     }
     let text = clean(&doc.root_element().text().collect::<String>());
@@ -277,165 +272,82 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<(Page, Vec<(String, String)>
                     .captures(&text)
                     .and_then(|c| c[1].replace(',', "").parse::<usize>().ok())
                     == Some(items.len())));
-    Ok((
-        Page {
-            items,
-            next,
-            expansions,
-            listing_limit,
-            large_page_confirmed,
-        },
-        meta,
-    ))
+    Ok(Page {
+        items,
+        next,
+        expansions,
+        listing_limit,
+        large_page_confirmed,
+    })
 }
 
 #[allow(clippy::result_large_err)]
 pub async fn parse_torrentela_page(html: &str, url: &str) -> CrawlResult<Page> {
     let (html, url) = (html.to_owned(), url.to_owned());
-    let page = blocking(move || {
-        let (mut page, meta) = parse_sync(&html, &url)?;
-        for (item, (seeds, leeches)) in page.items.iter_mut().zip(meta) {
-            let value = shared::call_blocking(
-                "result-activity.sourceMeta",
-                json!([SOURCE, seeds, leeches]),
-            )
-            .unwrap_or(Value::Null);
-            attach_activity(item, value);
-        }
-        Ok(page)
-    })
-    .await?;
+    let page = blocking(move || parse_sync(&html, &url)).await?;
     // A parsed listing is progress even before filtering or saving any rows.
     crate::engine::search::task::note_fetch_progress();
     Ok(page)
 }
 
-fn attach_activity(item: &mut Row, value: Value) {
-    let category = item.shift_remove("category");
-    let magnet = item.shift_remove("magnet_link");
-    if !value.is_null() {
-        item.insert("resource_meta".into(), value);
-    }
-    if let Some(c) = category {
-        item.insert("category".into(), c);
-    }
-    if let Some(m) = magnet {
-        item.insert("magnet_link".into(), m);
-    }
-}
-
-fn first_page<'a>(
-    base: String,
-    query: String,
-    opts: &'a AdapterOpts,
-    get: &'a HtmlGet,
-) -> BoxFuture<'a, CrawlResult<(String, Page)>> {
-    async move {
-        let url = format!(
-            "{base}/all/torrents/{}.html",
-            encode_uri_component(&crate::re!(r"\s+").replace_all(&query, "-").to_lowercase())
-        );
-
-        let preferred = format!("{url}?i=250");
-        let attempt = match get.get(&preferred).await {
-            Ok(html) => parse_torrentela_page(&html, &preferred).await,
-            Err(e) => Err(e),
-        };
-        let backup = match attempt {
-            // Real pagination is sufficient to continue from the populated page.
-            Ok(page)
-                if page.large_page_confirmed
-                    || (!page.items.is_empty() && !page.next.is_empty()) =>
-            {
-                return Ok((preferred, page));
-            }
-            Ok(page) => Some(page),
-            Err(err) => {
-                cancellation(opts.signal.as_ref())?;
-
-                if !matches!(err.status, Some(400 | 404 | 422))
-                    && err.message != "unrecognized Torrentela search layout"
-                {
-                    return Err(err);
-                }
-                None
-            }
-        };
-        cancellation(opts.signal.as_ref())?;
-        let parsed = match get.get(&url).await {
-            Ok(html) => parse_torrentela_page(&html, &url).await,
-            Err(err) => Err(err),
-        };
-        let page = match (parsed, backup) {
-            (Ok(page), Some(mut prior))
-                if page.items.len() < prior.items.len() && page.next.is_empty() =>
-            {
-                prior.listing_limit =
-                    Some("The alternate listing omitted previously verified results.".into());
-                return Ok((preferred, prior));
-            }
-            (Ok(page), _) => page,
-            (Err(err), Some(mut prior)) => {
-                cancellation(opts.signal.as_ref())?;
-                opts.budget.stop(&err);
-                prior.listing_limit =
-                    Some("Page 1 saved. The alternate listing was unavailable.".into());
-                return Ok((preferred, prior));
-            }
-            (Err(err), None) => return Err(err),
-        };
-        Ok((url, page))
-    }
-    .boxed()
-}
-
-fn config() -> HtmlConfig {
-    HtmlConfig {
-        name: SOURCE,
-        bases: vec![BASE.to_string()],
-        cache_detail_identity: true,
-        pending_link: Some(pending_link),
-        first_page: Arc::new(first_page),
-        parse_page: Arc::new(|html: String, url: String| {
-            async move { parse_torrentela_page(&html, &url).await }.boxed()
-        }),
-    }
-}
-
-pub async fn fetch_torrentela_rows(
-    engine: &Shared,
-    keyword: &str,
-    log: &Log,
+pub(super) async fn first_page(
+    query: &str,
     opts: &AdapterOpts,
-) -> CrawlResult<Vec<Row>> {
-    crawl_html(engine, &config(), keyword, log, opts).await
-}
-
-pub async fn resolve_torrentela_magnet(
-    engine: &Shared,
-    base: &str,
-    link: &str,
-    opts: &AdapterOpts,
-) -> CrawlResult<Row> {
-    let path = parse_pending(link)
-        .ok_or_else(|| CrawlError::new("Invalid Torrentela release reference"))?;
-    let get = HtmlGet::new(engine, SOURCE, opts);
-    let mut value =
-        indexers::resolve_detail_identity(SOURCE, &format!("{base}{path}"), &get, opts).await?;
-    value.insert(
-        "title".into(),
-        json!(opts
-            .title
-            .clone()
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| "Torrentela release".into())),
+    get: &HtmlGet,
+) -> CrawlResult<(String, Page)> {
+    let url = format!(
+        "{BASE}/all/torrents/{}.html",
+        encode_uri_component(&crate::re!(r"\s+").replace_all(query, "-").to_lowercase())
     );
-    let row = normalize_row(&value, Some(SOURCE))
-        .await
-        .ok_or_else(|| CrawlError::new("Torrentela release has no valid magnet"))?;
-    Ok(row_of(
-        json!({ "info_hash": row["info_hash"], "magnet_link": row["magnet_link"] }),
-    ))
+
+    let preferred = format!("{url}?i=250");
+    let attempt = match get.get(&preferred).await {
+        Ok(html) => parse_torrentela_page(&html, &preferred).await,
+        Err(e) => Err(e),
+    };
+    let backup = match attempt {
+        // Real pagination is sufficient to continue from the populated page.
+        Ok(page)
+            if page.large_page_confirmed || (!page.items.is_empty() && !page.next.is_empty()) =>
+        {
+            return Ok((preferred, page));
+        }
+        Ok(page) => Some(page),
+        Err(err) => {
+            cancellation(opts.signal.as_ref())?;
+
+            if !matches!(err.status, Some(400 | 404 | 422))
+                && err.message != "unrecognized Torrentela search layout"
+            {
+                return Err(err);
+            }
+            None
+        }
+    };
+    cancellation(opts.signal.as_ref())?;
+    let parsed = match get.get(&url).await {
+        Ok(html) => parse_torrentela_page(&html, &url).await,
+        Err(err) => Err(err),
+    };
+    let page = match (parsed, backup) {
+        (Ok(page), Some(mut prior))
+            if page.items.len() < prior.items.len() && page.next.is_empty() =>
+        {
+            prior.listing_limit =
+                Some("The alternate listing omitted previously verified results.".into());
+            return Ok((preferred, prior));
+        }
+        (Ok(page), _) => page,
+        (Err(err), Some(mut prior)) => {
+            cancellation(opts.signal.as_ref())?;
+            opts.budget.stop(&err);
+            prior.listing_limit =
+                Some("Page 1 saved. The alternate listing was unavailable.".into());
+            return Ok((preferred, prior));
+        }
+        (Err(err), None) => return Err(err),
+    };
+    Ok((url, page))
 }
 
 pub async fn resolve_magnet(
@@ -443,15 +355,11 @@ pub async fn resolve_magnet(
     link: &str,
     title: &str,
 ) -> CrawlResult<(String, String)> {
-    let opts = AdapterOpts {
-        title: Some(title.to_string()),
-        ..Default::default()
-    };
-    let row = resolve_torrentela_magnet(engine, BASE, link, &opts).await?;
-    Ok((
-        row["info_hash"].as_str().unwrap_or("").to_string(),
-        row["magnet_link"].as_str().unwrap_or("").to_string(),
-    ))
+    let path = parse_pending(link)
+        .ok_or_else(|| CrawlError::new("Invalid Torrentela release reference"))?;
+    let get = HtmlGet::new(engine, &AdapterOpts::default());
+    let value = indexers::resolve_detail_identity(&format!("{BASE}{path}"), &get).await?;
+    indexers::resolved_link(value, SOURCE, title).await
 }
 
 #[cfg(test)]
@@ -464,12 +372,15 @@ mod listing_tests {
         let html = r#"<table><tr><td><a href="/torrent/1/test.html">Test</a></td>
             <td></td><td>1 GB</td><td>2</td><td>1</td></tr></table>
             <a href="/all/torrents/test/2.html?i=250">2</a>"#;
-        let (page, _) = parse_sync(html, url).unwrap();
+        let page = parse_sync(html, url).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_str(page.items[0]["resource_meta"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["activity"]["source"], SOURCE);
+        assert_eq!(meta["activity"]["total"], 3);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.next.len(), 1);
         assert!(parse_sync("No results found", url)
             .unwrap()
-            .0
             .items
             .is_empty());
         assert!(parse_sync("Checking your browser", url).is_err());

@@ -675,14 +675,6 @@ async fn fetch_suggestions(
 
                     _ => {}
                 }
-                crate::log::log(format!(
-                    "[Suggestions] TMDb {} failed: {error:?}",
-                    if want_trending {
-                        "trending/all/week"
-                    } else {
-                        "search/multi"
-                    }
-                ));
             }
         }
     }

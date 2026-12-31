@@ -1,6 +1,5 @@
 use super::indexers::selector;
-use super::knaben::source_meta;
-use super::runtime::row_of;
+use super::runtime::{attach_activity, row_of};
 use crate::engine::search::crawl_utils::{
     dedupe_torrent_rows, guess_category, magnet_btih, parse_size_to_bytes,
 };
@@ -32,15 +31,6 @@ static PAGE_LINKS: Lazy<Selector> = Lazy::new(|| selector("a[href], link[rel=nex
 
 fn texts(row: &ElementRef, sel: &Selector) -> String {
     row.select(sel).flat_map(|e| e.text()).collect()
-}
-
-pub fn origin(engine: &Shared) -> String {
-    base(engine)
-}
-
-fn base(engine: &Shared) -> String {
-    let _ = engine;
-    BASE.to_string()
 }
 
 #[derive(Clone)]
@@ -186,8 +176,7 @@ fn advertised_pages(document: &Html, current: usize, slug: &str) -> usize {
 
 async fn fetch_page(engine: &Shared, page: usize, slug: &str) -> CrawlResult<Page> {
     let url = format!(
-        "{}/search/all/{}/size/{page}/",
-        base(engine),
+        "{BASE}/search/all/{}/size/{page}/",
         encode_uri_component(slug)
     );
 
@@ -205,7 +194,7 @@ async fn fetch_page(engine: &Shared, page: usize, slug: &str) -> CrawlResult<Pag
             let slug = slug.clone();
             let req = req.clone().timeout(left.as_millis() as u64);
             async move {
-                let res = http::send_copy(engine, Some(SOURCE), req, None, backup).await?;
+                let res = http::send(engine, SOURCE, req, backup).await?;
                 super::runtime::blocking(move || parse_response(res.data(), page, &slug)).await
             }
         },
@@ -295,7 +284,6 @@ impl EarlySave {
             let mut page = items.clone();
             page.sort_by_key(|item| std::cmp::Reverse(item.size_bytes));
             let rows: Vec<Row> = build_rows(page)
-                .await
                 .into_iter()
                 .filter(|row| self.hashes.insert(hash_of(row)))
                 .collect();
@@ -320,7 +308,7 @@ fn hash_of(row: &Row) -> String {
         .to_string()
 }
 
-async fn build_rows(items: Vec<Item>) -> Vec<Row> {
+fn build_rows(items: Vec<Item>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(items.len());
     for item in items {
         let size_text = if !item.size_text.is_empty() {
@@ -340,15 +328,12 @@ async fn build_rows(items: Vec<Item>) -> Vec<Row> {
             "source": SOURCE,
             "published_date": null,
         }));
-        if let Some(meta) = source_meta(
+        attach_activity(
+            &mut row,
             SOURCE,
-            Value::String(item.seed_text),
-            Value::String(item.leech_text),
-        )
-        .await
-        {
-            row.insert("resource_meta".into(), meta);
-        }
+            item.seed_text.into(),
+            item.leech_text.into(),
+        );
         rows.push(row);
     }
     dedupe_torrent_rows(rows)
@@ -458,7 +443,7 @@ async fn run(
     items.sort_by_key(|item| std::cmp::Reverse(item.size_bytes));
     items.truncate(100);
 
-    let rows = build_rows(items).await;
+    let rows = build_rows(items);
     log(&format!(
         "LimeTorrents search: Found {} unique results. Saving...",
         rows.len()
@@ -493,8 +478,8 @@ async fn run(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn alternate_links_use_the_same_validated_identity() {
+    #[test]
+    fn alternate_links_use_the_same_validated_identity() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let listing = |extra: &str| {
             let table = format!(
@@ -505,7 +490,7 @@ mod tests {
             );
             parse_response(Value::String(table), 1, "example")
         };
-        let rows = build_rows(listing("").unwrap().items).await;
+        let rows = build_rows(listing("").unwrap().items);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["info_hash"], hash);
         assert_eq!(

@@ -131,45 +131,62 @@ pub(super) fn requested_release_year(
         .map(|year| json!(year))
 }
 
-pub(super) const EARLY_SOURCES: [&str; 4] = [
+const EARLY_SOURCES: [&str; 4] = [
     "Knaben",
     "BitSearch API",
     "LimeTorrents",
     "Torrent Claw (VIP)",
 ];
 
-pub(super) struct SourceFilter(Option<Vec<String>>);
+pub(super) struct SourceFilter {
+    pub(super) names: Vec<&'static str>,
+}
 
 impl SourceFilter {
     pub(super) fn restricted_param(enabled: &str, operator: Option<&str>) -> String {
         let Some(operator) = operator else {
             return enabled.to_string();
         };
-        let filter = Self::new(enabled);
-        crate::engine::native_shared::catalogue::LIVE
-            .iter()
-            .copied()
-            .find(|name| {
-                source_key(name).eq_ignore_ascii_case(source_key(operator)) && filter.includes(name)
-            })
+        Self::new(enabled)
+            .names
+            .into_iter()
+            .find(|name| source_key(name).eq_ignore_ascii_case(source_key(operator)))
             .unwrap_or("")
             .to_string()
     }
 
-    pub(super) fn new(sources_param: &str) -> Self {
-        SourceFilter((sources_param != "All").then(|| {
-            sources_param
-                .split(',')
-                .map(|s| source_key(s).to_ascii_lowercase())
-                .collect()
-        }))
+    pub(super) fn new(sources: &str) -> Self {
+        use crate::engine::native_shared::catalogue::LIVE;
+        if sources == "All" {
+            return Self {
+                names: LIVE.to_vec(),
+            };
+        }
+        // Keep the user's order, using the same canonical names for progress and tasks.
+        let mut selected = Vec::new();
+        for key in sources.split(',').map(source_key) {
+            if let Some(&name) = LIVE
+                .iter()
+                .find(|name| source_key(name).eq_ignore_ascii_case(key))
+            {
+                if !selected.contains(&name) {
+                    selected.push(name);
+                }
+            }
+        }
+        Self { names: selected }
     }
 
-    pub(super) fn includes(&self, name: &str) -> bool {
-        let Some(active) = &self.0 else { return true };
-        active
-            .iter()
-            .any(|key| key.eq_ignore_ascii_case(source_key(name)))
+    pub(super) fn split_for_search(self, cjk: bool) -> (Self, Self) {
+        let (early, later) = self
+            .names
+            .into_iter()
+            .partition(|name| !cjk && EARLY_SOURCES.contains(name));
+        (Self { names: early }, Self { names: later })
+    }
+
+    fn includes(&self, name: &str) -> bool {
+        self.names.contains(&name)
     }
 }
 
@@ -182,7 +199,7 @@ where
     let engine = engine.clone();
     PlannedTask {
         name: name.to_string(),
-        run: Arc::new(move |log, _| search(engine.clone(), input.clone(), log).boxed()),
+        run: Arc::new(move |log| search(engine.clone(), input.clone(), log).boxed()),
     }
 }
 
@@ -191,7 +208,6 @@ pub(super) fn plan_tasks(
     obj: &Option<Arc<SearchObj>>,
     keywords: &Keywords,
     filter: &SourceFilter,
-    category: &str,
     listing_filter: &Value,
 ) -> Vec<PlannedTask> {
     let mut tasks: Vec<PlannedTask> = Vec::new();
@@ -277,7 +293,6 @@ pub(super) fn plan_tasks(
     if filter.includes("BT4G") && !keywords.english.is_empty() {
         let input = (
             keywords.english[0].clone(),
-            category.to_string(),
             listing_filter.clone(),
             obj.clone(),
         );
@@ -285,11 +300,11 @@ pub(super) fn plan_tasks(
             "BT4G",
             engine,
             input,
-            |e, (title, category, listing, obj), log| async move {
+            |e, (title, listing, obj), log| async move {
                 sources::bt4g::search(
                     &e,
                     &title,
-                    &category,
+                    listing["category"].as_str().unwrap_or("All"),
                     &listing,
                     &log,
                     Some(merge_coverage(obj, "BT4G", &title)),
@@ -316,42 +331,33 @@ pub(super) fn plan_tasks(
             ));
         }
     }
-    let identity = listing_filter.get("exactPickMeta").filter(|v| truthy(v));
-    for name in sources::additional::ADDITIONAL_SOURCES {
+    use sources::additional::AdditionalSource;
+    for source in AdditionalSource::ALL {
+        let name = source.name();
         if !filter.includes(name) {
             continue;
         }
-
-        let catalog_terms = if name == "WatchSoMuch" && keywords.english.is_empty() {
+        let terms = if source == AdditionalSource::WatchSoMuch && keywords.english.is_empty() {
             &keywords.chinese
         } else {
             &keywords.english
         };
-        let usable = !sources::additional::search_keywords(catalog_terms, identity).is_empty()
-            || (name == "WatchSoMuch"
-                && identity.and_then(|i| i.get("imdbId")).is_some_and(truthy));
-        if !usable {
+        let queries = source.queries(terms, listing_filter);
+        if queries.is_empty() {
             continue;
         }
-        let input = (
-            catalog_terms.clone(),
-            listing_filter.clone(),
-            category.to_string(),
-            obj.clone(),
-        );
+        let input = (queries, listing_filter.clone(), obj.clone());
         tasks.push(task(
             name,
             engine,
             input,
-            move |e, (kws, listing, category, obj), log| async move {
-                let options = sources::additional::SearchOptions {
-                    listing_filter: Some(listing),
-                    category,
-                    defer_details: ["WatchSoMuch", "Torrentela"].contains(&name),
-                    signal: obj.as_ref().map(|o| o.abort.clone()),
-                    report: Some(merge_coverage(obj, name, "all")),
-                };
-                sources::additional::search_source(&e, name, &kws, &log, options).await
+            move |e, (queries, listing, obj), log| async move {
+                let signal = obj.as_ref().map(|o| o.abort.clone());
+                let report = merge_coverage(obj, name, "all");
+                sources::additional::search_source(
+                    &e, source, &queries, &log, listing, signal, report,
+                )
+                .await
             },
         ));
     }
@@ -480,6 +486,30 @@ fn record_coverage(src: &mut serde_json::Map<String, Value>, key: &str, coverage
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
+    #[test]
+    fn source_selection_matches_the_phone_and_preserves_order() {
+        let all = SourceFilter::new("All");
+        assert_eq!(all.names, crate::engine::native_shared::catalogue::LIVE);
+        assert_eq!(all.names.len(), 10);
+        let (early, later) = SourceFilter::new("All").split_for_search(false);
+        assert_eq!(early.names, EARLY_SOURCES);
+        assert_eq!(later.names.len(), 6);
+        assert!(later.names.iter().all(|s| !early.includes(s)));
+        let (early, later) = SourceFilter::new("All").split_for_search(true);
+        assert!(early.names.is_empty());
+        assert_eq!(later.names, all.names);
+        let subset = SourceFilter::new(" bitsearch,Unknown,SeedHub,BitSearch API,torrentclaw ");
+        assert_eq!(
+            subset.names,
+            ["BitSearch API", "SeedHub", "Torrent Claw (VIP)"]
+        );
+        assert_eq!(SourceFilter::restricted_param("SeedHub", Some("AList")), "");
+        assert_eq!(
+            SourceFilter::restricted_param("All", Some("bitsearch")),
+            "BitSearch API"
+        );
+    }
+
     #[test]
     fn retries_replace_only_their_own_query() {
         let mut src = serde_json::Map::new();

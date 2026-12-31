@@ -1,4 +1,3 @@
-use super::browser;
 use super::indexers::{selector as sel, text_of};
 use crate::engine::search::crawl_utils::{guess_category, limit_concurrency_with_pacing};
 use crate::engine::search::http::{self, waf, Req};
@@ -12,6 +11,7 @@ use crate::engine::search::{Log, ReportFn};
 use crate::engine::shared;
 use crate::engine::Shared;
 use crate::re;
+use crate::web::render_page;
 use futures::future::{BoxFuture, FutureExt};
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -148,8 +148,7 @@ fn refuses_plain_requests(err: &CrawlError) -> bool {
     err.status == Some(403) || err.code_is("TBOT_SOURCE_BLOCKED")
 }
 
-async fn load_result_page_on<H, B>(
-    limiter: &Mutex<Limiter>,
+async fn load_result_page<H, B>(
     http: impl FnOnce() -> H,
     chrome: impl FnOnce() -> B,
 ) -> CrawlResult<(String, bool)>
@@ -164,7 +163,7 @@ where
                 crate::engine::search::task::throw_if_cancelled()?;
                 if is_rate_limit_error(&err) {
                     if !err.message.to_ascii_lowercase().contains("cooling down") {
-                        resolution_cooldown(limiter, &err);
+                        resolution_cooldown(&LIMITER, &err);
                     }
                     return Err(err);
                 }
@@ -175,17 +174,6 @@ where
         }
     }
     Ok((chrome().await?, true))
-}
-
-async fn load_result_page<H, B>(
-    http: impl FnOnce() -> H,
-    chrome: impl FnOnce() -> B,
-) -> CrawlResult<(String, bool)>
-where
-    H: std::future::Future<Output = CrawlResult<String>>,
-    B: std::future::Future<Output = CrawlResult<String>>,
-{
-    load_result_page_on(&LIMITER, http, chrome).await
 }
 
 pub fn clamp_to_deadline(desired_ms: i64, deadline_at: i64, now: i64) -> i64 {
@@ -480,7 +468,7 @@ async fn fetch_html(engine: &Shared, url: &str, timeout_ms: i64) -> CrawlResult<
         .header("User-Agent", UA)
         .timeout(timeout_ms.max(1) as u64)
         .text();
-    Ok(http::send(engine, Some(SOURCE), req, None).await?.text())
+    Ok(http::send(engine, SOURCE, req, false).await?.text())
 }
 
 pub async fn search(
@@ -575,7 +563,7 @@ async fn run(
     if cards.is_empty() {
         let slot = acquire(Some(deadline_at)).await?;
         let rendered = budgeted(deadline_at, 22_000, |timeout| {
-            browser::seedhub_page_html(engine, &list_url, timeout, false)
+            render_page(&list_url, timeout, "page")
         })
         .await;
         drop(slot);
@@ -673,7 +661,7 @@ async fn run(
                         || async {
                             let _slot = acquire(Some(deadline_at)).await?;
                             budgeted(deadline_at, 16_000, |timeout| {
-                                browser::seedhub_page_html(&engine, &movie_url, timeout, true)
+                                render_page(&movie_url, timeout, "tabs")
                             })
                             .await
                         },
@@ -702,7 +690,7 @@ async fn run(
                         crate::engine::search::task::throw_if_cancelled()?;
                         let slot = acquire(Some(deadline_at)).await?;
                         let rendered = budgeted(deadline_at, 16_000, |timeout| {
-                            browser::seedhub_page_html(&engine, &movie_url, timeout, true)
+                            render_page(&movie_url, timeout, "tabs")
                         })
                         .await;
                         drop(slot);
@@ -917,7 +905,7 @@ fn magnet_request(engine: &Shared) -> super::runtime::Transport {
 
             let client = engine
                 .net
-                .source_client_no_redirects(&parsed, SOURCE, None, false)
+                .source_client_no_redirects(&parsed)
                 .await
                 .map_err(CrawlError::new)?;
             http::send_with(&client, req, parsed, signal.as_ref()).await
@@ -965,58 +953,29 @@ fn resolution_cooldown(limiter: &Mutex<Limiter>, err: &CrawlError) {
     state.cooldown_until = state.cooldown_until.max(now_ms().saturating_add(wait));
 }
 
-pub async fn resolve_magnet(
-    engine: &Shared,
-    link_url: &str,
-    log: Option<&Log>,
-) -> CrawlResult<String> {
-    if !verified_session()
-        && waf::is_waf_cooldown(SOURCE, &|message| {
-            if let Some(log) = log {
-                log(message);
-            }
-        })
-    {
+pub async fn resolve_magnet(engine: &Shared, link_url: &str) -> CrawlResult<String> {
+    if !verified_session() && waf::is_waf_cooldown(SOURCE, &|_| {}) {
         return Err(CrawlError::new(
             "SeedHub is temporarily blocked by Cloudflare. Try again in a minute.",
         )
         .status(403));
     }
-    let capture: CaptureLink = {
-        let engine = engine.clone();
-        Arc::new(move |url| {
-            let engine = engine.clone();
-            async move { browser::seedhub_capture_link(&engine, &url).await }.boxed()
-        })
-    };
-    let result = resolve_with(
-        link_url,
-        log,
-        LIMITER.clone(),
-        magnet_request(engine),
-        capture,
-    )
-    .await;
-    if let (Err(err), Some(log)) = (&result, log) {
-        if !err.code_is("TBOT_CANCELLED") {
-            log(&format!("SeedHub resolution failed: {}", err.message));
+    let capture: CaptureLink = Arc::new(|url| {
+        async move {
+            let link = render_page(&url, 12_000, "link").await?;
+            Ok(link.starts_with("magnet:?").then_some(link))
         }
-    }
-    result
+        .boxed()
+    });
+    resolve_with(link_url, LIMITER.clone(), magnet_request(engine), capture).await
 }
 
 async fn resolve_with(
     link_url: &str,
-    log: Option<&Log>,
     limiter: Arc<Mutex<Limiter>>,
     request: super::runtime::Transport,
     capture: CaptureLink,
 ) -> CrawlResult<String> {
-    let say = |m: &str| {
-        if let Some(log) = log {
-            log(m);
-        }
-    };
     let mut url = if link_url.starts_with('/') {
         format!("https://sidhub.cc{link_url}")
     } else if !link_url.starts_with("http") {
@@ -1071,7 +1030,6 @@ async fn resolve_with(
                     .join(&location)
                     .map_err(|_| CrawlError::new("Invalid redirect"))?;
                 if !on_seedhub(&next) {
-                    say("SeedHub redirected to another site; not following it.");
                     return Err(CrawlError::new(
                         "SeedHub redirected to another site; resolution stopped.",
                     ));
@@ -1124,13 +1082,7 @@ async fn resolve_with(
         Err(err)
             if err.code_is("TBOT_SOURCE_BLOCKED")
                 || err.code_is("ETIMEDOUT")
-                || (!err.has_response && err.code_is("ECONNABORTED")) =>
-        {
-            say(&format!(
-                "SeedHub HTTP resolution: {}; trying the browser once.",
-                err.message
-            ));
-        }
+                || (!err.has_response && err.code_is("ECONNABORTED")) => {}
         Err(err) => return Err(err),
         Ok(None) => {}
     }
@@ -1144,11 +1096,6 @@ async fn resolve_with(
         if is_rate_limit_error(err) {
             resolution_cooldown(&limiter, err);
         }
-        if !err.code_is("TBOT_CANCELLED") {
-            say(&format!("SeedHub browser resolution: {}", err.message));
-        }
-    } else {
-        say("SeedHub magnet resolved through the browser.");
     }
     result
 }

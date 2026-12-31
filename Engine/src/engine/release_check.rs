@@ -894,7 +894,7 @@ fn state(engine: &Shared) -> Arc<Service> {
                     let url = url::Url::parse(&super::tmdb::api_url(&engine, &endpoint)).unwrap();
                     let client = engine
                         .net
-                        .client(&url, None)
+                        .client(&url)
                         .await
                         .map_err(|_| Failure::from("Could not connect to TMDB.".to_string()))?;
                     let response = client

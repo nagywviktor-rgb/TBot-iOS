@@ -26,16 +26,6 @@ impl FetchError {
             _ => Outcome::Neutral,
         }
     }
-
-    pub fn describe(&self) -> String {
-        match self {
-            FetchError::Status(status) => format!("HTTP {status}"),
-            Self::RateLimited(_) => "rate limited".into(),
-            Self::Unavailable => "temporarily unavailable".into(),
-            FetchError::Timeout => "no answer in time".into(),
-            FetchError::Transport => "no response (connection failed)".into(),
-        }
-    }
 }
 
 fn rate_delay(value: Option<&str>) -> Duration {
@@ -78,7 +68,7 @@ async fn fetch_url(
     }
     let client = engine
         .net
-        .client(&parsed, None)
+        .client(&parsed)
         .await
         .map_err(|_| FetchError::Transport)?;
     let request = client
@@ -197,7 +187,7 @@ pub async fn tmdb_get(
     if token.is_empty() {
         return None;
     }
-    match fetch(
+    fetch(
         engine,
         Scope::Identity,
         endpoint,
@@ -206,13 +196,7 @@ pub async fn tmdb_get(
         timeout,
     )
     .await
-    {
-        Ok(value) => Some(value),
-        Err(error) => {
-            crate::log::log(format!("[TMDb] {endpoint} failed: {}", error.describe()));
-            None
-        }
-    }
+    .ok()
 }
 
 fn verified_season_count(detail: &Value) -> Option<i64> {

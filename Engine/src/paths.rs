@@ -4,36 +4,22 @@ pub struct Paths {
     #[cfg(test)]
     pub root: PathBuf,
     pub data: PathBuf,
-    pub logs: PathBuf,
     pub engine: PathBuf,
 }
 impl Paths {
     pub fn new(root: PathBuf) -> Self {
-        let data = root.join("data");
         Paths {
-            logs: root.join("logs"),
             engine: root.join("engine"),
-            data,
+            data: root.join("data"),
             #[cfg(test)]
             root,
         }
     }
 
     pub fn ensure(&self) {
-        for dir in [
-            self.data.clone(),
-            self.logs.clone(),
-            self.data.join("temp"),
-            self.data.join("cache"),
-            self.data.join("webview"),
-        ] {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        // The engine can still start if its optional artwork cache is unavailable.
+        let _ = std::fs::create_dir_all(self.data.join("cache"));
     }
-}
-
-pub fn write_replacing(path: &Path, text: &str) -> std::io::Result<()> {
-    write_replacing_private(path, text)
 }
 
 pub fn write_replacing_private(path: &Path, text: &str) -> std::io::Result<()> {

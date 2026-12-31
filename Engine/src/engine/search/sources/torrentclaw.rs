@@ -1,5 +1,4 @@
-use super::knaben::{publication_date, source_meta};
-use super::runtime::row_of;
+use super::runtime::{attach_activity, publication_date, row_of};
 use crate::engine::search::crawl_utils::{
     dedupe_torrent_rows, extract_plausible_magnet_hash, guess_category, magnet_btih,
 };
@@ -40,7 +39,7 @@ pub async fn search(
             .headers(axios_config_headers())
             .header("Authorization", format!("Bearer {api_key}"))
             .timeout(12_000);
-        let response = http::send(engine, Some(SOURCE), req, None).await?;
+        let response = http::send(engine, SOURCE, req, false).await?;
         let data = response.data();
         let results = match data.get("results") {
             Some(Value::Array(list)) => Some(list.clone()),
@@ -75,7 +74,7 @@ pub async fn search(
             err.data = Some(Box::new(data));
             return Err(err);
         };
-        let (rows, rejected) = parse_results(&results).await;
+        let (rows, rejected) = parse_results(&results);
         if let Some(report) = report {
             report(
                 json!({"pagesFetched":1,"pagesRequested":1,"rejected":rejected,"partial":rejected>0,
@@ -111,7 +110,7 @@ pub async fn search(
     result
 }
 
-async fn parse_results(results: &[Value]) -> (Vec<Row>, usize) {
+fn parse_results(results: &[Value]) -> (Vec<Row>, usize) {
     let mut rows = Vec::new();
     let mut rejected = 0;
     for r in results {
@@ -171,9 +170,7 @@ async fn parse_results(results: &[Value]) -> (Vec<Row>, usize) {
                 "source": SOURCE,
                 "published_date": published,
             }));
-            if let Some(meta) = source_meta(SOURCE, seeders, leechers).await {
-                row.insert("resource_meta".into(), meta);
-            }
+            attach_activity(&mut row, SOURCE, seeders, leechers);
             rows.push(row);
         }
     }
@@ -184,13 +181,16 @@ async fn parse_results(results: &[Value]) -> (Vec<Row>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn nested_identity_and_unknown_date() {
+    #[test]
+    fn nested_identity_and_unknown_date() {
         let h = "a".repeat(40);
         let magnet = format!("magnet:?xt=urn:btih:{h}");
-        let (rows,rejected)=parse_results(&[json!({"torrents":{}}),json!({"title":"Example","torrents":[{"magnetUrl":magnet,"infoHash":h,"uploadedAt":"broken"},{"magnetUrl":magnet,"infoHash":"b".repeat(40)}]})]).await;
+        let (rows, rejected) = parse_results(&[
+            json!({"torrents":{}}),
+            json!({"title":"Example","torrents":[{"magnetUrl":magnet,"infoHash":h,"uploadedAt":"broken"},{"magnetUrl":magnet,"infoHash":"b".repeat(40)}]}),
+        ]);
         assert_eq!((rows.len(), rejected), (1, 2));
         assert!(rows[0]["published_date"].is_null());
-        assert_eq!(parse_results(&[json!({"torrents":[]})]).await.1, 0);
+        assert_eq!(parse_results(&[json!({"torrents":[]})]).1, 0);
     }
 }

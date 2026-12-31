@@ -104,7 +104,6 @@ async fn repeat_save_cannot_delete_a_task_or_resubmit() {
     let cloud = Cloud::new(super::super::Setup {
         base: Some(format!("http://{address}")),
         pacing: false,
-        tmdb_token: Arc::new(String::new),
         cookies_file: cookie_file.clone(),
         now: Arc::new(|| 1_700_000_005_000),
         client_for: Arc::new(move |url| {
@@ -222,4 +221,32 @@ async fn repeat_save_cannot_delete_a_task_or_resubmit() {
     }
     server.abort();
     std::fs::remove_file(cookie_file).unwrap();
+}
+
+#[tokio::test]
+async fn both_providers_keep_session_guards_and_only_register_phone_operations() {
+    use crate::engine::fixture;
+    let engine = fixture::engine().await;
+    for provider in ["115", "guangya"] {
+        for action in ["offline-add", "delete"] {
+            let route = format!("/api/{provider}/{action}");
+            assert_eq!(fixture::call(&engine, &route, None).await.0, 404);
+            let (status, reply) =
+                fixture::call(&engine, &route, Some(json!({"cloudSession": "retired"}))).await;
+            assert_eq!(status, 409, "{route} {reply}");
+        }
+        for action in ["offline-remove", "offline-cancel", "save-file", "sign-out"] {
+            let route = format!("/api/{provider}/{action}");
+            assert_eq!(fixture::call(&engine, &route, Some(json!({}))).await.0, 404);
+        }
+    }
+    for route in [
+        "/api/guangya/offline-tasks",
+        "/api/115/offline-lookup",
+        "/api/115/folder-bitrate",
+        "/api/115/file-bitrate",
+    ] {
+        assert_eq!(fixture::call(&engine, route, None).await.0, 404);
+    }
+    fixture::close(engine).await;
 }

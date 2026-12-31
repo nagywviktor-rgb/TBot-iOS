@@ -1,4 +1,4 @@
-use super::super::{random_hex, transport, QrAttempt, Token, API_ORIGIN};
+use super::super::{guangya, random_hex, transport, QrAttempt, Token, API_ORIGIN};
 use super::*;
 
 #[test]

@@ -205,25 +205,11 @@ pub fn parse_float(value: &str) -> Option<f64> {
 }
 
 pub fn js_string(value: Option<&Value>) -> String {
-    match value {
-        None => String::new(),
-        Some(Value::Null) => "null".into(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Number(n)) => number_string(n.as_f64().unwrap_or(0.0)),
-        Some(Value::Array(items)) => items
-            .iter()
-            .map(|v| {
-                if v.is_null() {
-                    String::new()
-                } else {
-                    js_string(Some(v))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        Some(Value::Object(_)) => "[object Object]".into(),
-    }
+    value.map_or_else(String::new, |v| {
+        crate::engine::native_shared::string_with_numbers(v, |n| {
+            number_string(n.as_f64().unwrap_or(0.0))
+        })
+    })
 }
 
 pub fn str_or_empty(value: Option<&Value>) -> String {
@@ -243,9 +229,7 @@ pub fn number_string(n: f64) -> String {
 
 pub(crate) use crate::engine::native_shared::truthy;
 
-pub fn truthy_opt(value: Option<&Value>) -> bool {
-    value.is_some_and(truthy)
-}
+pub use crate::engine::jsv::truthy as truthy_opt;
 
 pub fn number(value: Option<&Value>) -> f64 {
     match value {

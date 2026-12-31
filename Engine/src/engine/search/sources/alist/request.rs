@@ -3,7 +3,6 @@ use crate::engine::search::http::{send_with, Req, Resp};
 use crate::engine::search::task::{delay, guarded, throw_if_cancelled, CrawlError, CrawlResult};
 use crate::engine::search::util::{js_string, truthy};
 use crate::engine::Shared;
-use crate::log::log as console_log;
 use serde_json::{json, Value};
 
 #[derive(Clone)]
@@ -94,19 +93,15 @@ pub(super) async fn alist_send(engine: &Shared, mut req: Req) -> CrawlResult<Res
     let url = url::Url::parse(&full)
         .map_err(|_| CrawlError::new("Invalid AList address").code("ERR_INVALID_URL"))?;
     guarded(None, async {
-        let route = crate::engine::net::Route::Lan;
-        let client = if req.method == reqwest::Method::POST {
-            if !allowed_api_target(&super::host(engine), &url) {
-                return Err(CrawlError::new("Invalid AList address.").code("ERR_INVALID_URL"));
-            }
-            engine
-                .net
-                .source_client_no_redirects(&url, "AList", Some(route), false)
-                .await
-        } else {
-            engine.net.client_via(route, &url).await
+        let api = req.method == reqwest::Method::POST;
+        if api && !allowed_api_target(&super::host(engine), &url) {
+            return Err(CrawlError::new("Invalid AList address.").code("ERR_INVALID_URL"));
         }
-        .map_err(CrawlError::new)?;
+        let client = engine
+            .net
+            .alist_client(api)
+            .await
+            .map_err(CrawlError::new)?;
         send_with(&client, req, url, None).await
     })
     .await
@@ -191,7 +186,6 @@ async fn get_token(engine: &Shared, state: &State, owner: &RequestOwner) -> Opti
                 message: err.message.clone(),
                 transport: Some(is_transport_failure(&err)),
             });
-            console_log(format!("[AList Auth] Login failed: {}", err.message));
         }
     }
     finish_login(state, rev);
@@ -273,12 +267,6 @@ async fn request_once(
     if !refused(&first) {
         return first;
     }
-    if let Err(err) = &first {
-        console_log(format!(
-            "[AList Request] Request returned status {}. Resetting token and retrying...",
-            err.status_or_zero()
-        ));
-    }
     forget_token(state, owner.revision, &token);
     let token = token_for(engine, state, owner).await?;
     let response = alist_send(engine, authed_post(url, body, &token, timeout)).await;
@@ -312,7 +300,6 @@ pub(super) async fn alist_request(
                 ensure_owner(engine, &state, &owner)?;
                 if attempt < MAX_RETRIES && is_transport_failure(&err) {
                     let backoff = 400 * 2u64.pow(attempt);
-                    console_log(format!("[AList Request] Transport failure ({}); retrying in {backoff}ms (attempt {}/{MAX_RETRIES})...", err.message, attempt + 1));
                     delay(backoff).await?;
                     attempt += 1;
                     continue;

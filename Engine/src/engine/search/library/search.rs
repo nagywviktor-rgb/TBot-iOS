@@ -1,7 +1,6 @@
 use super::translate;
 use crate::engine::search::util::{squash, strip_accents, Row};
 use crate::engine::Shared;
-use crate::log::log;
 use crate::re;
 use serde_json::{json, Value};
 use std::sync::{
@@ -768,9 +767,6 @@ async fn build_search_query(
                 let en_query = builder.query_variants(&en);
                 if !en_query.is_empty() {
                     fts_query = format!("({fts_query} OR {en_query})");
-                    log(format!(
-                        "[Database] Smart Search: Chinese→English \"{clean_query}\" -> \"{en}\""
-                    ));
                 }
             }
         } else if let Some(zh) = translation {
@@ -831,9 +827,6 @@ async fn build_search_query(
             if !unique.is_empty() {
                 fts_query = format!("({fts_query} OR {})", unique.join(" OR "));
             }
-            log(format!(
-                "[Database] Smart Search: English→Chinese \"{clean_query}\" -> \"{zh}\""
-            ));
         }
         sql_params.push(json!(fts_query));
     } else {

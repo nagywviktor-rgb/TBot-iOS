@@ -27,7 +27,6 @@ pub struct Sign {
 pub struct Tracked {
     pub seq: u64,
     pub owner: String,
-    pub operation_id: String,
     pub hash: String,
     pub name: Value,
     pub percent: f64,
@@ -44,7 +43,6 @@ pub struct Tracked {
     pub parent_cid: Value,
     pub added_at: i64,
     pub finished_at: i64,
-    pub cancel_pending: bool,
     pub absent_listings: u8,
 }
 
@@ -68,7 +66,6 @@ pub struct State {
     pub refresh_running: Option<String>,
     pub seq: u64,
     pub progress_seen: HashMap<String, (f64, i64)>,
-    pub uncertain_shares: HashMap<String, i64>,
 }
 
 impl State {
@@ -106,7 +103,7 @@ impl State {
                 if t.finished_at == 0 {
                     t.finished_at = now;
                 }
-                if !t.cancel_pending && now - t.finished_at > 60000 {
+                if now - t.finished_at > 60000 {
                     expired.push(hash.clone());
                 }
             }
@@ -118,25 +115,9 @@ impl State {
     pub fn needs_polling_for(&self, owner: Option<&String>) -> bool {
         self.offline_tasks.values().any(|t| {
             owner.is_none_or(|o| &t.owner == o)
-                && (t.cancel_pending
-                    || (!t.done && !t.failed)
-                    || (t.done && !t.failed && !(t.cloud_ready && t.root_id.is_some())))
+                && !t.failed
+                && (!t.done || !t.cloud_ready || t.root_id.is_none())
         })
-    }
-    pub fn drop_finished_cancellations(
-        &mut self,
-        listed: &std::collections::HashSet<String>,
-        owner: Option<&String>,
-    ) {
-        let gone: Vec<String> = self
-            .offline_tasks
-            .values()
-            .filter(|t| t.cancel_pending && Some(&t.owner) == owner && !listed.contains(&t.hash))
-            .map(|t| t.hash.clone())
-            .collect();
-        for hash in gone {
-            self.remove_task(&hash);
-        }
     }
     pub fn drop_vanished_downloads(
         &mut self,
@@ -146,7 +127,7 @@ impl State {
     ) {
         let mut gone = Vec::new();
         for t in self.offline_tasks.values_mut() {
-            if t.cancel_pending || t.done || t.failed || Some(&t.owner) != owner {
+            if t.done || t.failed || Some(&t.owner) != owner {
                 continue;
             }
             if listed.contains(&t.hash) {
@@ -186,7 +167,6 @@ impl Cloud {
         s.offline_sign = Sign::default();
         s.task_list_cache = (0, None, None);
         s.progress_seen.clear();
-        s.uncertain_shares.clear();
     }
 
     pub fn insert_tracked_task(
@@ -586,42 +566,6 @@ impl Cloud {
         ))
     }
 
-    pub async fn get_video_meta(
-        &self,
-        ctx: &Ctx,
-        cookie: &str,
-        pickcode: &str,
-    ) -> Result<super::bitrate::VideoMeta, CloudError> {
-        let Some(pc) = super::bitrate::parse_pickcode(Some(&Value::String(pickcode.into()))) else {
-            return Ok(super::bitrate::VideoMeta {
-                play_long: 0.0,
-                size: 0,
-            });
-        };
-        let r = self
-            .send(
-                ctx,
-                Req::get("https://webapi.115.com/files/video", 8000)
-                    .query(&[("pickcode", pc)])
-                    .headers(self.headers(ctx, cookie, false)?),
-            )
-            .await?;
-        Ok(super::bitrate::video_meta_from_body(&r.data))
-    }
-
-    pub async fn get_play_seconds(
-        &self,
-        ctx: &Ctx,
-        cookie: &str,
-        pickcode: &str,
-    ) -> Result<f64, CloudError> {
-        match self.get_video_meta(ctx, cookie, pickcode).await {
-            Ok(meta) => Ok(meta.play_long),
-            Err(e) if e.is_cooldown() => Err(e),
-            Err(_) => Ok(0.0),
-        }
-    }
-
     pub async fn get_offline_sign(
         &self,
         ctx: &Ctx,
@@ -656,7 +600,6 @@ impl Cloud {
             "https://115.com/?ct=offline&ac=space",
             "https://115.com/web/lixian/?ct=lixian&ac=space",
         ] {
-            crate::log::log(format!("[115 Offline Sign] Fetching sign from {u}..."));
             let result = async {
                 self.send(
                     ctx,
@@ -686,25 +629,16 @@ impl Cloud {
                         let mut s = self.state.lock();
                         s.offline_sign = fresh.clone();
                         s.sign_timeout = None;
-                        drop(s);
-                        crate::log::log("[115 Offline Sign] Successfully obtained sign");
                         return Ok(Some(fresh));
                     }
-                    crate::log::log(format!(
-                        "[115 Offline Sign] Response structure invalid from {u}"
-                    ));
                 }
                 Err(e) => {
                     if e.is_cooldown() {
                         return Err(e);
                     }
                     if !matches!(e.response, Some(401 | 403)) {
-                        network_error = Some(e.clone());
+                        network_error = Some(e);
                     }
-                    crate::log::log(format!(
-                        "[115 Offline Sign] Error fetching from {u}: {}",
-                        e.message
-                    ));
                 }
             }
         }
@@ -995,7 +929,6 @@ impl Cloud {
                     .filter(|h| !h.is_empty())
                     .collect();
                 let mut s = self.state.lock();
-                s.drop_finished_cancellations(&listed, refresh_owner.as_ref());
                 s.drop_vanished_downloads(&listed, refresh_owner.as_ref(), self.now());
             }
             let mut listings = HashMap::new();
@@ -1128,23 +1061,6 @@ pub fn offline_task_identity(raw: Option<&Value>) -> Option<String> {
         return Some(format!("ed2k:{}", value.to_lowercase()));
     }
     normalize_offline_hash(raw)
-}
-
-pub fn provider_task_hash(hash: &str) -> String {
-    hash.get(..5)
-        .filter(|p| p.eq_ignore_ascii_case("ed2k:"))
-        .map_or(hash, |_| &hash[5..])
-        .to_string()
-}
-
-pub fn task_fingerprint(task: &Value) -> Option<String> {
-    let hash = task_hash(task);
-    if hash.is_empty() {
-        return None;
-    }
-    let created = safety::id(task.get("add_time"), false).ok()?;
-    let parent = safety::id(task.get("wp_path_id"), false).ok()?;
-    Some(json!([hash, created, parent]).to_string())
 }
 
 pub fn task_hash(task: &Value) -> String {
@@ -1284,19 +1200,6 @@ pub fn find_task_by_hash<'a>(list: &'a [Value], hash: &str) -> Option<&'a Value>
         return None;
     }
     list.iter().find(|t| task_hash(t) == hash)
-}
-
-pub fn received_id(data: &Value) -> String {
-    let nested = data.get("data").cloned().unwrap_or(Value::Null);
-    for source in [data, &nested] {
-        for key in ["file_id", "fid", "cid", "to_cid", "to_file_id"] {
-            let id = jsv::digits(&jsv::string_if_truthy(source.get(key)));
-            if !id.is_empty() {
-                return id;
-            }
-        }
-    }
-    String::new()
 }
 
 static TITLE_UNSAFE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"[/\\:|*?"<>]"#).unwrap());

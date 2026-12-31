@@ -1,4 +1,3 @@
-use crate::log::{elapsed_ms, log};
 use parking_lot::{Condvar, Mutex};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags};
@@ -7,7 +6,6 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::watch;
 
 pub type DbResult<T> = Result<T, String>;
@@ -241,14 +239,8 @@ impl Db {
             .name("tbot-db-open".into())
             .spawn(move || {
                 let _opening = guard;
-                let started = Instant::now();
                 match this.open_and_prepare() {
                     Ok(()) => {
-                        log(format!(
-                            "[Startup] Database ready in {}ms ({}ms after start).",
-                            started.elapsed().as_millis(),
-                            elapsed_ms()
-                        ));
                         let opened = this.state.send_if_modified(|state| {
                             if *state != State::Opening {
                                 return false;
@@ -269,9 +261,6 @@ impl Db {
                             .ok();
                     }
                     Err(message) => {
-                        if *this.state.borrow() != State::Closed {
-                            log(format!("Failed to initialize database: {message}"));
-                        }
                         this.state.send_if_modified(|state| {
                             if *state == State::Closed {
                                 return false;
@@ -366,11 +355,8 @@ impl Db {
     }
 
     fn background_migrations(&self) {
-        let result =
+        let _ =
             self.write_blocking(|connection| crate::engine::schema::background(connection, self));
-        if let Err(message) = result {
-            log(format!("[Migration Error] {message}"));
-        }
     }
 
     fn write_blocking<T>(

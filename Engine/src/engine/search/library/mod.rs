@@ -1,5 +1,4 @@
 pub mod links;
-pub mod mini4k;
 pub mod search;
 pub mod translate;
 pub mod write;
@@ -19,16 +18,6 @@ pub fn extract_info_hash_blocking(magnet: &str) -> rusqlite::Result<Option<Strin
         json!([{ "magnet_link": magnet }]),
     )?;
     Ok(pick_hash(&keys))
-}
-
-pub async fn extract_info_hash(magnet: &str) -> Option<String> {
-    let keys = shared::call(
-        "release-identity.torrentKeys",
-        json!([{ "magnet_link": magnet }]),
-    )
-    .await
-    .ok()?;
-    pick_hash(&keys)
 }
 
 fn pick_hash(keys: &Value) -> Option<String> {
@@ -125,28 +114,6 @@ pub fn is_pending_link(link: &str) -> bool {
         && (has_pending_prefix(link) || link.starts_with('/') || is_invalid_resolved_link(link))
 }
 
-pub fn decode_basic_html_entities(value: &str) -> String {
-    let s = re!(r"(?i)&quot;").replace_all(value, "\"");
-    let s = re!(r"(?i)&apos;").replace_all(&s, "'");
-    let s = re!(r"(?i)&#0*39;").replace_all(&s, "'");
-    let s = re!(r"(?i)&#x0*27;").replace_all(&s, "'");
-    let s = re!(r"&#([0-9]+);").replace_all(&s, |c: &regex::Captures| {
-        c[1].parse::<u32>()
-            .ok()
-            .and_then(char::from_u32)
-            .map(String::from)
-            .unwrap_or_else(|| c[0].to_string())
-    });
-    let s = re!(r"(?i)&#x([0-9a-f]+);").replace_all(&s, |c: &regex::Captures| {
-        u32::from_str_radix(&c[1], 16)
-            .ok()
-            .and_then(char::from_u32)
-            .map(String::from)
-            .unwrap_or_else(|| c[0].to_string())
-    });
-    re!(r"(?i)&amp;").replace_all(&s, "&").into_owned()
-}
-
 pub fn format_title_spacing(title: &str) -> String {
     if title.is_empty() {
         return String::new();
@@ -155,19 +122,6 @@ pub fn format_title_spacing(title: &str) -> String {
     re!(r"([a-zA-Z0-9])([一-鿿぀-ヿ가-힯])")
         .replace_all(&s, "$1 $2")
         .into_owned()
-}
-
-pub fn normalize_release_title_for_dedupe(title: &str) -> String {
-    let s =
-        super::util::nfkc(&format_title_spacing(&decode_basic_html_entities(title))).to_lowercase();
-    let s = re!(r"【[^】]*】").replace_all(&s, " ");
-    let s = re!(r"\[[^\]]*\]").replace_all(&s, " ");
-    let s = re!(r"\([^)]*\)").replace_all(&s, " ");
-    let s =
-        re!(r"(?i)(?-u:\b)[0-9.]+\s*(?:kb|mb|gb|tb|kib|mib|gib|tib)(?-u:\b)").replace_all(&s, " ");
-    let s = re!(r"[\u{2018}\u{2019}\u{201c}\u{201d}]").replace_all(&s, "'");
-    let s = re!(r#"[._+\-/:,;!@#%^&*()|\[\]{}"'`~?<>\\]+"#).replace_all(&s, " ");
-    super::util::squash(&s)
 }
 
 pub fn title_year(title: &str) -> Option<i64> {

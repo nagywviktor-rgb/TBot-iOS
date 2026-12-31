@@ -1,5 +1,5 @@
 use super::cooldown::is_115_host;
-use super::{Abort, Cloud, CloudError, Ctx};
+use super::{Cloud, CloudError, Ctx};
 use http::Method;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,19 +131,6 @@ impl Cloud {
         Ok(url)
     }
 
-    pub async fn send(&self, ctx: &Ctx, req: Req) -> Result<Resp, CloudError> {
-        self.send_inner(ctx, req, None).await
-    }
-
-    pub async fn send_unless_aborted(
-        &self,
-        ctx: &Ctx,
-        req: Req,
-        abort: &Abort,
-    ) -> Result<Resp, CloudError> {
-        self.send_inner(ctx, req, Some(abort)).await
-    }
-
     fn bind(&self, ctx: &Ctx, host: &str, cookie: Option<&str>) -> Binding {
         if !is_115_com(host) {
             return Binding::Unbound;
@@ -178,15 +165,7 @@ impl Cloud {
         Ok(())
     }
 
-    async fn send_inner(
-        &self,
-        ctx: &Ctx,
-        req: Req,
-        abort: Option<&Abort>,
-    ) -> Result<Resp, CloudError> {
-        if let Some(abort) = abort {
-            abort.check()?;
-        }
+    pub async fn send(&self, ctx: &Ctx, req: Req) -> Result<Resp, CloudError> {
         let host = host_of(&req.url).unwrap_or_default();
 
         let binding = self.bind(ctx, &host, req.cookie());
@@ -196,7 +175,7 @@ impl Cloud {
         if gated && self.gate.remaining_ms() > 0 {
             return Err(self.gate.error());
         }
-        let result = self.transport(ctx, &binding, &req, abort).await;
+        let result = self.transport(ctx, &binding, &req).await;
 
         let result = match result {
             Ok((status, data, set_cookie, retry_after)) => {
@@ -225,15 +204,11 @@ impl Cloud {
         ctx: &Ctx,
         binding: &Binding,
         req: &Req,
-        abort: Option<&Abort>,
     ) -> Result<(u16, Value, Vec<String>, Option<String>), CloudError> {
         let url = self.physical_url(&req.url, &req.query)?;
         let client = (self.setup.client_for)(url.clone())
             .await
             .map_err(CloudError::plain)?;
-        if let Some(abort) = abort {
-            abort.check()?;
-        }
 
         self.guard(ctx, binding, req.cookie())?;
         let host = host_of(&req.url).unwrap_or_default();
@@ -255,9 +230,6 @@ impl Cloud {
                 builder = builder.header("Content-Type", "application/x-www-form-urlencoded");
             }
             builder = builder.body(form.clone());
-        }
-        if let Some(abort) = abort {
-            abort.check()?;
         }
         if let Some(flag) = &req.dispatched {
             flag.store(true, Ordering::SeqCst);

@@ -120,12 +120,6 @@ pub struct Item {
     pub size: f64,
 }
 
-impl Item {
-    pub fn to_json(&self) -> Value {
-        json!({ "id": self.id, "parentCid": self.parent_cid, "name": self.name, "isFolder": self.is_folder, "size": jsv::num(self.size) })
-    }
-}
-
 fn present(v: Option<&Value>) -> bool {
     !matches!(v, None | Some(Value::Null)) && v != Some(&json!(""))
 }

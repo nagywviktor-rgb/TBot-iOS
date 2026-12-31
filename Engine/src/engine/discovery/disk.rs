@@ -209,9 +209,8 @@ impl DiskCache {
 }
 
 pub(super) fn metadata_key(endpoint: &str, params: &serde_json::Map<String, Value>) -> bool {
-    (params.contains_key("append_to_response")
-        && crate::re!(r"^/(?:movie|tv|person)/[1-9][0-9]*$").is_match(endpoint))
-        || crate::re!(r"^/collection/[1-9][0-9]*$").is_match(endpoint)
+    params.contains_key("append_to_response")
+        && crate::re!(r"^/(?:movie|tv)/[1-9][0-9]*$").is_match(endpoint)
 }
 
 #[cfg(test)]

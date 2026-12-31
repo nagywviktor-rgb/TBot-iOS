@@ -10,8 +10,3 @@ pub const LIVE: &[&str] = &[
     "WatchSoMuch",
     "Torrentela",
 ];
-pub const LOCAL: &[&str] = &[];
-pub const ADDITIONAL_SOURCES: [&str; 2] = ["WatchSoMuch", "Torrentela"];
-pub fn names() -> Vec<&'static str> {
-    LIVE.iter().chain(LOCAL).copied().collect()
-}

@@ -7,6 +7,13 @@ struct SettingsScreen: View {
     @State private var hasMiniLogin = false
     @State private var refreshID = UUID()
     @State private var message = ""
+    private func accountLabel(_ name:String, configured:Bool) -> some View {
+        HStack {
+            Text(name)
+            if configured { Image(systemName:"checkmark.circle.fill").foregroundStyle(.green) }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -24,10 +31,7 @@ struct SettingsScreen: View {
                     NavigationLink {
                         MiniAccountEditor { refreshID = UUID() }
                     } label: {
-                        HStack {
-                            Text("Mini4K")
-                            if hasMiniLogin { Image(systemName:"checkmark.circle.fill").foregroundStyle(.green) }
-                        }
+                        accountLabel("Mini4K",configured:hasMiniLogin)
                     }
                     ForEach(accounts.indices,id:\.self) { index in
                         let account = accounts[index]
@@ -35,10 +39,7 @@ struct SettingsScreen: View {
                             NavigationLink {
                                 EditAccount(account:account) { _ in refreshID = UUID() }
                             } label: {
-                                HStack {
-                                    Text(account.str("name"))
-                                    if account["configured"] as? Bool == true { Image(systemName:"checkmark.circle.fill").foregroundStyle(.green) }
-                                }
+                                accountLabel(account.str("name"),configured:account["configured"] as? Bool == true)
                             }
                         }
                     }
@@ -100,86 +101,104 @@ private struct SearchDiagnostics: View {
     }
 }
 
-struct MiniAccountEditor: View {
-    var didSave: () -> Void
+private struct MiniAccountEditor: View {
+    let didSave: () -> Void
     @State private var user = ""
     @State private var password = ""
     @State private var hasSavedLogin = false
+    @State private var showBrowser = false
+
+    var body: some View {
+        MiniAccountForm(user:$user,password:$password,didSave:didSave,openBrowser:{ showBrowser = true })
+            .task { await load(afterBrowser:false) }
+            .tbotSheet(isPresented:$showBrowser,onDismiss:{ Task { await load(afterBrowser:true) } }) {
+                MiniLogin(onSaved:didSave)
+            }
+    }
+
+    private func load(afterBrowser:Bool) async {
+        let saved = await MiniSession.savedAccount()
+        guard !Task.isCancelled else { return }
+        if let saved, afterBrowser || (user.isEmpty && password.isEmpty) {
+            user = saved.user
+            password = saved.password
+        } else if afterBrowser && hasSavedLogin && saved == nil {
+            user = ""
+            password = ""
+        }
+        hasSavedLogin = saved != nil
+    }
+}
+
+struct MiniAccountForm: View {
+    @Binding var user: String
+    @Binding var password: String
+    let didSave: () -> Void
+    var openBrowser: (() -> Void)? = nil
+    @Environment(\.dismiss) private var dismiss
     @State private var message = ""
     @State private var saving = false
-    @State private var showBrowser = false
     @State private var task: Task<Void,Never>?
-    @Environment(\.dismiss) var dismiss
+
+    private var setup: Bool { openBrowser == nil }
+
     var body: some View {
         Form {
             Section {
-                TextField("Username",text:$user)
-                TextField("Password",text:$password)
+                TextField(setup ? "Username or email" : "Username",text:$user)
+                    .textContentType(setup ? .username : nil)
+                TextField("Password",text:$password).textContentType(setup ? .password : nil)
             } footer: {
-                Text("Account used to access Mini4K releases. Saved privately on this iPhone for automatic sign-in.")
+                if setup {
+                    Text("Use your current Mini4K account. TBot saves these details in Keychain on this iPhone and uses them when a search needs a new session. You may still need to verify in the browser.")
+                } else {
+                    Text("Account used to access Mini4K releases. Saved privately on this iPhone for automatic sign-in.")
+                }
             }
             if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
-            Button("Save") {
-                saving = true
-                message = ""
-                task = Task {
-                    defer { saving = false }
-                    do {
-                        try await MiniSession.enable(user:user.trimmingCharacters(in:.whitespacesAndNewlines),password:password)
-                        guard !Task.isCancelled else { return }
-                        didSave()
-                        dismiss()
-                    } catch { message = error.localizedDescription }
-                }
-            }.disabled(saving || user.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || password.isEmpty)
-            Button("Clear Account",role:.destructive) {
-                saving = true
-                task = Task {
-                    defer { saving = false }
-                    do {
-                        try await MiniSession.forget(clearSession:true)
-                        user = ""
-                        password = ""
-                        didSave()
-                        dismiss()
-                    } catch { message = error.localizedDescription }
-                }
-            }.disabled(saving)
-            Section {
-                Button("Open Mini4K Website") { showBrowser = true }
-            }
-        }.textInputAutocapitalization(.never).autocorrectionDisabled()
-        .navigationTitle("Mini4K").navigationBarTitleDisplayMode(.inline)
-        .task {
-            let saved = await MiniSession.savedAccount()
-            guard !Task.isCancelled else { return }
-            hasSavedLogin = saved != nil
-            if user.isEmpty && password.isEmpty, let saved {
-                user = saved.user
-                password = saved.password
+            Button(setup ? "Enable Automatic Sign-In" : "Save") { submit(clear:false) }
+                .disabled(saving || user.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || password.isEmpty)
+            if let openBrowser {
+                Button("Clear Account",role:.destructive) { submit(clear:true) }.disabled(saving)
+                Section { Button("Open Mini4K Website",action:openBrowser) }
+            } else if saving {
+                ProgressView("Checking Mini4K…")
             }
         }
+        .textInputAutocapitalization(.never).autocorrectionDisabled()
+        .navigationTitle(setup ? "Automatic Sign-In" : "Mini4K").navigationBarTitleDisplayMode(.inline)
         .onDisappear { task?.cancel() }
-        .tbotSheet(isPresented:$showBrowser,onDismiss:{
-            Task {
-                if let saved = await MiniSession.savedAccount() {
-                    user = saved.user
-                    password = saved.password
-                } else if hasSavedLogin { user = ""; password = "" }
-                hasSavedLogin = await MiniSession.hasLogin()
-            }
-        }) {
-            MiniLogin(onSaved:{ didSave() })
+    }
+
+    private func submit(clear:Bool) {
+        guard !saving else { return }
+        saving = true
+        message = ""
+        task = Task {
+            defer { saving = false }
+            do {
+                if clear {
+                    try await MiniSession.forget(clearSession:true)
+                    user = ""
+                    password = ""
+                } else {
+                    try await MiniSession.enable(user:user,password:password)
+                    guard !Task.isCancelled else { return }
+                }
+                didSave()
+                dismiss()
+            } catch { message = error.localizedDescription }
         }
     }
 }
 
-struct EditAccount: View {
+private struct EditAccount: View {
     @Environment(Library.self) private var library
     @State private var reconfirm = false
     @State private var confirmation = ""
+    private var fields: [Object] { account.rows("fields") }
     private func stored(_ key:String) -> String {
-        account.rows("fields").first(where: { $0.str("key") == key })?.str("value") ?? ""
+        fields.first(where: { $0.str("key") == key })?.str("value") ?? ""
     }
     private var needsConfirmation:Bool {
         guard account.str("id") == "alist", !stored("password").isEmpty,
@@ -187,7 +206,7 @@ struct EditAccount: View {
         return ["host","username"].contains { values[$0]?.trimmingCharacters(in:.whitespacesAndNewlines) != stored($0) }
     }
     let account: Object
-    var didSave: ((Bool) -> Void)? = nil
+    let didSave: (Bool) -> Void
     @State private var values = [String:String]()
     @State private var message = ""
     @State private var saving = false
@@ -200,10 +219,10 @@ struct EditAccount: View {
     var body: some View {
         Form {
             Section {
-                ForEach(account.rows("fields").indices,id:\.self) { i in
-                    let field = account.rows("fields")[i]
+                ForEach(fields.indices,id:\.self) { i in
+                    let field = fields[i]
                     let key = field.str("key")
-                    let input = Binding<String>(get: { values[key] ?? "" }, set: { values[key] = $0 })
+                    let input = Binding<String>(get: { values[key] ?? field.str("value") }, set: { values[key] = $0 })
                     TextField(field.str("label"),text:input)
                 }
             } footer: {
@@ -236,12 +255,12 @@ struct EditAccount: View {
             } message: {
                 Text("Anyone who can observe this connection could read your AList password, session token and searches. This setting applies only to AList.")
             }
-            if account["configured"] as? Bool == true || account.rows("fields").contains(where:{ $0["stored"] as? Bool == true }) {
+            if account["configured"] as? Bool == true || fields.contains(where:{ $0["stored"] as? Bool == true }) {
                 Button("Clear Account",role:.destructive) { Task { await save(clear:true) } }.disabled(saving)
             }
         }.textInputAutocapitalization(.never).autocorrectionDisabled()
         .navigationTitle(account.str("name")).navigationBarTitleDisplayMode(.inline)
-        .onAppear { if values.isEmpty { for f in account.rows("fields") { values[f.str("key")] = f.str("value") } } }
+        .onAppear { if values.isEmpty { for f in fields { values[f.str("key")] = f.str("value") } } }
     }
     private func requestSave() {
         if needsConfirmation && confirmation != stored("password") {
@@ -267,7 +286,7 @@ struct EditAccount: View {
             if account.str("id") == "tmdb" {
                 library.catalogCredentialsChanged()
             }
-            didSave?(!clear)
+            didSave(!clear)
             dismiss()
         } catch { message = error.localizedDescription }
     }

@@ -1,6 +1,4 @@
 mod plan;
-mod prepare;
-
 mod progress;
 mod run;
 
@@ -12,7 +10,6 @@ use super::task::{CrawlError, Signal};
 use super::tmdb::{resolve_title_identity, sanitize_user_text, search_pick};
 use super::util::{iso_now, js_string, now_ms, truthy, Row};
 use crate::engine::{json_error, shared, Shared};
-use crate::log::log;
 use axum::extract::{Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get as get_route, post};
@@ -21,7 +18,6 @@ use indexmap::IndexMap;
 use parking_lot::Mutex;
 use plan::{
     is_cjk_query, plan_tasks, requested_release_year, translation_input, Keywords, SourceFilter,
-    EARLY_SOURCES,
 };
 use progress::{
     build_merged_holding_items, create_source_state, ensure_source, f64_json,
@@ -35,10 +31,8 @@ use std::sync::Arc;
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/live-search", get_route(live_search))
-        .route("/api/torrents/live", get_route(live_search))
         .route("/api/live-search/cancel", post(cancel))
         .route("/api/live-search/status", get_route(status))
-        .route("/api/live-search/prepare", post(prepare::prepare))
 }
 
 const MAX_LIVE_SEARCHES: usize = 50;
@@ -302,22 +296,9 @@ async fn run_live_search(
         .unwrap_or("All");
     let sources_param =
         SourceFilter::restricted_param(enabled, parsed_query.extracted_source.as_deref());
-    log(format!(
-        "[API] Triggering live searches for \"{query}\" (Sources: {sources_param})..."
-    ));
-    let live_sources: Vec<String> = shared::call("source-catalog.LIVE_SOURCES", json!([]))
-        .await?
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let filter = SourceFilter::new(&sources_param);
     let obj = match params.get("searchId").filter(|s| !s.is_empty()) {
-        Some(id) => match register(engine, id, &query, &category, &sources_param, &live_sources) {
+        Some(id) => match register(engine, id, &query, &category, &filter.names) {
             Some(obj) => Some(obj),
             None => return Ok(json!({ "newTorrents": 0, "cancelled": true })),
         },
@@ -362,33 +343,19 @@ async fn run_live_search(
     }
     let cjk_input = is_cjk_query(&query);
     let for_translation = translation_input(&query);
-    let filter = SourceFilter::new(&sources_param);
 
-    let early: Vec<PlannedTask> = if cjk_input {
-        vec![]
+    let (early_filter, later_filter) = filter.split_for_search(cjk_input);
+    let early = if early_filter.names.is_empty() {
+        Vec::new()
     } else {
         let untranslated = Keywords::new(&query, &for_translation, false, None, selected);
-        plan_tasks(
-            engine,
-            &obj,
-            &untranslated,
-            &filter,
-            &category,
-            &Value::Null,
-        )
-        .into_iter()
-        .filter(|t| EARLY_SOURCES.contains(&t.name.as_str()))
-        .collect()
+        plan_tasks(engine, &obj, &untranslated, &early_filter, &Value::Null)
     };
     let early_count = early.len();
     if let Some(obj) = &obj {
         queue_tasks(obj, &early);
     }
-    let early_runs = futures::future::join_all(
-        early
-            .into_iter()
-            .map(|t| run_task(engine.clone(), obj.clone(), t)),
-    );
+    let early_runs = futures::future::join_all(early.into_iter().map(|t| run_task(obj.clone(), t)));
     let other_runs = async {
         let bound = translate::identity_bound(&query, &selected_pick);
         let lookup = async {
@@ -472,20 +439,12 @@ async fn run_live_search(
 
             "lessCertain": true,
         });
-        let mut tasks = plan_tasks(engine, &obj, &keywords, &filter, &category, &listing_filter);
-        if !cjk_input {
-            tasks.retain(|t| !EARLY_SOURCES.contains(&t.name.as_str()));
-        }
+        let tasks = plan_tasks(engine, &obj, &keywords, &later_filter, &listing_filter);
         if let Some(obj) = &obj {
             queue_tasks(obj, &tasks);
             all_queued(obj, early_count + tasks.len(), &query);
         }
-        futures::future::join_all(
-            tasks
-                .into_iter()
-                .map(|t| run_task(engine.clone(), obj.clone(), t)),
-        )
-        .await
+        futures::future::join_all(tasks.into_iter().map(|t| run_task(obj.clone(), t))).await
     };
 
     let (early_saved, other_saved) = futures::join!(early_runs, other_runs);
@@ -505,8 +464,7 @@ fn register(
     id: &str,
     query: &str,
     category: &str,
-    sources_param: &str,
-    live_sources: &[String],
+    requested: &[&str],
 ) -> Option<Arc<SearchObj>> {
     let registry = registry(engine);
     let mut searches = registry.searches.lock();
@@ -531,33 +489,10 @@ fn register(
         }
     }
 
-    let requested: Vec<String> = if sources_param == "All" {
-        live_sources.to_vec()
-    } else {
-        sources_param
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.eq_ignore_ascii_case("bitsearch") {
-                    "BitSearch API".to_string()
-                } else {
-                    s.to_string()
-                }
-            })
-            .collect()
-    };
-    let mut sources = IndexMap::new();
-    for r in requested {
-        if let Some(canonical) = live_sources
-            .iter()
-            .find(|n| n.to_lowercase() == r.to_lowercase())
-        {
-            sources
-                .entry(canonical.clone())
-                .or_insert_with(create_source_state);
-        }
-    }
+    let sources: IndexMap<_, _> = requested
+        .iter()
+        .map(|name| (name.to_string(), create_source_state()))
+        .collect();
     let obj = Arc::new(SearchObj {
         checkpoints: Arc::default(),
         private_scope: sources
@@ -584,25 +519,6 @@ async fn translate_query(
     selected: Option<&Value>,
 ) -> Option<String> {
     let signal = obj.map(|o| &o.abort);
-    if signal.is_some_and(|s| s.aborted()) {
-        return None;
-    }
-
-    if selected.is_none() {
-        let warm_wait = tokio::time::timeout(
-            std::time::Duration::from_secs(4),
-            translate::warm_finished(for_translation),
-        );
-        if let Some(signal) = signal {
-            tokio::select! {
-                biased;
-                _ = signal.cancelled() => return None,
-                _ = warm_wait => {}
-            }
-        } else {
-            let _ = warm_wait.await;
-        }
-    }
     let direction = if cjk_input {
         DIRECTION_ZH_EN
     } else {
@@ -757,48 +673,6 @@ async fn cancel(
     Json(json!({ "cancelled": true })).into_response()
 }
 
-fn mini4k_prefetch_items(obj: &SearchObj, state: &SearchState) -> Vec<Value> {
-    let ready = state.sources.get("Mini4k").is_some_and(|src| {
-        num_of(src, "activeTasks") <= 0.0 && src.get("finishedAt").is_some_and(truthy)
-    });
-    if !ready || state.is_cancelled {
-        return vec![];
-    }
-
-    let rows = obj
-        .pending
-        .lock()
-        .iter()
-        .cloned()
-        .map(Value::Object)
-        .collect::<Vec<_>>();
-    let mut seen = HashSet::new();
-    let mut items: Vec<Value> = rows
-        .into_iter()
-        .filter(|row| {
-            row.get("source").and_then(Value::as_str).is_some_and(|s| {
-                s.split(',')
-                    .any(|s| s.trim().eq_ignore_ascii_case("Mini4k"))
-            }) && row
-                .get("id")
-                .and_then(Value::as_i64)
-                .is_some_and(|id| id > 0)
-                && row
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-                && super::util::number_or_zero(row.get("size_bytes")) > 0.0
-        })
-        .collect();
-    items.sort_by(|a, b| {
-        super::util::number_or_zero(b.get("size_bytes"))
-            .total_cmp(&super::util::number_or_zero(a.get("size_bytes")))
-    });
-    items.retain(|row| seen.insert(row["id"].as_i64().unwrap()));
-    items.truncate(8);
-    items
-}
-
 async fn status(
     State(engine): State<Shared>,
     Query(params): Query<HashMap<String, String>>,
@@ -828,7 +702,7 @@ async fn status(
         "newTorrents": state.new_torrents,
         "sources": sources,
         "resultsRevision":state.results_revision,
-        "mini4kPrefetch": if params.get("compact").is_some_and(|s|s=="1"){Vec::new()}else{mini4k_prefetch_items(&obj, &state)},
+        "mini4kPrefetch": [],
         "translationInfo": state.translation_info.clone().unwrap_or(Value::Null),
         "titleIdentity": state.title_identity.clone().filter(truthy).unwrap_or(Value::Null),
     }))

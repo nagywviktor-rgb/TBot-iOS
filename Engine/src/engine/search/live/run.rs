@@ -10,7 +10,6 @@ use crate::engine::search::sources;
 use crate::engine::search::task::{CrawlError, CrawlResult, Signal};
 use crate::engine::search::util::{iso_now, truthy, Row};
 use crate::engine::search::Log;
-use crate::engine::Shared;
 use futures::future::BoxFuture;
 use futures::FutureExt;
 use parking_lot::Mutex;
@@ -37,7 +36,7 @@ pub(super) fn source_timeout_ms(source: &str) -> u64 {
 }
 
 pub(super) type SourceRun =
-    Arc<dyn Fn(Log, Signal) -> BoxFuture<'static, CrawlResult<usize>> + Send + Sync>;
+    Arc<dyn Fn(Log) -> BoxFuture<'static, CrawlResult<usize>> + Send + Sync>;
 
 pub(super) struct PlannedTask {
     pub(super) name: String,
@@ -277,11 +276,7 @@ fn settle(obj: &SearchObj, source: &str, saved: usize, failure: Option<Failure>)
     }
 }
 
-pub(super) async fn run_task(
-    engine: Shared,
-    obj: Option<Arc<SearchObj>>,
-    task: PlannedTask,
-) -> usize {
+pub(super) async fn run_task(obj: Option<Arc<SearchObj>>, task: PlannedTask) -> usize {
     let source = task.name.clone();
     if obj.as_ref().is_some_and(|o| o.is_cancelled()) {
         return 0;
@@ -289,7 +284,6 @@ pub(super) async fn run_task(
     let log_obj = obj.clone();
     let log_source = source.clone();
     let log: Log = Arc::new(move |message: &str| {
-        crate::log::log(format!("[On-Demand Search] [{log_source}] {message}"));
         if let Some(obj) = &log_obj {
             if let Some(count) = found_count_from_log(message) {
                 let mut state = obj.state.lock();
@@ -302,7 +296,7 @@ pub(super) async fn run_task(
         }
     });
 
-    let progressive = sources::additional::ADDITIONAL_SOURCES.contains(&source.as_str());
+    let progressive = sources::additional::AdditionalSource::is_progressive(&source);
 
     let timeout = if progressive {
         30 * 60 * 1000
@@ -335,7 +329,6 @@ pub(super) async fn run_task(
                 SCHEDULER.snapshot(&retry_source),
                 json!({ "status": "retrying", "attempts": attempt, "retryDelayMs": delay_ms, "lastErrorKind": "retryable", "error": error }),
             );
-            crate::log::log(format!("[On-Demand Search] [{retry_source}] Retry {attempt} in {delay_ms}ms after: {error}"));
         })),
         on_cooldown: Some(Arc::new(move |snapshot, err| {
             update_engine_state(
@@ -350,19 +343,17 @@ pub(super) async fn run_task(
 
     let committed_inserts = Arc::new(Mutex::new(HashSet::<String>::new()));
     let attempt = {
-        let (run, obj, source, engine, inserted) = (
+        let (run, obj, source, inserted) = (
             task.run.clone(),
             obj.clone(),
             source.clone(),
-            engine.clone(),
             committed_inserts.clone(),
         );
         move |signal: Signal| -> BoxFuture<'static, CrawlResult<usize>> {
-            let (run, obj, source, engine, log, inserted) = (
+            let (run, obj, source, log, inserted) = (
                 run.clone(),
                 obj.clone(),
                 source.clone(),
-                engine.clone(),
                 log.clone(),
                 inserted.clone(),
             );
@@ -380,10 +371,7 @@ pub(super) async fn run_task(
                         .unwrap_or_default(),
                     source: source.clone(),
                     affected_hashes: Mutex::new(HashSet::new()),
-                    holding: obj
-                        .as_ref()
-                        .map(|o| o.holding.clone())
-                        .or_else(|| Some(Arc::new(Mutex::new(Vec::new())))),
+                    holding: obj.as_ref().map(|o| o.holding.clone()),
                     pending: obj.as_ref().map(|o| o.pending.clone()),
                     observed_at: iso_now(),
                     source_started_at: started_at,
@@ -392,13 +380,7 @@ pub(super) async fn run_task(
                         cancel_signal.aborted()
                             || cancel_obj.as_ref().is_some_and(|o| o.is_cancelled())
                     }),
-                    on_observed: Some(observer(
-                        &engine,
-                        obj.clone(),
-                        &source,
-                        signal.clone(),
-                        inserted,
-                    )),
+                    on_observed: Some(observer(obj.clone(), &source, signal.clone(), inserted)),
                     on_partial: {
                         let (obj, name) = (obj.clone(), source.clone());
                         Arc::new(move |reason| {
@@ -418,7 +400,7 @@ pub(super) async fn run_task(
                     },
                     on_storage: storage_observer(obj.clone(), source.clone()),
                 });
-                let work = run(log, signal.clone());
+                let work = run(log);
                 let count = if progressive {
                     with_context(
                         context.clone(),
@@ -452,16 +434,7 @@ pub(super) async fn run_task(
     let committed = committed_inserts.lock().len();
     let (saved, failure) = match result {
         Ok(count) => (count.max(committed), None),
-        Err(err) => {
-            let failure = Failure::of(&err);
-            if !failure.cancelled {
-                crate::log::log(format!(
-                    "[On-Demand Search] Task for {source} failed: {}",
-                    err.message
-                ));
-            }
-            (committed, Some(failure))
-        }
+        Err(err) => (committed, Some(Failure::of(&err))),
     };
     if let Some(obj) = &obj {
         settle(obj, &source, saved, failure);
@@ -484,7 +457,6 @@ fn mark_searching(obj: &SearchObj, source: &str) -> Option<String> {
 }
 
 fn observer(
-    _engine: &Shared,
     obj: Option<Arc<SearchObj>>,
     source: &str,
     signal: Signal,

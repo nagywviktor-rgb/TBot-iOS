@@ -33,11 +33,10 @@ fn profile(source: &str) -> Profile {
         retry_base_delay_ms,
         retry_max_delay_ms: 5000.max(retry_base_delay_ms),
     };
-    if super::sources::additional::ADDITIONAL_SOURCES.contains(&source) {
+    if super::sources::additional::AdditionalSource::is_progressive(source) {
         return p(1, 0, 0, 800);
     }
     match source {
-        "SolidTorrents" => p(1, 1500, 0, 800),
         "AList" => p(3, 100, 1, 600),
         "Knaben" => p(4, 80, 1, 500),
         "Mini4k" => p(2, 150, 1, 700),

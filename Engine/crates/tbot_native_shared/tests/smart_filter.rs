@@ -379,3 +379,25 @@ fn incrementally_merged_chunks_keep_votes_aliases_and_bridge_keys() {
         assert_eq!(Value::Array(merged.finish()), expected, "chunk size {n}");
     }
 }
+
+#[test]
+fn distinct_alternatives_keep_original_fields_without_inheriting_activity() {
+    use tbot_native_shared::resources::identity::expanded_releases;
+    let mut base = row("Example", 7, "Knaben");
+    base["resource_meta"] = json!({"activity":{"version":1,"source":"Knaben","checkedAt":42,
+        "method":"source","seeders":12,"leechers":0},"folder":"keep"})
+    .to_string()
+    .into();
+    let mut separate = row("Other", 8, "BT4G");
+    separate.as_object_mut().unwrap().shift_remove("title");
+    base["_altMagnets"] = json!([row("Example.2025.4K", 7, "LimeTorrents"), {}, separate]);
+    let rows = expanded_releases(base).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["source"], "Knaben,LimeTorrents");
+    assert_eq!(rows[1]["id"], 8);
+    assert_eq!(rows[1]["title"], "Example");
+    assert_eq!(rows[1]["source"], "BT4G");
+    assert_eq!(rows[1]["_altMagnets"], json!([]));
+    let meta: Value = serde_json::from_str(rows[1]["resource_meta"].as_str().unwrap()).unwrap();
+    assert_eq!(meta, json!({"folder":"keep"}));
+}

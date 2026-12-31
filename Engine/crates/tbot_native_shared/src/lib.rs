@@ -1,13 +1,10 @@
-use serde_json::{json, Value};
+use serde_json::Value;
 pub mod catalogue;
 pub mod matching;
 pub mod resources;
-pub mod statistics;
 pub mod titles;
 pub fn dispatch(path: &str, args: &[Value]) -> Option<Result<Value, String>> {
-    catalogue_dispatch(path)
-        .or_else(|| statistics::dispatch(path, args))
-        .or_else(|| resources::dispatch(path, args))
+    resources::dispatch(path, args)
         .or_else(|| titles::dispatch(path, args))
         .or_else(|| matching::dispatch(path, args))
         .map(|r| {
@@ -16,23 +13,6 @@ pub fn dispatch(path: &str, args: &[Value]) -> Option<Result<Value, String>> {
                 v
             })
         })
-}
-fn catalogue_dispatch(path: &str) -> Option<Result<Value, String>> {
-    use catalogue::{names, LIVE, LOCAL};
-    let (module, key) = path.split_once('.')?;
-    if module != "source-catalog" && module != "source-averages" {
-        return None;
-    }
-    Some(Ok(match key {
-        "SOURCE_NAMES" => json!(names()),
-        "LIVE_SOURCES" if module == "source-catalog" => json!(LIVE),
-        "LOCAL_SOURCES" if module == "source-catalog" => json!(LOCAL),
-        "ADDITIONAL_SOURCES" => json!(catalogue::ADDITIONAL_SOURCES),
-        "EXTENDED_SOURCE_TIMEOUT_MS" if module == "source-catalog" => json!(1800000),
-        "EXTENDED_SEARCH_TIMEOUT_MS" => json!(1920000),
-        "WINDOW" if module == "source-averages" => json!(statistics::HUNT_WINDOW),
-        _ => return None,
-    }))
 }
 pub(crate) fn arg(args: &[Value], n: usize) -> &Value {
     args.get(n).unwrap_or(&Value::Null)
@@ -46,26 +26,34 @@ pub fn truthy(v: &Value) -> bool {
         _ => true,
     }
 }
-pub(crate) fn js_string(v: &Value) -> String {
+pub fn js_string(v: &Value) -> String {
+    string_with_numbers(v, |n| number_string(n.as_f64().unwrap_or(f64::NAN)))
+}
+
+// Cloud IDs must keep every integer digit. Search and matching each retain
+// their own number formatting, including for nested arrays.
+pub fn string_with_numbers(v: &Value, number: fn(&serde_json::Number) -> String) -> String {
     match v {
         Value::Null => "null".into(),
         Value::String(s) => s.clone(),
-        Value::Number(n) => number_string(n.as_f64().unwrap_or(f64::NAN)),
-        Value::Array(a) => a
-            .iter()
-            .map(|x| {
-                if x.is_null() {
-                    String::new()
-                } else {
-                    js_string(x)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(","),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => number(n),
         Value::Object(_) => "[object Object]".into(),
-        _ => v.to_string(),
+        Value::Array(items) => {
+            let mut out = String::new();
+            for (i, item) in items.iter().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                if !item.is_null() {
+                    out.push_str(&string_with_numbers(item, number));
+                }
+            }
+            out
+        }
     }
 }
+
 pub(crate) fn string_or_empty(v: &Value) -> String {
     if truthy(v) {
         js_string(v)
@@ -76,7 +64,7 @@ pub(crate) fn string_or_empty(v: &Value) -> String {
 pub fn js_whitespace(c: char) -> bool {
     matches!(c,'\u{0009}'..='\u{000d}'|'\u{0020}'|'\u{00a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}')
 }
-pub(crate) fn js_trim(s: &str) -> &str {
+pub fn js_trim(s: &str) -> &str {
     s.trim_matches(js_whitespace)
 }
 pub(crate) fn number(v: &Value) -> f64 {
@@ -130,7 +118,7 @@ pub(crate) fn number(v: &Value) -> f64 {
         }
     }
 }
-pub(crate) fn number_string(n: f64) -> String {
+pub fn number_string(n: f64) -> String {
     if n == 0.0 {
         return "0".into();
     }

@@ -908,17 +908,6 @@ pub(super) fn repaired(raw: &Value) -> Vec<Value> {
 pub(super) fn prepared(raw: &Value) -> (Vec<Value>, Vec<Value>) {
     repaired(raw).into_iter().partition(|v| !tiny(v))
 }
-pub fn merge(raw: &Value) -> Result<Value, String> {
-    let mut merged = identity::merge(raw.as_array().map(Vec::as_slice).unwrap_or(&[]), false)?;
-    super::super::canonicalize_json_numbers(&mut merged);
-    Ok(merged)
-}
-fn into_arr(v: Value) -> Vec<Value> {
-    match v {
-        Value::Array(a) => a,
-        _ => Vec::new(),
-    }
-}
 pub fn explain(raw: &Value, opts: &Value) -> Result<Value, String> {
     let enriched = super::variants::with_aliases(opts);
     let opts = enriched.as_ref();
@@ -927,9 +916,7 @@ pub fn explain(raw: &Value, opts: &Value) -> Result<Value, String> {
     }
     let _batch = super::policy::batch();
     let (rest, side) = prepared(raw);
-    let list = into_arr(merge(&Value::Array(
-        rest.into_iter().map(unmarked).collect(),
-    ))?);
+    let list = identity::merge(rest.into_iter().map(unmarked), false)?;
     let (q, zh) = item_parts(opts);
     let passthrough = q.is_empty() && zh.is_empty();
     let mut kept = vec![];
@@ -1003,24 +990,19 @@ fn rescue_allowed(tor: &Value, diagnosis: Value, opts: &Value) -> bool {
     let row = set(tor.clone(), "title", json!(title));
     truthy(&overlay(&row, set(diagnosis, "keep", json!(true)), opts)["keep"])
 }
-pub(super) fn keep_projections(
-    raw: &Value,
-    input_ids: &[String],
-    opts: &Value,
-) -> Result<Vec<identity::Projection>, String> {
+pub fn relevant(raw: &Value, opts: &Value) -> Result<Vec<Value>, String> {
+    if truthy(raw) && !raw.is_array() {
+        return Err("rawItems must be an array".into());
+    }
+    check_row_result_boundary(raw, opts)?;
     let enriched = super::variants::with_aliases(opts);
     let opts = enriched.as_ref();
     let _batch = super::policy::batch();
-    let (rows, ids): (Vec<Value>, Vec<String>) = repaired(raw)
+    let rows = repaired(raw)
         .into_iter()
         .map(unmarked)
-        .zip(input_ids.iter().cloned())
-        .filter(|(row, _)| !tiny(row))
-        .unzip();
-    let mut merged = identity::merge_traced_rows(rows.into_iter(), &ids)?;
-    for p in &mut merged {
-        super::super::canonicalize_json_numbers(&mut p.item)
-    }
+        .filter(|row| !tiny(row));
+    let merged = identity::merge(rows, false)?;
     let (q, zh) = item_parts(opts);
     let options = super::decisions::options(opts);
     let forgiving = lenient(opts);
@@ -1030,13 +1012,13 @@ pub(super) fn keep_projections(
         verdict(item, &q, &zh, &canonical, options.as_deref(), forgiving)
     });
     let mut kept = Vec::with_capacity(merged.len());
-    for (mut p, v) in merged.into_iter().zip(verdicts) {
+    for (mut item, v) in merged.into_iter().zip(verdicts) {
         match v? {
-            Verdict::Keep => kept.push(p),
+            Verdict::Keep => kept.push(item),
             Verdict::LessCertain(reason) => {
-                p.item["uncertainty_reason"] = json!(reason);
-                p.item["less_certain"] = json!(true);
-                kept.push(p)
+                item["uncertainty_reason"] = json!(reason);
+                item["less_certain"] = json!(true);
+                kept.push(item)
             }
             Verdict::Drop => {}
         }
@@ -1062,23 +1044,6 @@ fn judged(item: &Value) -> Value {
         None => item.clone(),
     }
 }
-fn judge(
-    item: &Value,
-    row: &Value,
-    q: &[String],
-    zh: &[String],
-    opts: &Value,
-) -> Result<Value, String> {
-    let d = diagnose(row, q, zh, opts)?;
-    if super::cross_checking() {
-        assert_eq!(
-            d,
-            diagnose(item, q, zh, opts)?,
-            "a decision read a row field outside JUDGED"
-        )
-    }
-    Ok(d)
-}
 fn verdict(
     item: &Value,
     q: &[String],
@@ -1092,7 +1057,7 @@ fn verdict(
     }
     super::decisions::cached(options, item, || {
         let row = judged(item);
-        let diagnosis = judge(item, &row, q, zh, opts)?;
+        let diagnosis = diagnose(&row, q, zh, opts)?;
         if truthy(&diagnosis["keep"]) {
             let title = text(&row["title"]);
             if truthy(&opts["lessCertain"]) && season_conflict(&title, opts) {
@@ -1103,33 +1068,20 @@ fn verdict(
             }
             return Ok(Verdict::Keep);
         }
-        if forgiving {
-            let allowed = if super::cross_checking() {
-                let projected = rescue_allowed(&row, diagnosis.clone(), opts);
-                assert_eq!(
-                    projected,
-                    rescue_allowed(item, diagnosis, opts),
-                    "a less-certain check read a row field outside JUDGED"
-                );
-                projected
-            } else {
-                rescue_allowed(&row, diagnosis, opts)
-            };
-            if allowed {
-                return Ok(Verdict::LessCertain("alternate_title"));
-            }
+        if forgiving && rescue_allowed(&row, diagnosis, opts) {
+            return Ok(Verdict::LessCertain("alternate_title"));
         }
         Ok(Verdict::Drop)
     })
 }
 const ROWS_PER_WORKER: usize = 32;
-fn each_row<T: Send>(rows: &[identity::Projection], decide: impl Fn(&Value) -> T + Sync) -> Vec<T> {
+fn each_row<T: Send>(rows: &[Value], decide: impl Fn(&Value) -> T + Sync) -> Vec<T> {
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get() / 2)
         .clamp(1, 8)
         .min(rows.len() / ROWS_PER_WORKER);
     if workers <= 1 {
-        return rows.iter().map(|p| decide(&p.item)).collect();
+        return rows.iter().map(decide).collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
     let work = || {
@@ -1139,7 +1091,7 @@ fn each_row<T: Send>(rows: &[identity::Projection], decide: impl Fn(&Value) -> T
             if i >= rows.len() {
                 return done;
             }
-            done.push((i, decide(&rows[i].item)))
+            done.push((i, decide(&rows[i])))
         }
     };
     let mut out: Vec<Option<T>> = (0..rows.len()).map(|_| None).collect();
@@ -1167,15 +1119,4 @@ fn each_row<T: Send>(rows: &[identity::Projection], decide: impl Fn(&Value) -> T
     out.into_iter()
         .map(|v| v.expect("every row decided"))
         .collect()
-}
-pub fn relevant(raw: &Value, opts: &Value) -> Result<Vec<Value>, String> {
-    if truthy(raw) && !raw.is_array() {
-        return Err("rawItems must be an array".into());
-    }
-    check_row_result_boundary(raw, opts)?;
-    let ids: Vec<String> = (0..arr(raw).len()).map(|i| i.to_string()).collect();
-    Ok(keep_projections(raw, &ids, opts)?
-        .into_iter()
-        .map(|p| p.item)
-        .collect())
 }

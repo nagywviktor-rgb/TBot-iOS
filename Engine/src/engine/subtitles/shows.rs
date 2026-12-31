@@ -1,7 +1,7 @@
 use super::matching::{self, Episode};
 use super::Shared;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 const REQUEST: Duration = Duration::from_secs(8);
@@ -19,21 +19,16 @@ fn seasons(detail: &Value) -> Option<BTreeMap<u32, u32>> {
     (!counts.is_empty()).then_some(counts)
 }
 
-fn fits(seasons: &BTreeMap<u32, u32>, episodes: &[Episode]) -> bool {
-    episodes.iter().all(|ep| {
-        seasons
-            .get(&ep.season)
-            .is_some_and(|count| ep.episode <= *count)
-    })
-}
-
 pub(crate) fn episodes_fit(detail: &Value, episodes: &[Episode]) -> bool {
-    let numbered: Vec<Episode> = episodes
-        .iter()
-        .filter(|ep| ep.episode > 0)
-        .cloned()
-        .collect();
-    !numbered.is_empty() && seasons(detail).is_some_and(|seasons| fits(&seasons, &numbered))
+    let mut numbered = episodes.iter().filter(|ep| ep.episode > 0).peekable();
+    numbered.peek().is_some()
+        && seasons(detail).is_some_and(|counts| {
+            numbered.all(|ep| {
+                counts
+                    .get(&ep.season)
+                    .is_some_and(|count| ep.episode <= *count)
+            })
+        })
 }
 
 pub(crate) async fn folder_episodes(
@@ -58,6 +53,7 @@ pub(crate) async fn folder_episodes(
     .ok()?
     .ok()?;
     let mut found = Vec::new();
+    let mut seen = HashSet::new();
     for row in &listing.items {
         let Ok(item) = super::safety::normalize_item(row, cid) else {
             continue;
@@ -65,11 +61,25 @@ pub(crate) async fn folder_episodes(
         if item.is_folder || !matching::video(&item.name) {
             continue;
         }
-        if let Ok(Some(ep)) = matching::episode(&item.name, &format!("{folder}/{}", item.name)) {
-            if !found.contains(&ep) {
+        if let Some(ep) = matching::episode(&item.name, &format!("{folder}/{}", item.name)) {
+            if seen.insert(ep) {
                 found.push(ep);
             }
         }
     }
     Some(found)
+}
+
+#[test]
+fn folder_posters_need_a_single_episode_and_matching_season() {
+    let ep = matching::episode("第4集.mkv", "Season 1/第 2 季/第4集.mkv").unwrap();
+    assert_eq!((ep.season, ep.episode), (2, 4));
+    assert_eq!(matching::episode("04.mkv", "S02/04.mkv"), Some(ep));
+    assert!(matching::episode("E04.mkv", "E04.mkv").is_none());
+    assert!(matching::episode("S02E04-E05.mkv", "S02").is_none());
+    let detail = serde_json::json!({"seasons":[{"season_number":2,"episode_count":4}]});
+    assert!(episodes_fit(&detail, &[ep]));
+    for n in [0, 5] {
+        assert!(!episodes_fit(&detail, &[Episode { episode: n, ..ep }]));
+    }
 }

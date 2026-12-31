@@ -1,42 +1,9 @@
 mod details;
 mod disk;
 mod feed;
-mod likes;
 mod routes;
 
-pub(crate) async fn cloud_poster_bytes(
-    engine: &super::Shared,
-    path: &str,
-) -> Result<(axum::body::Bytes, String), ()> {
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("path", path)
-        .append_pair("size", "w342")
-        .finish();
-    let response = routes::image(
-        axum::extract::State(engine.clone()),
-        axum::extract::RawQuery(Some(query)),
-    )
-    .await;
-    if !response.status().is_success() {
-        return Err(());
-    }
-    let mime = response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(())?
-        .to_owned();
-    let body = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
-        .await
-        .map_err(|_| ())?;
-    Ok((body, mime))
-}
-mod rows;
-mod series;
-
-mod watch;
-
-pub use likes::{FileStore, LikesStore};
+pub(crate) use routes::cloud_poster_bytes;
 pub use routes::routes;
 #[cfg(test)]
 pub use routes::shutdown;
@@ -57,17 +24,6 @@ use std::sync::Arc;
 
 const DAY: i64 = 86_400_000;
 const MINUTES_15: i64 = 15 * 60_000;
-const ROWS: &[&str] = &[
-    "trending",
-    "for-you",
-    "digital",
-    "cinema",
-    "new-tv",
-    "popular-movies",
-    "popular-tv",
-    "top-rated",
-    "likes",
-];
 const MEDIA: &[&str] = &["all", "movie", "tv"];
 
 pub type Title = Map<String, Value>;
@@ -89,7 +45,6 @@ impl Failure {
 
 type Fut = BoxFuture<'static, Result<Value, Failure>>;
 pub type RequestFn = Arc<dyn Fn(String, Map<String, Value>) -> Fut + Send + Sync>;
-pub type NowFn = Arc<dyn Fn() -> DateTime<Local> + Send + Sync>;
 
 fn is_type(value: &str) -> bool {
     value == "movie" || value == "tv"
@@ -263,58 +218,6 @@ fn ord(value: f64) -> std::cmp::Ordering {
     value.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
 }
 
-pub fn rank_recommendations(candidates: Vec<Title>, likes: &[Title]) -> Vec<Title> {
-    let liked: HashSet<String> = likes.iter().map(key_of).collect();
-    let mut counts: HashMap<String, f64> = HashMap::new();
-    for title in likes {
-        for genre in title
-            .get("genres")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            *counts
-                .entry(format!(
-                    "{}:{}",
-                    string(title.get("mediaType")),
-                    string(Some(genre))
-                ))
-                .or_default() += 1.0;
-        }
-    }
-    let mut out: Vec<Title> = candidates
-        .into_iter()
-        .filter(|item| !liked.contains(&key_of(item)))
-        .map(|mut item| {
-            let affinity: f64 = item
-                .get("genres")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|genre| {
-                    counts
-                        .get(&format!(
-                            "{}:{}",
-                            string(item.get("mediaType")),
-                            string(Some(genre))
-                        ))
-                        .copied()
-                        .unwrap_or(0.0)
-                })
-                .sum();
-            item.insert("affinity".into(), num(affinity));
-            item
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        ord(f(b, "matches") - f(a, "matches"))
-            .then(ord(f(b, "affinity") - f(a, "affinity")))
-            .then(ord(f(b, "popularity") - f(a, "popularity")))
-            .then_with(|| key_of(a).cmp(&key_of(b)))
-    });
-    out
-}
-
 fn unique(list: Vec<Title>) -> Vec<Title> {
     let mut map: IndexMap<String, Title> = IndexMap::new();
     for item in list {
@@ -365,14 +268,6 @@ fn has_more_pages(data: &Value, page: i64) -> bool {
         total
     };
     (page as f64) < total.min(500.0)
-}
-
-fn paginate(items: &[Title], page: i64) -> (Vec<Title>, bool) {
-    let start = ((page - 1) * 20) as usize;
-    (
-        items.iter().skip(start).take(20).cloned().collect(),
-        items.len() > (page * 20) as usize,
-    )
 }
 
 fn shuffle(mut items: Vec<Title>) -> Vec<Title> {
@@ -485,18 +380,47 @@ fn compact_details(endpoint: &str, value: Value) -> Value {
     value
 }
 
+// Current Likes are managed by Swift. Legacy data only excludes titles from Home.
+// Cache successful reads, never rewrite the file, and retry malformed reads later.
+struct LegacyLikes {
+    file: std::path::PathBuf,
+    keys: Mutex<Option<Arc<HashSet<String>>>>,
+}
+
+impl LegacyLikes {
+    fn keys(&self) -> Option<Arc<HashSet<String>>> {
+        let mut cached = self.keys.lock();
+        if cached.is_none() {
+            let keys = match std::fs::read(&self.file) {
+                Ok(bytes) => {
+                    let saved: Value = serde_json::from_slice(&bytes).ok()?;
+                    if saved["version"].as_f64() != Some(1.0) {
+                        return None;
+                    }
+                    saved["likes"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_object)
+                        .map(key_of)
+                        .collect()
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashSet::new(),
+                Err(_) => return None,
+            };
+            *cached = Some(Arc::new(keys));
+        }
+        cached.clone()
+    }
+}
+
 pub struct Service {
     request: RequestFn,
-    store: Arc<dyn LikesStore>,
-    now: NowFn,
+    legacy_likes: LegacyLikes,
     cache: Mutex<Cache>,
     pending: Mutex<HashMap<String, Pending>>,
     filtered: Mutex<IndexMap<String, Arc<feed::Session>>>,
-    revision: AtomicU64,
     generation: AtomicU64,
-    disk: Option<disk::DiskCache>,
-    badge_queue: tokio::sync::Semaphore,
-    watch: watch::Watch,
+    disk: disk::DiskCache,
 }
 
 fn stale(value: Value) -> Value {
@@ -525,47 +449,27 @@ fn tmdb_cache_key(endpoint: &str, params: &Map<String, Value>) -> String {
 }
 
 impl Service {
-    pub fn new(request: RequestFn, store: Arc<dyn LikesStore>, now: NowFn) -> Arc<Self> {
+    fn new(request: RequestFn, likes: std::path::PathBuf, disk: disk::DiskCache) -> Arc<Self> {
         Arc::new(Service {
             request,
-            store,
-            now,
+            legacy_likes: LegacyLikes {
+                file: likes,
+                keys: Mutex::default(),
+            },
             cache: Mutex::new(Cache::default()),
             pending: Mutex::new(HashMap::new()),
             filtered: Mutex::new(IndexMap::new()),
-            revision: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-            disk: None,
-            badge_queue: tokio::sync::Semaphore::new(1),
-            watch: watch::Watch::new(None),
+            disk,
         })
     }
 
-    fn with_disk(
-        request: RequestFn,
-        store: Arc<dyn LikesStore>,
-        now: NowFn,
-        disk: disk::DiskCache,
-    ) -> Arc<Self> {
-        let mut service = Self::new(request, store, now);
-        Arc::get_mut(&mut service).unwrap().disk = Some(disk);
-        service
-    }
-
     fn now_ms(&self) -> i64 {
-        (self.now)().timestamp_millis()
+        Local::now().timestamp_millis()
     }
 
     fn today(&self) -> String {
-        today((self.now)())
-    }
-
-    fn days_ago(&self, days: i64) -> String {
-        today((self.now)() - chrono::Duration::milliseconds(days * DAY))
-    }
-
-    fn revision(&self) -> u64 {
-        self.revision.load(Ordering::SeqCst)
+        today(Local::now())
     }
 
     pub fn clear(&self) {
@@ -653,10 +557,7 @@ impl Service {
         wait_fresh: bool,
     ) -> Result<Value, Failure> {
         let key = tmdb_cache_key(endpoint, &params);
-        let disk = self
-            .disk
-            .clone()
-            .filter(|_| disk::metadata_key(endpoint, &params));
+        let disk = disk::metadata_key(endpoint, &params).then(|| self.disk.clone());
         let generation = self.generation.load(Ordering::SeqCst);
         if let Some(disk) = &disk {
             let resident = self.cache.lock().get(&key).is_some();
@@ -695,16 +596,6 @@ impl Service {
         let work = async move {
             match request(endpoint_owned.clone(), query).await {
                 Ok(value) if !value.is_null() => {
-                    if endpoint_owned.starts_with("/collection/")
-                        && (value["id"].as_i64().map(|id| id.to_string()).as_deref()
-                            != endpoint_owned.rsplit('/').next()
-                            || !value["parts"].is_array())
-                    {
-                        return Err(Failure::new(
-                            502,
-                            "TMDB sent invalid series data. Try again.",
-                        ));
-                    }
                     let value = if appended {
                         compact_details(&endpoint_owned, value)
                     } else {
@@ -778,71 +669,5 @@ impl Service {
             return Err(Failure::new(400, "Invalid Discovery feed."));
         }
         Ok(page as i64)
-    }
-
-    pub fn like(&self, kind: &str, id: f64, value: Option<&Value>) -> Result<Value, Failure> {
-        let id = check_title(kind, id, "Invalid title.")?;
-        let title = match value {
-            Some(value) => {
-                let mut raw = value.as_object().cloned().unwrap_or_default();
-                raw.insert("id".into(), json!(id));
-                raw.insert("mediaType".into(), json!(kind));
-                match normalize_watchlist(&Value::Object(raw), kind, &self.today()) {
-                    Some(title) => Some(title),
-                    None => {
-                        return Err(Failure::new(400, "A valid movie or TV title is required."))
-                    }
-                }
-            }
-            None => None,
-        };
-        let likes = self.store.set(kind, id, title)?;
-        self.revision.fetch_add(1, Ordering::SeqCst);
-        if value.is_none() {
-            self.forget_watched(&format!("{kind}:{id}"));
-        }
-        Ok(json!({ "likes": titles(&self.watchlist(likes)) }))
-    }
-
-    pub async fn like_blocking(
-        self: &Arc<Self>,
-        kind: String,
-        id: f64,
-        value: Option<Value>,
-    ) -> Result<Value, Failure> {
-        let this = self.clone();
-        tokio::task::spawn_blocking(move || this.like(&kind, id, value.as_ref()))
-            .await
-            .unwrap_or_else(|_| Err(Failure::new(500, "Your like could not be saved.")))
-    }
-
-    pub fn likes(&self) -> Result<Value, Failure> {
-        let ratings = self.checked_ratings();
-        let mut likes = self.watchlist(self.store.list()?);
-        for title in likes.iter_mut() {
-            if let Some(rating) = ratings.get(&key_of(title)) {
-                title.insert("rating".into(), num(*rating));
-            }
-        }
-        Ok(json!({ "likes": titles(&likes) }))
-    }
-
-    fn watchlist(&self, likes: Vec<Title>) -> Vec<Title> {
-        likes
-            .into_iter()
-            .filter_map(|saved| {
-                let mut title = normalize_watchlist(
-                    &Value::Object(saved.clone()),
-                    s(&saved, "mediaType"),
-                    &self.today(),
-                )?;
-
-                title.insert(
-                    "likedAt".into(),
-                    saved.get("likedAt").cloned().unwrap_or(Value::Null),
-                );
-                Some(title)
-            })
-            .collect()
     }
 }

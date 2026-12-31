@@ -242,9 +242,6 @@ fn load(path: &std::path::Path) -> Loaded {
                 loaded.saved.insert(id.clone(), values);
             }
             Err(_) => {
-                crate::log::log(format!(
-                    "[Credentials] Skipped saved entry {id:?}: this build does not accept it."
-                ));
                 loaded.preserved.insert(id.clone(), values.clone());
             }
         }
@@ -415,7 +412,7 @@ async fn validate(
                 "Could not verify the TMDB token. Check the token and connection, then try again.",
             )
         };
-        let client = engine.net.client(&url, None).await.map_err(|_| failure())?;
+        let client = engine.net.client(&url).await.map_err(|_| failure())?;
         let response = client
             .get(url)
             .bearer_auth(token)

@@ -1,5 +1,4 @@
-use super::knaben::source_meta;
-use super::runtime::row_of;
+use super::runtime::{attach_activity, row_of};
 use crate::engine::search::crawl_utils::guess_category;
 use crate::engine::search::http::{self, axios_config_headers, Req, Resp};
 use crate::engine::search::library::write::save_torrents;
@@ -721,9 +720,7 @@ async fn save_unique(
             "source": SOURCE,
             "published_date": item.get("createdAt").filter(|v| truthy(v)).cloned(),
         }));
-        if let Some(meta) = source_meta(SOURCE, seeders, leechers).await {
-            row.insert("resource_meta".into(), meta);
-        }
+        attach_activity(&mut row, SOURCE, seeders, leechers);
         rows.push(row);
     }
     log(&format!(

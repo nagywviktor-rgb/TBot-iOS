@@ -8,9 +8,8 @@ use super::sources;
 use super::task::CrawlError;
 use super::titles::clean_title_for_poster_lookup;
 use super::tmdb::{resolve_title_identity, sanitize_user_text, search_pick};
-use super::util::{has_cjk, parse_int, sha1_hex, truthy, Row};
+use super::util::{has_cjk, parse_int, sha1_hex, truthy};
 use crate::engine::{json_error, shared, Shared};
-use crate::log::log;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -219,21 +218,12 @@ fn no_cache(mut response: Response) -> Response {
 }
 
 async fn torrents(State(engine): State<Shared>, Query(params): Query<Params>) -> Response {
-    let started = std::time::Instant::now();
-    let result = torrents_inner(&engine, &params).await;
-    let took = started.elapsed().as_millis();
-    if took >= 500 {
-        log(format!("[API Torrents] Slow page: {took} ms"));
-    }
-    match result {
+    match torrents_inner(&engine, &params).await {
         Ok(value) => no_cache(Json(value).into_response()),
-        Err(message) => {
-            log(format!("[API Torrents] Error: {message}"));
-            no_cache(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Search failed. See the server log for details.",
-            ))
-        }
+        Err(_) => no_cache(json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Search failed. See the server log for details.",
+        )),
     }
 }
 
@@ -504,39 +494,6 @@ pub(crate) async fn torrents_from(
         })
         .collect();
 
-    let enrich = param(params, "enrich") != "0";
-    let mut hints = Value::Array(vec![]);
-    let mut patterns = Value::Array(vec![]);
-    if enrich && title_query.trim().chars().count() >= 2 {
-        if !items.is_empty() {
-            let rows: Vec<Row> = items
-                .iter()
-                .filter_map(|i| i.as_object().cloned())
-                .collect();
-            match super::library::mini4k::teacher_hints(engine, &rows).await {
-                Ok(found) => hints = json!(found),
-                Err(message) => log(format!(
-                    "[API Torrents] Mini4k teacher lookup error: {message}"
-                )),
-            }
-        }
-        match super::library::mini4k::smart_stack_patterns(
-            engine,
-            &title_query,
-            if translation.is_null() {
-                None
-            } else {
-                Some(&translation)
-            },
-        )
-        .await
-        {
-            Ok(found) => patterns = json!(found),
-            Err(message) => log(format!(
-                "[API Torrents] Mini4k pattern lookup error: {message}"
-            )),
-        }
-    }
     let answer = json!({
         "items": items,
         "total": (items.len() as i64).max(page.total),
@@ -550,8 +507,8 @@ pub(crate) async fn torrents_from(
         "titleIdentity": title_identity,
         "translationDegraded": degraded,
         "translationDegradedDirection": if degraded { json!(if has_cjk(&query) { "zh→en" } else { "en→zh" }) } else { Value::Null },
-        "mini4kTeacherHints": hints,
-        "mini4kStackPatterns": patterns,
+        "mini4kTeacherHints": [],
+        "mini4kStackPatterns": [],
     });
 
     if private_scope != crate::engine::credentials::alist_scope(engine) {
@@ -580,8 +537,7 @@ impl From<CrawlError> for RouteError {
 }
 
 impl From<String> for RouteError {
-    fn from(message: String) -> Self {
-        log(format!("[Resolve] Library error: {message}"));
+    fn from(_: String) -> Self {
         RouteError {
             status: 500,
             message: "Resolving the link failed. See the log for details.".into(),
@@ -661,82 +617,53 @@ struct Resolution {
     size: f64,
 }
 
-fn seedhub_target(link: &str) -> Result<String, RouteError> {
-    let raw = link.split(':').skip(3).collect::<Vec<_>>().join(":");
-    let decoded = super::util::decode_uri_component(&raw).ok_or_else(|| RouteError {
-        status: 500,
-        message: "URI malformed".into(),
-    })?;
-    let candidate = if decoded.starts_with('/') {
-        if decoded.starts_with("//") {
-            return Err(RouteError {
-                status: 500,
-                message: "Invalid SeedHub redirect URL".into(),
-            });
-        }
-        format!("https://sidhub.cc{decoded}")
-    } else {
-        decoded
-    };
-    let mut parsed = url::Url::parse(&candidate).map_err(|_| RouteError {
-        status: 500,
-        message: "Invalid SeedHub redirect URL".into(),
-    })?;
-    // Saved rows can contain absolute links from before the domain move.
-    if matches!(parsed.host_str(), Some("www.seedhub.cc" | "seedhub.cc")) {
-        parsed.set_host(Some("sidhub.cc")).map_err(|_| RouteError {
-            status: 500,
-            message: "Invalid SeedHub redirect URL".into(),
-        })?;
-    }
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some("sidhub.cc")
-        || parsed.port().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(RouteError {
-            status: 500,
-            message: "Invalid SeedHub redirect URL".into(),
-        });
-    }
-    Ok(parsed.into())
+enum PendingSite {
+    SeedHub,
+    Mini4k,
 }
 
-fn mini4k_target(link: &str) -> Result<String, RouteError> {
-    let raw = link.split(':').skip(2).collect::<Vec<_>>().join(":");
-    let decoded = super::util::decode_uri_component(&raw).ok_or_else(|| RouteError {
-        status: 500,
-        message: "URI malformed".into(),
-    })?;
-    let candidate = if decoded.starts_with('/') {
-        if decoded.starts_with("//") {
-            return Err(RouteError {
-                status: 500,
-                message: "Invalid Mini4k torrent URL".into(),
-            });
-        }
-        format!("https://mini4k.io{decoded}")
-    } else {
-        decoded
-    };
-    let parsed = url::Url::parse(&candidate).map_err(|_| RouteError {
-        status: 500,
-        message: "Invalid Mini4k torrent URL".into(),
-    })?;
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some("mini4k.io")
-        || parsed.port().is_some()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || !parsed.path().starts_with("/torrents/")
-    {
-        return Err(RouteError {
+impl PendingSite {
+    fn target(self, link: &str) -> Result<String, RouteError> {
+        // SeedHub stores an extra subject ID before the encoded link.
+        let (prefix, host, message) = match self {
+            Self::SeedHub => (3, "sidhub.cc", "Invalid SeedHub redirect URL"),
+            Self::Mini4k => (2, "mini4k.io", "Invalid Mini4k torrent URL"),
+        };
+        let invalid = || RouteError {
             status: 500,
-            message: "Invalid Mini4k torrent URL".into(),
-        });
+            message: message.into(),
+        };
+        let raw = link.splitn(prefix + 1, ':').nth(prefix).unwrap_or_default();
+        let decoded = super::util::decode_uri_component(raw).ok_or_else(|| RouteError {
+            status: 500,
+            message: "URI malformed".into(),
+        })?;
+        if decoded.starts_with("//") {
+            return Err(invalid());
+        }
+        let url = if decoded.starts_with('/') {
+            format!("https://{host}{decoded}")
+        } else {
+            decoded
+        };
+        let mut parsed = url::Url::parse(&url).map_err(|_| invalid())?;
+        // Saved SeedHub rows can predate the domain move.
+        if matches!(self, Self::SeedHub)
+            && matches!(parsed.host_str(), Some("www.seedhub.cc" | "seedhub.cc"))
+        {
+            parsed.set_host(Some(host)).map_err(|_| invalid())?;
+        }
+        if parsed.scheme() != "https"
+            || parsed.host_str() != Some(host)
+            || parsed.port().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || (matches!(self, Self::Mini4k) && !parsed.path().starts_with("/torrents/"))
+        {
+            return Err(invalid());
+        }
+        Ok(parsed.into())
     }
-    Ok(parsed.into())
 }
 
 fn is_cloud_share(link: &str) -> bool {
@@ -768,10 +695,8 @@ async fn resolve_pending_link(
         let (hash, magnet) = sources::torrentela::resolve_magnet(engine, &link, title).await?;
         (magnet, Some(hash), fallback_size)
     } else if link.starts_with("pending:seedhub:") {
-        let target = seedhub_target(&link)?;
-        let resolve_log: super::Log =
-            std::sync::Arc::new(|line: &str| log(format!("[Resolve] [SeedHub] {line}")));
-        let magnet = sources::seedhub::resolve_magnet(engine, &target, Some(&resolve_log)).await?;
+        let target = PendingSite::SeedHub.target(&link)?;
+        let magnet = sources::seedhub::resolve_magnet(engine, &target).await?;
         let hash = hash_from_magnet(&magnet);
         if !magnet.is_empty() && hash.is_none() && !is_cloud_share(&magnet) {
             return Err(RouteError {
@@ -782,11 +707,8 @@ async fn resolve_pending_link(
         }
         (magnet, hash, fallback_size)
     } else if link.starts_with("pending:mini4k:") {
-        let target = mini4k_target(&link)?;
-
-        let resolve_log: super::Log =
-            std::sync::Arc::new(|line: &str| log(format!("[Resolve] [Mini4k] {line}")));
-        let magnet = sources::mini4k::resolve_magnet(engine, &target, Some(&resolve_log)).await?;
+        let target = PendingSite::Mini4k.target(&link)?;
+        let magnet = sources::mini4k::resolve_magnet(engine, &target).await?;
         if magnet.is_empty() {
             return Err(RouteError {
                 status: 500,
@@ -996,7 +918,7 @@ fn seedhub_pending_targets() {
     ] {
         let link = format!("pending:seedhub:3:{base}/link_start/?seed_id=3");
         assert_eq!(
-            seedhub_target(&link).unwrap(),
+            PendingSite::SeedHub.target(&link).unwrap(),
             "https://sidhub.cc/link_start/?seed_id=3"
         );
     }
@@ -1006,6 +928,39 @@ fn seedhub_pending_targets() {
         "https://user@sidhub.cc",
         "https://sidhub.cc:8443",
     ] {
-        assert!(seedhub_target(&format!("pending:seedhub:3:{base}/x")).is_err());
+        assert!(PendingSite::SeedHub
+            .target(&format!("pending:seedhub:3:{base}/x"))
+            .is_err());
+    }
+}
+
+#[test]
+fn mini4k_pending_targets() {
+    for path in [
+        "/torrents/1",
+        "https://mini4k.io/torrents/1",
+        "%2Ftorrents%2F1",
+    ] {
+        assert_eq!(
+            PendingSite::Mini4k
+                .target(&format!("pending:mini4k:{path}"))
+                .unwrap(),
+            "https://mini4k.io/torrents/1"
+        );
+    }
+    for path in [
+        "/movies/1",
+        "//mini4k.io/torrents/1",
+        "https://sidhub.cc/torrents/1",
+        "https://u@mini4k.io/torrents/1",
+        "http://mini4k.io/torrents/1",
+    ] {
+        let err = PendingSite::Mini4k
+            .target(&format!("pending:mini4k:{path}"))
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.message.as_str()),
+            (500, "Invalid Mini4k torrent URL")
+        );
     }
 }

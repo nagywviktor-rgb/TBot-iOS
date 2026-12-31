@@ -1,9 +1,6 @@
 pub(crate) use tokio::task as runtime;
 
 pub mod breaker;
-pub mod browser {
-    pub mod mini4k;
-}
 pub mod cloud;
 pub(crate) mod cloud_posters;
 pub mod config;
@@ -48,13 +45,9 @@ pub type Shared = Arc<Engine>;
 
 impl Engine {
     pub fn new(paths: Paths) -> Shared {
-        Self::with_network(paths, net::Net::new())
-    }
-
-    pub fn with_network(paths: Paths, net: net::Net) -> Shared {
         let db = db::Db::new(paths.engine.join("torrents.db"));
         let config = config::Config::load(&paths.engine);
-        net.set_alist_bind_ip(config.raw("ALIST_BIND_IP"));
+        let net = net::Net::new(config.raw("ALIST_BIND_IP"));
         Arc::new(Engine {
             diagnostics: search::request_log::Diagnostics::new(paths.engine.clone()),
             paths,
@@ -92,9 +85,7 @@ impl Engine {
         discovery::shutdown(self).await;
         self.net.close();
         search::library::write::close(self).await;
-        if let Err(message) = self.db.close_async().await {
-            crate::log::log(format!("[Database Close] {message}"));
-        }
+        self.db.close_async().await.expect("close test database");
     }
 }
 
@@ -112,7 +103,6 @@ pub fn router(engine: Shared) -> Router {
         .merge(release_check::routes())
         .merge(suggestions::routes())
         .merge(cloud::routes())
-        .merge(guangya::routes())
         .fallback(unknown_route)
         .with_state(engine)
 }
@@ -164,10 +154,7 @@ impl Dispatcher {
                 body: bytes,
             })
         };
-        if matches!(
-            path_and_query.split('?').next(),
-            Some("/api/live-search" | "/api/torrents/live")
-        ) {
+        if path_and_query.split('?').next() == Some("/api/live-search") {
             use search::task::{with_signal, CrawlError, Signal};
             let lifetime = Signal::new();
             tokio::select! {

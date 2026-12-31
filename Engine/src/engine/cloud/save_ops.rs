@@ -18,14 +18,8 @@ pub struct Receipt {
     pub owner: String,
     pub hash: String,
     pub state: String,
-    pub ownership: String,
-    pub parent_cid: String,
-    pub task_fingerprint: Option<String>,
-    pub task_delete_started: bool,
     pub at: i64,
     promise: Option<Pending>,
-    cleanup: Option<Pending>,
-    cancel_result: Option<Value>,
 }
 
 pub type Operation = Arc<Mutex<Receipt>>;
@@ -53,17 +47,6 @@ impl SaveOps {
         format!("{owner}:{id}")
     }
 
-    fn get(&self, owner: &str, id: &str, hash: &str) -> Result<Operation, CloudError> {
-        let key = Self::key(owner, id);
-        let records = self.records.lock();
-        match records.iter().find(|(k, _)| *k == key) {
-            Some((_, r)) if r.lock().hash == hash => Ok(r.clone()),
-            _ => Err(fail(
-                "This save could not be verified. Check Cloud before removing anything.",
-            )),
-        }
-    }
-
     pub fn clear(&self) {
         self.records.lock().clear();
     }
@@ -81,11 +64,7 @@ impl SaveOps {
             let now = (self.now)();
             records.retain(|(_, op)| {
                 let r = op.lock();
-                r.cleanup.is_some()
-                    || !matches!(
-                        r.state.as_str(),
-                        "duplicate" | "rejected" | "cancelled" | "confirmed"
-                    )
+                !matches!(r.state.as_str(), "duplicate" | "rejected" | "confirmed")
                     || now.saturating_sub(r.at) <= 86_400_000
             });
             let same = records
@@ -104,7 +83,7 @@ impl SaveOps {
                     && r.hash == hash
                     && matches!(
                         r.state.as_str(),
-                        "preparing" | "submitting" | "uncertain" | "checking" | "cancelling"
+                        "preparing" | "submitting" | "uncertain" | "checking"
                     ))
                 .then(|| op.clone())
             });
@@ -121,7 +100,6 @@ impl SaveOps {
                     owner: owner.into(),
                     hash: hash.into(),
                     state: "new".into(),
-                    ownership: "unknown".into(),
                     at: now,
                     ..Default::default()
                 }));
@@ -129,11 +107,6 @@ impl SaveOps {
                 record
             };
             let mut receipt = record.lock();
-            if matches!(receipt.state.as_str(), "cancelled" | "cancelling") {
-                return Err(fail(
-                    "This save was cancelled. Check Cloud before starting another download.",
-                ));
-            }
             if matches!(receipt.state.as_str(), "new" | "uncertain" | "rejected") {
                 let verify_only = receipt.state == "uncertain";
                 receipt.state = if verify_only { "checking" } else { "preparing" }.into();
@@ -169,67 +142,5 @@ impl SaveOps {
             obj.insert("operationId".into(), json!(id));
         }
         Ok(result)
-    }
-
-    pub async fn rollback<F>(&self, owner: &str, id: &str, hash: &str, work: F) -> Outcome
-    where
-        F: FnOnce(Operation) -> BoxFuture<'static, Outcome> + Send + 'static,
-    {
-        let record = self.get(owner, id, hash)?;
-        let promise = record.lock().promise.clone();
-        if let Some(p) = promise {
-            let _ = p.await;
-        }
-        if !Arc::ptr_eq(&self.get(owner, id, hash)?, &record) {
-            return Err(fail("The cloud session changed. Refresh Cloud."));
-        }
-        let pending = {
-            let mut r = record.lock();
-            if let Some(cleanup) = r.cleanup.clone() {
-                cleanup
-            } else if r.state == "cancelled" {
-                return Ok(r.cancel_result.clone().unwrap_or(Value::Null));
-            } else if r.state == "duplicate" || r.state == "rejected" {
-                return Ok(json!({ "success": true, "cleanupUnneeded": true }));
-            } else if r.state != "confirmed" || r.ownership != "created" {
-                return Err(fail("115 did not confirm whether this save created a task. Cleanup is unconfirmed; check Cloud before removing anything."));
-            } else {
-                r.state = "cancelling".into();
-                let op = record.clone();
-                let task = tokio::spawn(async move {
-                    let result = work(op.clone()).await;
-                    let mut r = op.lock();
-                    match &result {
-                        Ok(value) => {
-                            let success = super::jsv::truthy(value.get("success"));
-                            let warning = super::jsv::truthy(value.get("warning"));
-
-                            let stopped = value.get("taskCancelled") == Some(&json!(true));
-                            r.state = if success && (!warning || stopped) {
-                                "cancelled"
-                            } else {
-                                "confirmed"
-                            }
-                            .into();
-                            if r.state == "cancelled" {
-                                r.cancel_result = Some(value.clone());
-                            }
-                        }
-                        Err(_) => r.state = "confirmed".into(),
-                    }
-                    r.cleanup = None;
-                    result
-                });
-                let pending: Pending = async move {
-                    task.await
-                        .unwrap_or_else(|e| Err(CloudError::plain(e.to_string())))
-                }
-                .boxed()
-                .shared();
-                r.cleanup = Some(pending.clone());
-                pending
-            }
-        };
-        pending.await
     }
 }

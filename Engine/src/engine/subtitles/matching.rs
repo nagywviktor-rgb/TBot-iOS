@@ -33,7 +33,7 @@ impl Identity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Episode {
     pub season: u32,
     pub episode: u32,
@@ -58,53 +58,32 @@ static MULTI: Lazy<Regex> = Lazy::new(|| {
         r"(?i)(?:^|[^a-z0-9])(?:s\d{1,2}[._ -]*e\d{1,3}|\d{1,2}x\d{1,3}|(?:e|ep|episode)[._ -]*\d{1,3})(?:[._ -]*(?:e|ep)\d{1,3}|[-+][._ ]*(?:(?:e|ep)?\d{1,3}|\d{1,2}x\d{1,3}))+(?:[^a-z0-9]|$)",
     )
 });
-pub fn episode(name: &str, path: &str) -> Result<Option<Episode>, String> {
-    let number = |text: &str| {
-        text.parse::<u32>()
-            .map_err(|_| "Episode numbers must use ASCII digits.".to_string())
-    };
+// Poster matching only uses unambiguous, individually numbered files.
+pub fn episode(name: &str, path: &str) -> Option<Episode> {
     if MULTI.is_match(name) {
-        return Err("Combined episodes need a subtitle covering the complete file.".into());
+        return None;
     }
     for pattern in [&*EP, &*CROSS] {
-        let found: Vec<_> = pattern.captures_iter(name).collect();
-        if found.len() > 1 {
-            return Err("Multiple episode identities in this filename.".into());
-        }
-        if let Some(c) = found.first() {
-            return Ok(Some(Episode {
-                season: number(&c[1])?,
-                episode: number(&c[2])?,
-            }));
-        }
-    }
-    if let Some(c) = ONLY_EP.captures(name) {
-        let seasons: Vec<u32> = SEASON
-            .captures_iter(path)
-            .filter_map(|c| c.get(1).or(c.get(2)).and_then(|m| m.as_str().parse().ok()))
-            .collect();
-        if let Some(s) = seasons.last() {
-            return Ok(Some(Episode {
-                season: *s,
-                episode: number(c.get(1).or(c.get(2)).unwrap().as_str())?,
-            }));
-        }
-        return Err("The episode is known, but its season is missing.".into());
-    }
-
-    if let Some(c) = NUMBERED_EP.captures(name) {
-        let seasons: Vec<u32> = SEASON
-            .captures_iter(path)
-            .filter_map(|c| c.get(1).or(c.get(2)).and_then(|m| m.as_str().parse().ok()))
-            .collect();
-        if let Some(s) = seasons.last() {
-            return Ok(Some(Episode {
-                season: *s,
-                episode: number(&c[1])?,
-            }));
+        let mut hits = pattern.captures_iter(name);
+        if let Some(hit) = hits.next() {
+            if hits.next().is_some() {
+                return None;
+            }
+            return Some(Episode {
+                season: hit[1].parse().ok()?,
+                episode: hit[2].parse().ok()?,
+            });
         }
     }
-    Ok(None)
+    let hit = ONLY_EP
+        .captures(name)
+        .or_else(|| NUMBERED_EP.captures(name))?;
+    let number =
+        |c: regex::Captures<'_>| c.get(1).or_else(|| c.get(2))?.as_str().parse::<u32>().ok();
+    Some(Episode {
+        season: SEASON.captures_iter(path).filter_map(number).last()?,
+        episode: number(hit)?,
+    })
 }
 
 pub fn video(name: &str) -> bool {

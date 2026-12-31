@@ -1,6 +1,5 @@
 use crate::engine::search::util::now_ms;
 use crate::engine::Shared;
-use crate::log::log;
 use crate::re;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
@@ -54,53 +53,11 @@ fn recently_missed(token: &str, query: &str) -> bool {
 }
 
 fn mark_missed(token: &str, query: &str) {
-    if !query.is_empty() && !warming() {
+    if !query.is_empty() {
         let mut c = CACHES.lock();
         c.trim();
         c.miss
             .insert((token.to_string(), query.to_string()), now_ms());
-    }
-}
-
-fn warming() -> bool {
-    crate::engine::breaker::warming()
-}
-
-static WARM_IN_FLIGHT: Lazy<Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>> =
-    Lazy::new(Default::default);
-
-pub async fn warm(engine: &Shared, query: &str, to_english: bool) {
-    struct Landed(String);
-    impl Drop for Landed {
-        fn drop(&mut self) {
-            WARM_IN_FLIGHT.lock().remove(&self.0);
-        }
-    }
-    let key = query.to_lowercase();
-    let (_done, flight) = tokio::sync::watch::channel(());
-    {
-        let mut flights = WARM_IN_FLIGHT.lock();
-        if flights.contains_key(&key) {
-            return;
-        }
-        flights.insert(key.clone(), flight);
-    }
-
-    let _landed = Landed(key);
-    crate::engine::breaker::warm_up(async {
-        if to_english {
-            english_translation(engine, query).await;
-        } else {
-            chinese_translation(engine, query).await;
-        }
-    })
-    .await;
-}
-
-pub async fn warm_finished(query: &str) {
-    let flight = WARM_IN_FLIGHT.lock().get(&query.to_lowercase()).cloned();
-    if let Some(mut flight) = flight {
-        let _ = flight.changed().await;
     }
 }
 
@@ -468,12 +425,11 @@ pub async fn chinese_translation(engine: &Shared, query: &str) -> Option<String>
 }
 
 fn lookup_token(engine: &Shared, lower_cleaned: &str) -> Option<String> {
-    if network_is_frozen() && !warming() {
+    if network_is_frozen() {
         return None;
     }
     let token = crate::engine::credentials::tmdb_read_token(engine);
     if token.is_empty() {
-        log("TMDb translation failed: TMDb API read token is missing or not configured.");
         return None;
     }
     if recently_missed(&token, lower_cleaned) {

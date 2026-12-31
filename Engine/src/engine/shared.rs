@@ -25,12 +25,6 @@ pub fn call_blocking(path: &str, args: Value) -> Result<Value, String> {
         Value::Array(values) => values,
         other => vec![other],
     };
-    let started = std::time::Instant::now();
-    let result = super::native_shared::dispatch(path, &args)
-        .ok_or_else(|| format!("Unknown native shared helper: {path}"))?;
-    let took = started.elapsed().as_millis();
-    if took >= 250 {
-        crate::log::log(format!("[SharedRust] {path} took {took} ms"));
-    }
-    result
+    super::native_shared::dispatch(path, &args)
+        .ok_or_else(|| format!("Unknown native shared helper: {path}"))?
 }

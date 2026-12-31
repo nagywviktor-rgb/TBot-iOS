@@ -1,6 +1,5 @@
 use super::task::{guarded, CrawlError, CrawlResult, Signal};
 use super::util::encode_uri_component;
-use crate::engine::net::Route;
 use crate::engine::Shared;
 use bytes::Bytes;
 use http::HeaderMap;
@@ -20,22 +19,16 @@ pub fn axios_config_headers() -> Vec<(String, String)> {
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
-pub enum Body {
-    Json(Value),
-}
-
-#[derive(Clone, Debug)]
 pub struct Req {
     pub method: http::Method,
     pub url: String,
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
-    pub body: Option<Body>,
+    pub body: Option<Value>,
     pub timeout_ms: u64,
     pub accept_any_status: bool,
     pub parse_json: bool,
     pub max_bytes: Option<usize>,
-    pub route: Option<Route>,
 }
 
 impl Req {
@@ -50,13 +43,12 @@ impl Req {
             accept_any_status: false,
             parse_json: true,
             max_bytes: None,
-            route: None,
         }
     }
     pub fn post_json(url: impl Into<String>, body: Value) -> Self {
         let mut req = Req::get(url);
         req.method = http::Method::POST;
-        req.body = Some(Body::Json(body));
+        req.body = Some(body);
         req
     }
     pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
@@ -94,9 +86,10 @@ impl Req {
         self.accept_any_status = true;
         self
     }
-    pub fn route(mut self, route: Route) -> Self {
-        self.route = Some(route);
-        self
+    pub fn parsed_url(&self) -> CrawlResult<url::Url> {
+        let full = self.full_url();
+        url::Url::parse(&full)
+            .map_err(|_| CrawlError::new(format!("Invalid URL: {full}")).code("ERR_INVALID_URL"))
     }
 
     pub fn full_url(&self) -> String {
@@ -181,10 +174,7 @@ fn body_data(body: &[u8], parse_json: bool) -> Value {
     Value::String(text.into_owned())
 }
 
-fn describe_transport(error: &reqwest::Error, url: &url::Url, timeout_ms: u64) -> CrawlError {
-    if error.is_timeout() {
-        return CrawlError::new(format!("timeout of {timeout_ms}ms exceeded")).code("ECONNABORTED");
-    }
+fn transport_chain(error: &reqwest::Error) -> String {
     let mut chain = error.to_string();
     let mut source = std::error::Error::source(error);
     while let Some(inner) = source {
@@ -192,6 +182,14 @@ fn describe_transport(error: &reqwest::Error, url: &url::Url, timeout_ms: u64) -
         chain.push_str(&inner.to_string());
         source = inner.source();
     }
+    chain
+}
+
+fn describe_transport(error: &reqwest::Error, url: &url::Url, timeout_ms: u64) -> CrawlError {
+    if error.is_timeout() {
+        return CrawlError::new(format!("timeout of {timeout_ms}ms exceeded")).code("ECONNABORTED");
+    }
+    let chain = transport_chain(error);
 
     let chain = crate::re!(r"https?://[^\s)/?#]+[^\s)]*")
         .replace_all(&chain, |c: &regex::Captures| {
@@ -242,13 +240,7 @@ fn dropped_during_handshake(error: &reqwest::Error) -> bool {
     if !error.is_connect() {
         return false;
     }
-    let mut chain = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(inner) = source {
-        chain.push_str(": ");
-        chain.push_str(&inner.to_string());
-        source = inner.source();
-    }
+    let chain = transport_chain(error);
     handshake_dropped(&chain.to_lowercase())
 }
 
@@ -335,56 +327,29 @@ pub fn status_error(resp: &Resp) -> CrawlError {
     }
 }
 
-pub async fn send(
+pub async fn send(engine: &Shared, source: &str, req: Req, backup: bool) -> CrawlResult<Resp> {
+    let url = req.parsed_url()?;
+    send_parsed(engine, source, req, &url, None, backup).await
+}
+
+pub(crate) async fn send_parsed(
     engine: &Shared,
-    source: Option<&str>,
+    source: &str,
     req: Req,
-    signal: Option<&Signal>,
-) -> CrawlResult<Resp> {
-    send_copy(engine, source, req, signal, false).await
-}
-
-pub async fn warm_connection(engine: &Shared, source: &str, origin: &str) {
-    let Ok(url) = url::Url::parse(origin).and_then(|url| url.join("/robots.txt")) else {
-        return;
-    };
-    let Ok(client) = engine.net.source_client(&url, source, None, false).await else {
-        return;
-    };
-    let _ = client
-        .head(url)
-        .header("User-Agent", CRAWLER_UA)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await;
-}
-
-pub(crate) fn requested_route(_engine: &Shared, req: &Req) -> Option<Route> {
-    req.route
-}
-
-pub(crate) async fn send_copy(
-    engine: &Shared,
-    source: Option<&str>,
-    req: Req,
+    url: &url::Url,
     signal: Option<&Signal>,
     backup: bool,
 ) -> CrawlResult<Resp> {
-    let full = req.full_url();
-    let url = url::Url::parse(&full)
-        .map_err(|_| CrawlError::new(format!("Invalid URL: {full}")).code("ERR_INVALID_URL"))?;
-    let route = requested_route(engine, &req);
-    let client = match (source, route) {
-        (Some(source), route) => engine.net.source_client(&url, source, route, backup).await,
-        (None, Some(route)) => engine.net.client_via(route, &url).await,
-        (None, None) => engine.net.client(&url, None).await,
-    }
-    .map_err(CrawlError::new)?;
+    let client = engine
+        .net
+        .source_client(url, backup)
+        .await
+        .map_err(CrawlError::new)?;
     let method = req.method.clone();
     logged(
         engine,
         source,
-        &url,
+        url,
         method.as_str(),
         backup,
         send_with(&client, req, url.clone(), signal),
@@ -394,15 +359,12 @@ pub(crate) async fn send_copy(
 
 pub(crate) async fn logged(
     engine: &Shared,
-    source: Option<&str>,
+    source: &str,
     url: &url::Url,
     method: &str,
     backup: bool,
     work: impl std::future::Future<Output = CrawlResult<Resp>>,
 ) -> CrawlResult<Resp> {
-    let Some(source) = source else {
-        return work.await;
-    };
     let request =
         super::request_log::Request::start(&engine.diagnostics, source, url, method, backup);
     let result = work.await;
@@ -423,78 +385,15 @@ where
     F: Fn(Duration, bool) -> Fut,
     Fut: std::future::Future<Output = CrawlResult<T>>,
 {
-    race_copies(backup_after, deadline, false, attempt).await
-}
-
-pub async fn hedged_on_another_route<F, Fut, T>(
-    backup_after: Duration,
-    deadline: Duration,
-    attempt: F,
-) -> CrawlResult<T>
-where
-    F: Fn(Duration, bool) -> Fut,
-    Fut: std::future::Future<Output = CrawlResult<T>>,
-{
-    race_copies(backup_after, deadline, true, attempt).await
-}
-
-fn another_route_may_answer(error: &CrawlError) -> bool {
-    if error.code_is("TBOT_CANCELLED")
-        || error.code_is("ABORT_ERR")
-        || super::scheduler::is_rate_limit_error(error)
-    {
-        return false;
-    }
-
-    if error.code_is("TBOT_INVALID_SOURCE_BODY") {
-        return true;
-    }
-    let challenged = || {
-        error
-            .data
-            .as_deref()
-            .and_then(Value::as_str)
-            .is_some_and(waf::looks_like_waf_html)
-    };
-    match error.status {
-        Some(status) => status >= 500 || status == 403 && challenged(),
-        None => !error.has_response,
-    }
-}
-
-async fn race_copies<F, Fut, T>(
-    backup_after: Duration,
-    deadline: Duration,
-    another_route: bool,
-    attempt: F,
-) -> CrawlResult<T>
-where
-    F: Fn(Duration, bool) -> Fut,
-    Fut: std::future::Future<Output = CrawlResult<T>>,
-{
     let backup_may_answer = |error: &CrawlError| {
-        if another_route {
-            another_route_may_answer(error)
-        } else {
-            error.code_is("TBOT_INVALID_SOURCE_BODY")
-                && !super::scheduler::is_rate_limit_error(error)
-                || super::scheduler::is_retryable_error(error)
-        }
+        error.code_is("TBOT_INVALID_SOURCE_BODY") && !super::scheduler::is_rate_limit_error(error)
+            || super::scheduler::is_retryable_error(error)
     };
     let started = tokio::time::Instant::now();
     let first = attempt(deadline, false);
     tokio::pin!(first);
     tokio::select! {
-        result = &mut first => match result {
-            Err(error) if another_route && backup_may_answer(&error) => {
-                let left = deadline.saturating_sub(started.elapsed());
-                if left < MIN_BACKUP {
-                    return Err(error);
-                }
-                return attempt(left, true).await.map_err(|_| error);
-            }
-            done => return done,
-        },
+        result = &mut first => return result,
         _ = tokio::time::sleep(backup_after) => {}
     }
     let left = deadline.saturating_sub(started.elapsed());
@@ -533,18 +432,15 @@ pub async fn send_with(
         for (name, value) in &req.headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
-        match &req.body {
-            Some(Body::Json(value)) => {
-                if !req
-                    .headers
-                    .iter()
-                    .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
-                {
-                    builder = builder.header("Content-Type", "application/json");
-                }
-                builder = builder.body(value.to_string());
+        if let Some(value) = &req.body {
+            if !req
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            {
+                builder = builder.header("Content-Type", "application/json");
             }
-            None => {}
+            builder = builder.body(value.to_string());
         }
         let request = builder
             .build()

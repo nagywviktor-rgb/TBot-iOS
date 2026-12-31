@@ -1,5 +1,4 @@
 pub mod api;
-pub mod bitrate;
 pub mod cookies;
 pub mod cooldown;
 pub mod http;
@@ -8,10 +7,7 @@ pub mod routes;
 pub mod safety;
 pub mod save_ops;
 pub mod session;
-pub mod share_lookup;
 pub mod task_list;
-pub mod tmdb;
-
 use super::Shared;
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
@@ -69,51 +65,10 @@ impl std::fmt::Display for CloudError {
     }
 }
 
-#[derive(Default)]
-pub struct Abort {
-    reason: Mutex<Option<String>>,
-    notify: tokio::sync::Notify,
-}
-
-impl Abort {
-    pub fn trigger(&self, reason: &str) {
-        let mut r = self.reason.lock();
-        if r.is_none() {
-            *r = Some(reason.to_string());
-        }
-        drop(r);
-        self.notify.notify_waiters();
-    }
-    pub fn aborted(&self) -> bool {
-        self.reason.lock().is_some()
-    }
-    pub fn check(&self) -> Result<(), CloudError> {
-        match self.reason.lock().clone() {
-            Some(reason) => Err(CloudError {
-                message: reason,
-                code: Some("ABORT_ERR"),
-                ..Default::default()
-            }),
-            None => Ok(()),
-        }
-    }
-    pub async fn wait(&self) -> CloudError {
-        loop {
-            let notified = self.notify.notified();
-            if let Err(e) = self.check() {
-                return e;
-            }
-            notified.await;
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct Ctx {
     pub owner: Option<String>,
 }
-
-impl Ctx {}
 
 pub type FolderLookup = futures::future::Shared<BoxFuture<'static, Result<String, CloudError>>>;
 pub type ClientFor =
@@ -124,7 +79,6 @@ pub struct Setup {
     pub client_for: ClientFor,
     pub base: Option<String>,
     pub cookies_file: PathBuf,
-    pub tmdb_token: Arc<dyn Fn() -> String + Send + Sync>,
     pub now: Now,
     pub pacing: bool,
 }
@@ -138,8 +92,6 @@ pub struct Cloud {
     pub folders: Mutex<std::collections::HashMap<String, FolderLookup>>,
     pub saves: save_ops::SaveOps,
     pub qr: Mutex<routes::QrState>,
-    pub tmdb: tmdb::Breaker,
-    pub runtimes: tmdb::Runtimes,
 }
 
 impl Cloud {
@@ -154,8 +106,6 @@ impl Cloud {
             folders: Mutex::new(Default::default()),
             saves: save_ops::SaveOps::new(saves_now, 1000),
             qr: Mutex::new(routes::QrState::default()),
-            tmdb: tmdb::Breaker::default(),
-            runtimes: tmdb::Runtimes::default(),
             setup,
         })
     }
@@ -174,9 +124,8 @@ struct Holder(Arc<Cloud>);
 
 pub fn cloud(engine: &Shared) -> Arc<Cloud> {
     let weak = Arc::downgrade(engine);
-    let subtitle_engine = weak.clone();
+    let cloud_engine = weak.clone();
     let cookies_file = engine.paths.engine.join("115cookies.json");
-    let token_engine = Arc::downgrade(engine);
     engine
         .ext(move || {
             let client_for: ClientFor = Arc::new(move |url: url::Url| {
@@ -186,25 +135,19 @@ pub fn cloud(engine: &Shared) -> Arc<Cloud> {
                         .upgrade()
                         .ok_or_else(|| "TBot is closing.".to_string())?;
 
-                    engine.net.client(&url, None).await
+                    engine.net.client(&url).await
                 })
             });
             let mut cloud = Cloud::new(Setup {
                 client_for,
                 base: None,
                 cookies_file,
-                tmdb_token: Arc::new(move || {
-                    token_engine
-                        .upgrade()
-                        .map(|e| super::credentials::tmdb_read_token(&e))
-                        .unwrap_or_default()
-                }),
                 now: Arc::new(cooldown::system_now),
                 pacing: true,
             });
             Arc::get_mut(&mut cloud)
                 .expect("new cloud is unshared")
-                .engine = subtitle_engine;
+                .engine = cloud_engine;
             Holder(cloud)
         })
         .0

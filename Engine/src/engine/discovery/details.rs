@@ -1,19 +1,12 @@
 use super::{
-    artwork, check_title, f, key_of, normalize, normalize_watchlist, ord, params, s, titles,
-    unique, Failure, Service, Title, DAY,
+    artwork, check_title, key_of, normalize_watchlist, params, titles, unique, Failure, Service,
+    Title, DAY,
 };
-use crate::engine::jsv::{self, num, slice16, string, string_or, truthy};
-use indexmap::IndexMap;
+use crate::engine::jsv::{self, num, string, string_or, truthy};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 impl Service {
-    pub async fn poster(self: &Arc<Self>, kind: &str, id: f64) -> Result<Value, Failure> {
-        let id = check_title(kind, id, "Invalid title.")?;
-        let raw = self.get(&format!("/{kind}/{id}"), Map::new(), DAY).await?;
-        Ok(json!({ "posterPath": artwork(raw.get("poster_path")) }))
-    }
-
     pub async fn details_refresh(
         self: &Arc<Self>,
         kind: &str,
@@ -123,80 +116,4 @@ impl Service {
         }
         Ok(Value::Object(out))
     }
-
-    pub async fn person_refresh(
-        self: &Arc<Self>,
-        id: f64,
-        wait_fresh: bool,
-    ) -> Result<Value, Failure> {
-        if !jsv::is_safe_integer(id) || id < 1.0 {
-            return Err(Failure::new(400, "Invalid actor."));
-        }
-        let id = id as i64;
-        let raw = self
-            .get_mode(
-                &format!("/person/{id}"),
-                params(&[("append_to_response", json!("combined_credits"))]),
-                DAY,
-                wait_fresh,
-            )
-            .await?;
-        let name = slice16(jsv::trim(&string_or(&[raw.get("name")])), 500);
-        if name.is_empty() {
-            return Err(Failure::new(
-                404,
-                "This actor is no longer available on TMDB.",
-            ));
-        }
-
-        let date = self.today();
-        let mut credits: IndexMap<String, (Title, Vec<String>)> = IndexMap::new();
-        for credit in raw
-            .get("combined_credits")
-            .and_then(|c| c.get("cast"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let media = match credit.get("media_type") {
-                Some(Value::String(m)) => m.clone(),
-                _ => String::new(),
-            };
-            let Some(title) = normalize(credit, &media, &date) else {
-                continue;
-            };
-            let entry = credits
-                .entry(key_of(&title))
-                .or_insert_with(|| (title, Vec::new()));
-            let character = slice16(jsv::trim(&string_or(&[credit.get("character")])), 500);
-            if !character.is_empty() && !entry.1.contains(&character) {
-                entry.1.push(character);
-            }
-        }
-        let mut items: Vec<Title> = credits
-            .into_values()
-            .map(|(mut title, characters)| {
-                title.insert("character".into(), json!(characters.join(" / ")));
-                title
-            })
-            .collect();
-        items.sort_by(|a, b| {
-            s(b, "releaseDate")
-                .cmp(s(a, "releaseDate"))
-                .then(ord(f(b, "popularity") - f(a, "popularity")))
-                .then_with(|| locale_compare(s(a, "title"), s(b, "title")))
-                .then_with(|| key_of(a).cmp(&key_of(b)))
-        });
-        let mut out = json!({ "id": id, "name": name, "profilePath": artwork(raw.get("profile_path")), "items": titles(&items), "stale": truthy(raw.get("stale")) });
-        if truthy(raw.get("cacheRefreshing")) {
-            out["refreshing"] = json!(true);
-        }
-        Ok(out)
-    }
-}
-
-fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase()
-        .cmp(&b.to_lowercase())
-        .then_with(|| b.cmp(a))
 }

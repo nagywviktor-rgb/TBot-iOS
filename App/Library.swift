@@ -90,10 +90,11 @@ struct Title: Identifiable, Hashable, Codable {
         let count = tv && (1...999).contains(reported) && o["stale"] as? Bool != true ? reported : 0
         let genres = (o["genreNames"] as? [String] ?? []).prefix(3).joined(separator:" · ")
         let minutes = Int(o.str("runtime")) ?? 0
+        let poster = artURL(o.str("posterPath"))
         return Title(id:"\(tv ? "tv" : "movie"):\(n)", name:o.str("title"),kind:tv ? "series" : "movie",
                      year:o.str("year"),genre:genres,duration:minutes > 0 ? "\(minutes) min" : "",
                      overview:o.str("overview"),artwork:artURL(o.str("backdropPath"),size:"w780"),
-                     poster:artURL(o.str("posterPath")).isEmpty ? artURL(o.str("poster")) : artURL(o.str("posterPath")),
+                     poster:poster.isEmpty ? artURL(o.str("poster")) : poster,
                      seasons:count > 0 ? Array(1...count) : [],seasonSummaryDate:count > 0 ? Date() : nil,tmdbID:n,rating:Double(o.str("rating")))
     }
     static func parse(_ o: Object) -> Title? {

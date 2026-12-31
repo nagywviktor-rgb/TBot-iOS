@@ -39,7 +39,7 @@ async fn verify_request(
     let origin = url.origin();
     let path = url.path().to_owned();
     for _ in 0..4 {
-        let client = engine.net.client_no_redirects(&url, None).await?;
+        let client = engine.net.client_no_redirects(&url).await?;
         let mut request = if let Some(data) = &login {
             client.post(url.clone()).json(data)
         } else {

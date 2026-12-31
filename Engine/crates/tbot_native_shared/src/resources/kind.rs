@@ -91,14 +91,7 @@ pub fn dispatch(path: &str, a: &[Value]) -> Option<Result<Value, String>> {
     let k = path.strip_prefix("resource-type.")?;
     Some(Ok(match k {
         "metadata" => Value::Object(activity::metadata(&arg(a, 0)["resource_meta"])),
-        "safeUrl" => safe(arg(a, 0))
-            .map(|u| json!(u.as_str()))
-            .unwrap_or(Value::Null),
         "describe" => describe(arg(a, 0)),
-        "is115Share" => {
-            let d = describe(arg(a, 0));
-            json!(d["kind"] == "cloud" && d["provider"] == "115")
-        }
         "matchingTitle" => json!(matching_title(&string_or_empty(arg(a, 0)))),
         _ => return None,
     }))

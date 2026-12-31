@@ -1,9 +1,6 @@
 mod dns_guard;
-pub mod routing;
 
-pub use routing::Route;
-
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +21,6 @@ enum ClientKey {
     Plain,
     PublicPlain,
     Bound(String),
-    PublicBound(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -129,7 +125,7 @@ fn source_builder() -> reqwest::ClientBuilder {
 struct Inner {
     startup: watch::Sender<Startup>,
     clients: Mutex<HashMap<(ClientKey, RedirectMode, Protocols), reqwest::Client>>,
-    alist_bind_ip: RwLock<Option<String>>,
+    alist_bind_ip: Option<String>,
 }
 
 pub struct Net {
@@ -137,19 +133,15 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn new() -> Self {
+    pub fn new(alist_bind_ip: Option<String>) -> Self {
         let (startup, _) = watch::channel(Startup::Pending);
         Net {
             inner: Arc::new(Inner {
                 startup,
                 clients: Mutex::new(HashMap::new()),
-                alist_bind_ip: RwLock::new(None),
+                alist_bind_ip: alist_bind_ip.filter(|ip| !ip.trim().is_empty()),
             }),
         }
-    }
-
-    pub fn set_alist_bind_ip(&self, value: Option<String>) {
-        *self.inner.alist_bind_ip.write() = value.filter(|v| !v.trim().is_empty());
     }
 
     pub fn start(&self, db: Arc<super::db::Db>) {
@@ -177,73 +169,46 @@ impl Net {
         }
     }
 
-    pub async fn client(
-        &self,
-        url: &url::Url,
-        source: Option<&str>,
-    ) -> Result<reqwest::Client, String> {
-        self.ready().await?;
-        self.inner
-            .client_for(url, source, None, RedirectMode::Follow, Protocols::Http1)
+    pub async fn client(&self, url: &url::Url) -> Result<reqwest::Client, String> {
+        self.pool(url, RedirectMode::Follow, Protocols::Http1).await
+    }
+
+    pub async fn client_no_redirects(&self, url: &url::Url) -> Result<reqwest::Client, String> {
+        self.pool(url, RedirectMode::Disabled, Protocols::Http1)
+            .await
     }
 
     pub async fn source_client(
         &self,
         url: &url::Url,
-        source: &str,
-        route: Option<Route>,
         backup: bool,
     ) -> Result<reqwest::Client, String> {
-        self.ready().await?;
-        self.inner.client_for(
-            url,
-            route.is_none().then_some(source),
-            route,
-            RedirectMode::Follow,
-            source_protocols(backup),
-        )
+        self.pool(url, RedirectMode::Follow, source_protocols(backup))
+            .await
     }
 
     pub async fn source_client_no_redirects(
         &self,
         url: &url::Url,
-        source: &str,
-        route: Option<Route>,
-        backup: bool,
     ) -> Result<reqwest::Client, String> {
-        self.ready().await?;
-        self.inner.client_for(
-            url,
-            route.is_none().then_some(source),
-            route,
-            RedirectMode::Disabled,
-            source_protocols(backup),
-        )
+        self.pool(url, RedirectMode::Disabled, Protocols::Negotiated)
+            .await
     }
 
-    pub async fn client_no_redirects(
-        &self,
-        url: &url::Url,
-        source: Option<&str>,
-    ) -> Result<reqwest::Client, String> {
+    // Only the AList transport can opt into a configured LAN interface.
+    pub async fn alist_client(&self, api: bool) -> Result<reqwest::Client, String> {
         self.ready().await?;
-        self.inner
-            .client_for(url, source, None, RedirectMode::Disabled, Protocols::Http1)
-    }
-
-    pub async fn client_via(
-        &self,
-        route: Route,
-        url: &url::Url,
-    ) -> Result<reqwest::Client, String> {
-        self.ready().await?;
-        self.inner.client_for(
-            url,
-            None,
-            Some(route),
-            RedirectMode::Follow,
-            Protocols::Http1,
-        )
+        let key = self
+            .inner
+            .alist_bind_ip
+            .clone()
+            .map_or(ClientKey::Plain, ClientKey::Bound);
+        let redirects = if api {
+            RedirectMode::Disabled
+        } else {
+            RedirectMode::Follow
+        };
+        self.inner.client_for(key, redirects, Protocols::Http1)
     }
 
     pub(crate) async fn bitsearch_client(
@@ -251,15 +216,32 @@ impl Net {
         url: &url::Url,
         authenticated: bool,
     ) -> Result<reqwest::Client, String> {
-        self.ready().await?;
         // API keys are attached to individual requests. The pool retains only the redirect policy.
-        self.inner.client_for(
+        self.pool(
             url,
-            Some("BitSearch"),
-            Some(Route::Direct),
             RedirectMode::BitSearch { authenticated },
             Protocols::Http1,
         )
+        .await
+    }
+
+    async fn pool(
+        &self,
+        url: &url::Url,
+        redirects: RedirectMode,
+        protocols: Protocols,
+    ) -> Result<reqwest::Client, String> {
+        self.ready().await?;
+        if local_target(url) {
+            self.inner
+                .client_for(ClientKey::Plain, redirects, Protocols::Http1)
+        } else {
+            self.inner.client_for(
+                ClientKey::PublicPlain,
+                redirects,
+                pool_protocols(url, protocols),
+            )
+        }
     }
 
     #[cfg(test)]
@@ -268,44 +250,13 @@ impl Net {
     }
 }
 
-impl Default for Net {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Inner {
-    fn key_for(&self, url: &url::Url, source: Option<&str>, route: Option<Route>) -> ClientKey {
-        let allow_lan = local_target(url) || source == Some("AList") || route == Some(Route::Lan);
-        if route == Some(Route::Lan) {
-            if let Some(address) = self.alist_bind_ip.read().clone() {
-                return if allow_lan {
-                    ClientKey::Bound(address)
-                } else {
-                    ClientKey::PublicBound(address)
-                };
-            }
-        }
-        if allow_lan {
-            ClientKey::Plain
-        } else {
-            ClientKey::PublicPlain
-        }
-    }
-
     fn client_for(
         &self,
-        url: &url::Url,
-        source: Option<&str>,
-        route: Option<Route>,
+        route_key: ClientKey,
         redirects: RedirectMode,
         protocols: Protocols,
     ) -> Result<reqwest::Client, String> {
-        let route_key = self.key_for(url, source, route);
-        let protocols = match route_key {
-            ClientKey::Plain | ClientKey::Bound(_) => Protocols::Http1,
-            _ => pool_protocols(url, protocols),
-        };
         let key = (route_key, redirects, protocols);
 
         let mut clients = self.clients.lock();
@@ -361,14 +312,6 @@ fn build(key: &ClientKey, protocols: Protocols) -> Result<reqwest::ClientBuilder
     Ok(match key {
         ClientKey::Plain => base.no_proxy(),
         ClientKey::PublicPlain => base.no_proxy().dns_resolver(Arc::new(dns_guard::PublicDns)),
-        ClientKey::PublicBound(address) => {
-            let ip: std::net::IpAddr = address
-                .parse()
-                .map_err(|_| "Invalid ALIST_BIND_IP address".to_string())?;
-            base.no_proxy()
-                .local_address(ip)
-                .dns_resolver(Arc::new(dns_guard::PublicDns))
-        }
         ClientKey::Bound(address) => {
             let ip: std::net::IpAddr = address
                 .parse()
@@ -383,23 +326,42 @@ mod pool_tests {
     use super::*;
     use url::Url;
     #[tokio::test]
+    async fn alist_binding_is_separate_from_public_search() {
+        let net = Net::new(Some("127.0.0.1".into()));
+        net.inner.startup.send_replace(Startup::Ready);
+        net.alist_client(true).await.unwrap();
+        net.alist_client(false).await.unwrap();
+        let url = Url::parse("https://example.invalid/search").unwrap();
+        net.source_client(&url, false).await.unwrap();
+        let pools = net.inner.clients.lock();
+        for redirects in [RedirectMode::Disabled, RedirectMode::Follow] {
+            assert!(pools.contains_key(&(
+                ClientKey::Bound("127.0.0.1".into()),
+                redirects,
+                Protocols::Http1
+            )));
+        }
+        assert!(pools.contains_key(&(
+            ClientKey::PublicPlain,
+            RedirectMode::Follow,
+            Protocols::Negotiated
+        )));
+    }
+
+    #[tokio::test]
     async fn separate_only_distinct_transport_and_redirect_policies() {
-        let net = Net::new();
+        let net = Net::new(None);
         net.inner.startup.send_replace(Startup::Ready);
         let url = Url::parse("https://example.invalid/search").unwrap();
         for _ in 0..2 {
-            for route in [Route::Direct, Route::Proxy] {
-                for backup in [false, true] {
-                    net.source_client(&url, "test", Some(route), backup)
-                        .await
-                        .unwrap();
-                }
+            for backup in [false, true] {
+                net.source_client(&url, backup).await.unwrap();
             }
             net.bitsearch_client(&url, true).await.unwrap();
             net.bitsearch_client(&url, false).await.unwrap();
         }
         assert_eq!(net.inner.clients.lock().len(), 4);
-        net.source_client(&url, "AList", None, false).await.unwrap();
+        net.alist_client(false).await.unwrap();
         assert!(net.inner.clients.lock().contains_key(&(
             ClientKey::Plain,
             RedirectMode::Follow,
