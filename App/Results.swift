@@ -182,7 +182,7 @@ private struct ReleaseRow: View {
                 VStack(alignment:.leading,spacing:4) {
                     Text(verbatim:release.inlineSize)
                         .font(.callout.bold().monospacedDigit())
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(Color.primary)
                     Text(verbatim:release.wrappingName)
                         .font(.subheadline)
                         .foregroundStyle(Color.primary.opacity(0.78))
@@ -191,7 +191,7 @@ private struct ReleaseRow: View {
                     if !release.uncertainty.isEmpty {
                         Text(release.uncertainty)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color(uiColor:.secondaryLabel))
                     }
                     if saved && typeSize.isAccessibilitySize {
                         savedBadge.padding(.top,2)
@@ -205,14 +205,15 @@ private struct ReleaseRow: View {
                     }
                     Image(systemName:"chevron.right")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(Color(uiColor:.tertiaryLabel))
                 }
                 .fixedSize()
                 .animation(reduced ? nil : Motion.success,value:saved)
             }
-            .foregroundStyle(.primary)
+            .foregroundStyle(Color.primary)
             .contentShape(Rectangle())
         }
+        .tint(.primary)
         .accessibilityLabel(accessibilityText)
         .accessibilityHint("Opens save options")
         .listRowInsets(EdgeInsets(top:14,leading:16,bottom:14,trailing:16))
@@ -777,6 +778,7 @@ struct SaveRelease: View {
     let onSaved: (Provider,String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @AppStorage("saveCloudProvider") private var selectedProvider = Provider.yun
     @State private var link = ""
     @State private var message = ""
     @State private var busy = false
@@ -818,7 +820,6 @@ struct SaveRelease: View {
                     }
                 }
                 .frame(maxWidth:400)
-                .frame(maxHeight:proxy.size.height * 0.78)
                 .background(SheetSurface.background,in:RoundedRectangle(cornerRadius:28,style:.continuous))
                 .overlay {
                     RoundedRectangle(cornerRadius:28,style:.continuous)
@@ -827,6 +828,9 @@ struct SaveRelease: View {
                 }
                 .shadow(color:.black.opacity(0.32),radius:28,y:12)
                 .padding(.horizontal,20)
+                // Constrain the maximum height outside the card surface so short
+                // popups shrink-wrap tightly instead of stretching with empty margins.
+                .frame(maxHeight:proxy.size.height * 0.78)
                 .transition(reduceMotion ? .opacity : .scale(scale:0.94).combined(with:.opacity))
             }
             .frame(width:proxy.size.width,height:proxy.size.height)
@@ -871,6 +875,7 @@ struct SaveRelease: View {
                 .foregroundStyle(Color.primary.opacity(0.84))
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth:.infinity,alignment:.leading)
+                .fixedSize(horizontal:false,vertical:true)
                 .textSelection(.enabled)
                 .padding(14)
                 .background(SheetSurface.row,in:RoundedRectangle(cornerRadius:16,style:.continuous))
@@ -888,42 +893,47 @@ struct SaveRelease: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
                     .frame(maxWidth:.infinity,alignment:.leading)
+                    .fixedSize(horizontal:false,vertical:true)
                     .padding(12)
                     .background(Color.red.opacity(0.12),in:RoundedRectangle(cornerRadius:14,style:.continuous))
             }
 
             if !link.isEmpty {
                 if link.lowercased().hasPrefix("magnet:?") {
+                    let working = destination != nil && busy
+                    let done = saved
                     VStack(spacing:10) {
-                        ForEach(Provider.allCases) { p in
-                            let active = destination == p
-                            let done = active && saved
-                            let working = active && busy
-                            Button { Task { await save(p) } } label: {
-                                HStack(spacing:8) {
-                                    if working {
-                                        ProgressView().tint(.white)
-                                    } else {
-                                        Image(systemName:done ? "checkmark.circle.fill" : "icloud.and.arrow.down")
-                                            .contentTransition(.symbolEffect(.replace))
-                                    }
-                                    Text(done
-                                        ? (duplicate ? "Already in \(p.name)" : "Sent to \(p.name)")
-                                        : (working ? "Saving to \(p.name)…" : "Save to \(p.name)"))
-                                        .lineLimit(1).minimumScaleFactor(0.85)
-                                }
-                                .font(.headline)
-                                .foregroundStyle(.white)
-                                .frame(maxWidth:.infinity,minHeight:50)
-                                .background(done ? Color.green : Color.blue,in:Capsule())
-                                .contentShape(Capsule())
+                        Picker("Cloud",selection:$selectedProvider) {
+                            ForEach(Provider.allCases) { p in
+                                Text(p.name).tag(p)
                             }
-                            .buttonStyle(.plain)
-                            .glassEffect(.regular.interactive(),in:.capsule)
-                            .opacity((busy || saved) && !active ? 0.45 : 1)
-                            .disabled(busy || saved)
-                            .animation(reduceMotion ? nil : Motion.success,value:done)
                         }
+                        .pickerStyle(.segmented)
+                        .disabled(busy || saved)
+
+                        Button { Task { await save(selectedProvider) } } label: {
+                            HStack(spacing:8) {
+                                if working {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Image(systemName:done ? "checkmark.circle.fill" : "icloud.and.arrow.down")
+                                        .contentTransition(.symbolEffect(.replace))
+                                }
+                                Text(done
+                                    ? (duplicate ? "Already in \((destination ?? selectedProvider).name)" : "Sent to \((destination ?? selectedProvider).name)")
+                                    : (working ? "Saving…" : "Save to Cloud"))
+                                    .lineLimit(1).minimumScaleFactor(0.85)
+                            }
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .frame(maxWidth:.infinity,minHeight:50)
+                            .background(done ? Color.green : Color.accentColor,in:Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(),in:.capsule)
+                        .disabled(busy || saved)
+                        .animation(reduceMotion ? nil : Motion.success,value:done)
                     }
                 }
 
@@ -935,10 +945,10 @@ struct SaveRelease: View {
                         HStack(spacing:10) {
                             Image(systemName:copied ? "checkmark" : "doc.on.doc")
                                 .frame(width:22)
-                                .foregroundStyle(copied ? Color.green : Color.accentColor)
+                                .foregroundStyle(copied ? Color.green : Color.primary)
                                 .contentTransition(.symbolEffect(.replace))
                             Text(copied ? "Link Copied" : "Copy Link")
-                                .foregroundStyle(copied ? Color.green : Color.accentColor)
+                                .foregroundStyle(copied ? Color.green : Color.primary)
                             Spacer()
                         }
                         .font(.body)
@@ -959,7 +969,7 @@ struct SaveRelease: View {
                             Spacer()
                         }
                         .font(.body)
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(Color.primary)
                         .padding(.horizontal,16)
                         .frame(minHeight:48)
                         .contentShape(Rectangle())

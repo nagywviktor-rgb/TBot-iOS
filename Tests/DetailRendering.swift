@@ -83,6 +83,12 @@ import SwiftUI
         precondition(brightness(covered,190) < 10 && brightness(covered,210) > 245)
         precondition(brightness(frame(progress,dismissal,glass:nil,bar:nil,from:low),210) < 10)
     }
+    let blackout = frame(0.30,0,glass:nil)
+    precondition(brightness(blackout,50) < 10 && brightness(blackout,160) < 10, "Opening should reach the solid canvas before revealing the page")
+    let reveal = frame(0.70,0,glass:nil)
+    let revealTop = brightness(reveal,50)
+    let revealBottom = brightness(reveal,160)
+    precondition((20...235).contains(revealTop) && abs(revealTop - revealBottom) <= 3, "Opening should fade the full page in from the canvas")
     let half = frame(1,0.5,glass:nil)
     let top = brightness(half,50)
     let bottom = brightness(half,160)

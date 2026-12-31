@@ -83,6 +83,7 @@ struct Home: View {
     @State private var matches = [Title]()
     @State private var searchPresented = false
     @State private var likedOnly = false
+    @State private var likesLoaded = false
     @State private var showingCloud = false
     @State private var homeCompact = false
     @State private var glassBottom: CGFloat?
@@ -101,8 +102,6 @@ struct Home: View {
     @State private var displayed:SuggestionRequest?
     @State private var suggestionsNotice = ""
     @State private var nearEnd = false
-    @State private var feedPosition = ScrollPosition(idType:String.self)
-    @State private var likesPosition = ScrollPosition(idType:String.self)
     @State private var spinner:SuggestionRequest?
     @Environment(\.dynamicTypeSize) private var typeSize
     private var term: String { query.trimmingCharacters(in:.whitespacesAndNewlines) }
@@ -111,7 +110,6 @@ struct Home: View {
         let current = displayed?.version == library.checks.version ? displayed?.term : nil
         return TitleSearchPhase(active:searchPresented || (editing && !showingCloud),term:term,displayedTerm:current ?? "")
     }
-    private var titles: [Title] { likedOnly ? library.likes : library.feed }
     private var automaticPage: Int? {
         guard nearEnd, !likedOnly, phase == .home, !showingCloud, detail == nil,
               !library.pageNeedsRetry else { return nil }
@@ -294,6 +292,7 @@ struct Home: View {
                         searchPresented = false
                         query = ""
                         likedOnly.toggle()
+                        if likedOnly { likesLoaded = true }
                     } label: {
                         Image(systemName:likedOnly ? "house" : "heart")
                             .contentTransition(.symbolEffect(.replace))
@@ -333,23 +332,45 @@ struct Home: View {
         case .blank, .loading, .results: return "Search"
         }
     }
+    private var gridColumns: [GridItem] {
+        [GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15,alignment:.topLeading)]
+    }
     private var grid: some View {
-        let columns = [GridItem(.adaptive(minimum:typeSize.isAccessibilitySize ? 245 : 140,maximum:245),spacing:15,alignment:.topLeading)]
-        let waiting = !likedOnly && titles.isEmpty && (!library.ready || library.loading)
+        ZStack {
+            // Keep Home and Likes in separate scroll views so switching preserves
+            // each scroll position without recreating the layout or shifting horizontally.
+            feedGrid
+                .opacity(likedOnly ? 0 : 1)
+                .allowsHitTesting(!likedOnly)
+                .accessibilityHidden(likedOnly)
+                .scrollDisabled(phase != .home || likedOnly)
+            if likedOnly || likesLoaded {
+                likesGrid
+                    .opacity(likedOnly ? 1 : 0)
+                    .allowsHitTesting(likedOnly)
+                    .accessibilityHidden(!likedOnly)
+                    .scrollDisabled(phase != .home || !likedOnly)
+            }
+        }
+        .frame(maxWidth:.infinity,maxHeight:.infinity)
+    }
+    private var feedGrid: some View {
+        let columns = gridColumns
+        let waiting = library.feed.isEmpty && (!library.ready || library.loading)
         return ScrollView {
             if waiting {
                 CatalogSkeleton(columns:columns)
             } else {
-                if !likedOnly && !library.feedWarning.isEmpty && !titles.isEmpty {
+                if !library.feedWarning.isEmpty && !library.feed.isEmpty {
                     HStack {
                         Text(library.feedWarning).foregroundStyle(.secondary)
                         Spacer()
                         Button("Retry") { Task { await library.reload() } }.disabled(library.loading)
                     }.font(.subheadline).padding(.horizontal,16)
                 }
-                posterGrid(columns:columns).scrollTargetLayout()
+                posterGrid(library.feed,columns:columns)
             }
-            if !likedOnly && !titles.isEmpty {
+            if !library.feed.isEmpty {
                 if library.loading { ProgressView().padding() }
                 else if library.pageNeedsRetry, let n = library.nextPage {
                     Button("Load More") { Task { await library.reload(page:n) } }.buttonStyle(.glass).padding()
@@ -367,25 +388,31 @@ struct Home: View {
             if page == automaticPage { await library.reload(page:page) }
         }
         .modifier(BrowseControls(compact:$homeCompact,enabled:phase == .home && !likedOnly))
-        .scrollPosition(likedOnly ? $likesPosition : $feedPosition)
-        .id(likedOnly)
         .scrollDismissesKeyboard(.immediately)
         .overlay {
-            if !waiting && titles.isEmpty {
-                if likedOnly {
-                    ContentUnavailableView("No Likes Yet",systemImage:"heart",description:Text("Press and hold a title to like it."))
-                } else {
-                    ContentUnavailableView {
-                        Label("Catalog Unavailable",systemImage:"film")
-                    } actions: { Button("Try Again") { Task { await library.reload() } } }
-                }
+            if !waiting && library.feed.isEmpty {
+                ContentUnavailableView {
+                    Label("Catalog Unavailable",systemImage:"film")
+                } actions: { Button("Try Again") { Task { await library.reload() } } }
             }
         }
-        .refreshable { if !likedOnly { await library.reload() } }
+        .refreshable { await library.reload() }
     }
-    private func posterGrid(columns:[GridItem]) -> some View {
+    private var likesGrid: some View {
+        ScrollView {
+            posterGrid(library.likes,columns:gridColumns)
+        }
+        .scrollEdgeEffectHidden(true,for:.top)
+        .scrollDismissesKeyboard(.immediately)
+        .overlay {
+            if library.likes.isEmpty {
+                ContentUnavailableView("No Likes Yet",systemImage:"heart",description:Text("Press and hold a title to like it."))
+            }
+        }
+    }
+    private func posterGrid(_ items:[Title],columns:[GridItem]) -> some View {
         LazyVGrid(columns:columns,alignment:.leading,spacing:18) {
-            ForEach(titles) { t in
+            ForEach(items) { t in
                 titleButton(t) { origin in
                     VStack(alignment:.leading,spacing:3) {
                         Art(title:t,origin:origin,radius:16)

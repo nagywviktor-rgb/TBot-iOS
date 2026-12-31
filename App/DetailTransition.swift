@@ -45,17 +45,20 @@ struct PosterZoom: ViewModifier, Animatable {
     var dismissal: CGFloat = 0
     var glassBottom: CGFloat? = nil
     var glassTop: CGFloat? = nil
+    var canvas: Color = .black
     var animatableData: AnimatablePair<CGFloat,CGFloat> {
         get { AnimatablePair(progress,dismissal) }
         set { progress = newValue.first; dismissal = newValue.second }
     }
 
-    static let openingDuration = 0.42
+    static let openingDuration = 0.54
     static let artworkFade = Animation.easeInOut(duration:0.33)
+    private static let zoomCurve = UnitCurve.bezier(startControlPoint:UnitPoint(x:0.18,y:0.96),
+                                                    endControlPoint:UnitPoint(x:0.28,y:1.0))
 
     static func animation(opening:Bool) -> Animation {
         opening ? .linear(duration:openingDuration)
-                : .timingCurve(0.26,0.28,0.155,1,duration:0.36)
+                : .timingCurve(0.20,0.88,0.24,1.0,duration:0.30)
     }
 
     private func ramp(_ value:CGFloat,_ start:CGFloat,_ end:CGFloat) -> CGFloat {
@@ -63,11 +66,15 @@ struct PosterZoom: ViewModifier, Animatable {
         return x * x * (3 - 2 * x)
     }
 
-    // Both the crop and the crossfade follow the same critically damped zoom.
+    // Opening launches immediately from the poster tile and settles into place
+    // before the detail page fades in from the solid canvas.
+    private var openPosition: CGFloat {
+        let u = min(1,max(0,Double(progress / 0.58)))
+        return CGFloat(Self.zoomCurve.value(at:u))
+    }
+
     private var position: CGFloat {
-        let k: CGFloat = 7.35
-        let t = k * progress
-        return (1 - (1 + t) * exp(-t)) / (1 - (1 + k) * exp(-k)) * (1 - dismissal)
+        openPosition * (1 - dismissal)
     }
 
     func body(content:Content) -> some View {
@@ -79,7 +86,7 @@ struct PosterZoom: ViewModifier, Animatable {
             let p = position
             let initial = max(source.width / destination.width,source.height / destination.height)
             let scale = initial + (1 - initial) * p
-            let crop = ramp(p,0.02,0.67)
+            let crop = ramp(p,0.0,0.72)
             let width = source.width / initial
             let height = source.height / initial
             let visible = CGSize(width:width + (destination.width - width) * crop,
@@ -87,13 +94,26 @@ struct PosterZoom: ViewModifier, Animatable {
             let radius = (origin.radius + (34 - origin.radius) * p) / scale
             let outline = CardOutline(size:visible,radius:radius)
             let dy = (source.midY - destination.midY) * (1 - p)
-            let blend = UnitCurve.easeInOut.value(at:Double(p))
+            // On open, fade the poster out to the solid canvas first, then fade the
+            // details page in. On close, crossfade directly back into the poster.
+            let openPoster = 1 - ramp(progress,0.03,0.24)
+            let closePoster = 1 - CGFloat(UnitCurve.easeInOut.value(at:Double(p)))
+            let posterOpacity = dismissal > 0 ? max(openPoster,closePoster) : openPoster
+            let openReveal = CGFloat(UnitCurve.easeOut.value(at:Double(min(1,max(0,(progress - 0.40) / 0.60)))))
+            let veil = (1 - openReveal) * (1 - dismissal)
             content
-                .opacity(origin.image == nil ? blend : 1)
+                .opacity(origin.image == nil ? (dismissal > 0 ? p : 1) : 1)
                 .overlay {
-                    if let image = origin.image, blend < 1 {
+                    if veil > 0 {
+                        canvas.opacity(veil)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .overlay {
+                    if let image = origin.image, posterOpacity > 0 {
                         poster(image,size:CGSize(width:width,height:height),visible:visible)
-                            .opacity(1 - blend)
+                            .opacity(posterOpacity)
                     }
                 }
                 .overlay(alignment:.top) {
@@ -148,7 +168,7 @@ struct PosterZoom: ViewModifier, Animatable {
             .frame(width:destination.width,height:destination.height)
             // Cover the exposed area below the lifted image so the header,
             // metadata and controls appear together through one opacity.
-            .background(Color.black)
+            .background(canvas)
             .compositingGroup()
             .allowsHitTesting(false)
             .accessibilityHidden(true)

@@ -66,7 +66,8 @@ struct Detail: View {
                     .background(Color(uiColor:.systemBackground))
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
                                          reduceMotion:reduceMotion,progress:progress,dismissal:dismissal,
-                                         glassBottom:glassBottom,glassTop:glassTop))
+                                         glassBottom:glassBottom,glassTop:glassTop,
+                                         canvas:Color(uiColor:.systemBackground)))
                     .modifier(DetailDragLayer(drag:$drag,width:card.width,background:false))
                     .offset(x:left,y:top)
             }
