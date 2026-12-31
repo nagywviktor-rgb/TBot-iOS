@@ -44,6 +44,7 @@ struct PosterZoom: ViewModifier, Animatable {
     var progress: CGFloat
     var dismissal: CGFloat = 0
     var glassBottom: CGFloat? = nil
+    var glassTop: CGFloat? = nil
     var animatableData: AnimatablePair<CGFloat,CGFloat> {
         get { AnimatablePair(progress,dismissal) }
         set { progress = newValue.first; dismissal = newValue.second }
@@ -100,6 +101,19 @@ struct PosterZoom: ViewModifier, Animatable {
                     // the moving copy above that edge, inside the card's group.
                     if let glassBottom, p < 0.9 {
                         let edge = (glassBottom - destination.midY - dy) / scale + destination.height / 2
+                        Color.black
+                            .frame(height:min(destination.height,max(0,edge)))
+                            .opacity(1 - ramp(p,0.15,0.9))
+                            .blendMode(.destinationOut)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .overlay(alignment:.bottom) {
+                    // The real cell also stays behind the lower search bar. Fade only
+                    // the part of the moving copy below that edge, inside the card's group.
+                    if let glassTop, p < 0.9 {
+                        let edge = destination.height / 2 - (glassTop - destination.midY - dy) / scale
                         Color.black
                             .frame(height:min(destination.height,max(0,edge)))
                             .opacity(1 - ramp(p,0.15,0.9))

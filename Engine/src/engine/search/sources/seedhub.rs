@@ -953,6 +953,21 @@ fn resolution_cooldown(limiter: &Mutex<Limiter>, err: &CrawlError) {
     state.cooldown_until = state.cooldown_until.max(now_ms().saturating_add(wait));
 }
 
+fn captured_link(payload: &str) -> CrawlResult<Option<String>> {
+    let trimmed = payload.trim();
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"magnet:?"))
+    {
+        return Ok(Some(unescape_magnet(trimmed)));
+    }
+    if let Some(err) = resolution_page_error(trimmed) {
+        return Err(err);
+    }
+    Ok(link_from_link_start(trimmed).or_else(|| link_from_scripts(trimmed)))
+}
+
 pub async fn resolve_magnet(engine: &Shared, link_url: &str) -> CrawlResult<String> {
     if !verified_session() && waf::is_waf_cooldown(SOURCE, &|_| {}) {
         return Err(CrawlError::new(
@@ -962,8 +977,8 @@ pub async fn resolve_magnet(engine: &Shared, link_url: &str) -> CrawlResult<Stri
     }
     let capture: CaptureLink = Arc::new(|url| {
         async move {
-            let link = render_page(&url, 12_000, "link").await?;
-            Ok(link.starts_with("magnet:?").then_some(link))
+            let payload = render_page(&url, 12_000, "link").await?;
+            captured_link(&payload)
         }
         .boxed()
     });
@@ -1104,6 +1119,22 @@ async fn resolve_with(
 fn seedhub_rejects_unknown_pages() {
     assert!(validated_listing("<title>Internal error</title>").is_err());
     assert!(validated_listing("<p>暂无搜索结果</p>").unwrap().is_empty());
+}
+
+#[test]
+fn seedhub_captured_link_extracts_script_and_base64_links() {
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(captured_link(magnet).unwrap().as_deref(), Some(magnet));
+    let html = format!(r#"<html><body><script>var u = "{magnet}&amp;dn=Test";</script></body></html>"#);
+    assert_eq!(
+        captured_link(&html).unwrap().as_deref(),
+        Some("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Test")
+    );
+    let b64 = "bWFnbmV0Oj94dD11cm46YnRpaDowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3";
+    let encoded_html = format!(r#"<html><body><script>location.href = atob("{b64}");</script></body></html>"#);
+    assert_eq!(captured_link(&encoded_html).unwrap().as_deref(), Some(magnet));
+    assert!(captured_link("<title>Just a moment...</title>").is_err());
+    assert_eq!(captured_link("<html><body>Empty</body></html>").unwrap(), None);
 }
 #[test]
 fn seedhub_listing_and_detail_markup() {

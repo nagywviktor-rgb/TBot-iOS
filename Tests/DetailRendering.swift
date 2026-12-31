@@ -55,10 +55,12 @@ import SwiftUI
     let poster = ImageRenderer(content:Color.black.frame(width:60,height:90)).cgImage!
     origin.image = Image(decorative:poster,scale:1)
 
-    @MainActor func frame(_ progress:CGFloat, _ dismissal:CGFloat, glass:CGFloat?) -> CGImage {
+    @MainActor func frame(_ progress:CGFloat, _ dismissal:CGFloat, glass:CGFloat?, bar:CGFloat? = nil,
+                          from rect:CGRect? = nil) -> CGImage {
         let card = Color.white.frame(width:120,height:240)
-            .modifier(PosterZoom(origin:origin,source:source,destination:destination,
-                                 reduceMotion:false,progress:progress,dismissal:dismissal,glassBottom:glass))
+            .modifier(PosterZoom(origin:origin,source:rect ?? source,destination:destination,
+                                 reduceMotion:false,progress:progress,dismissal:dismissal,
+                                 glassBottom:glass,glassTop:bar))
             .background(Color.white)
         return ImageRenderer(content:card).cgImage!
     }
@@ -75,9 +77,16 @@ import SwiftUI
         precondition(brightness(covered,50) > 245 && brightness(covered,70) < 10)
         precondition(brightness(frame(progress,dismissal,glass:nil),50) < 10)
     }
+    let low = CGRect(x:12,y:140,width:60,height:90)
+    for (progress,dismissal) in [(CGFloat(0),CGFloat(0)),(1,1)] {
+        let covered = frame(progress,dismissal,glass:nil,bar:200,from:low)
+        precondition(brightness(covered,190) < 10 && brightness(covered,210) > 245)
+        precondition(brightness(frame(progress,dismissal,glass:nil,bar:nil,from:low),210) < 10)
+    }
     let half = frame(1,0.5,glass:nil)
     let top = brightness(half,50)
     let bottom = brightness(half,160)
     precondition((20...235).contains(top) && abs(top - bottom) <= 3, "The full page must fade together")
     precondition(brightness(frame(1,0,glass:60),50) > 245)
+    precondition(brightness(frame(1,0,glass:nil,bar:200,from:low),210) > 245)
 }

@@ -518,7 +518,7 @@ struct SeedVerificationView: UIViewRepresentable {
         let slowListing = mode == "torrentela" || mode == "page"
         // Rust owns the active page and source deadlines.
         var request = URLRequest(url:url,timeoutInterval:slowListing ? 18 : (seedSearch ? 14 : 10))
-        if seedSearch || mode == "torrentela" || mode == "lime" {
+        if seedSearch || mode == "link" || mode == "torrentela" || mode == "lime" {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
         view.load(request)
@@ -557,7 +557,7 @@ struct SeedVerificationView: UIViewRepresentable {
     }
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let url = action.request.url
-        if mode == "link", let url, url.scheme == "magnet" {
+        if mode == "link", let url, url.scheme?.lowercased() == "magnet" {
             decisionHandler(.cancel)
             finish(url.absoluteString)
             return
@@ -610,7 +610,17 @@ struct SeedVerificationView: UIViewRepresentable {
     // Inspect the rendered text, so hidden templates cannot satisfy this check.
     private var evidence:String {
         switch mode {
-        case "link": return #"return document.querySelector('a[href^="magnet:?"]')?.href || '';"#
+        case "link": return #"""
+            const a = document.querySelector('a[href^="magnet:?" i]');
+            if (a && a.href) return a.href;
+            for (const el of document.querySelectorAll('input,textarea,[data-clipboard-text],[data-url],[data-href]')) {
+                const v = el.value || el.getAttribute('data-clipboard-text') || el.getAttribute('data-url') || el.getAttribute('data-href') || '';
+                const m = v.match(/magnet:\?[^\s"'<>]+/i);
+                if (m) return m[0];
+            }
+            const inline = document.body.innerText.match(/magnet:\?xt=urn:btih:[^\s"'<>]+/i);
+            return inline ? inline[0] : '';
+            """#
         case "lime": return #"""
             return empty() || Array.from(document.querySelectorAll('table.table2 tr')).some(row =>
                 row.querySelector('a[href*="-torrent-"]') &&
@@ -661,7 +671,7 @@ struct SeedVerificationView: UIViewRepresentable {
             guard let self else { return }
             var inspected = false
             var settled:ContinuousClock.Instant?
-            let grace:Duration = mode == "link" ? .milliseconds(1250) : .seconds(3)
+            let grace:Duration = mode == "link" ? .seconds(4) : .seconds(3)
             var delay = 60
             while !Task.isCancelled, !done, documentID == current, tbot_web_active(id) {
                 if mode == "tabs" && !inspected && !view.isLoading {
@@ -681,12 +691,11 @@ struct SeedVerificationView: UIViewRepresentable {
                     // A failed JS evaluation is not evidence of a missing link.
                     let now = ContinuousClock.now
                     if let settled, now - settled >= grace {
-                        if mode == "tabs",
+                        if (mode == "tabs" || mode == "link"),
                            let page = try? await view.evaluateJavaScript("document.documentElement.outerHTML") as? String,
                            !page.isEmpty {
                             guard !Task.isCancelled, current == documentID, !done, tbot_web_active(id) else { return }
-                            // Rust can preserve valid rows on an incomplete page and
-                            // keep the page eligible for retry.
+                            // Rust can extract script/base64 links or preserve valid rows on an incomplete page.
                             finish(page)
                         } else if !Task.isCancelled, current == documentID {
                             finish("",failure:mode == "link" ? -20003 : -20002)

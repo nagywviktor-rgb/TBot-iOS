@@ -426,6 +426,12 @@ struct CloudReceipts {
     }
 }
 
+// A source button and its explanation have distinct, stable List identities.
+struct SourceStatusRow: Hashable {
+    let source: String
+    let isDetail: Bool
+}
+
 struct SourceSnapshot {
     var groups = ReleaseGroups()
     var updated = Date()
@@ -450,6 +456,18 @@ struct SourceSnapshot {
     }
 
     var hasResponse:Bool { status.values.contains { $0.state == .complete || $0.state == .empty } }
+
+    func statusRows(for sources:[String], expandedSources:Set<String>) -> [SourceStatusRow] {
+        guard expanded else { return [] }
+        var rows = [SourceStatusRow]()
+        for source in sources {
+            rows.append(SourceStatusRow(source:source,isDetail:false))
+            if expandedSources.contains(source) {
+                rows.append(SourceStatusRow(source:source,isDetail:true))
+            }
+        }
+        return rows
+    }
 
     func finishedSources(in sources:[String]) -> Set<String> {
         Set(sources.filter { status[$0]?.finished == true })

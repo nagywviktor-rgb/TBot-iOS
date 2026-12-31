@@ -160,47 +160,62 @@ private struct ReleaseRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.accessibilityReduceMotion) private var reduced
 
+    private var savedBadge: some View {
+        HStack(spacing:3) {
+            Image(systemName:"checkmark")
+            Text("Saved")
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(.green)
+        .fixedSize()
+    }
+
+    private var accessibilityText: String {
+        [release.formattedSize, release.name, release.uncertainty, saved ? "Saved" : ""]
+            .filter { !$0.isEmpty }
+            .joined(separator:", ")
+    }
+
     var body: some View {
-        let size = Text(verbatim:release.inlineSize).font(.callout.bold().monospacedDigit())
-        // Keep the divider inline so wrapped filenames can use the full row width.
-        let divider = Text(verbatim:"\u{00a0}│\u{00a0}")
-            .font(.callout.weight(.light)).foregroundColor(.secondary.opacity(0.65))
-        let name = Text(verbatim:release.wrappingName).font(.callout).foregroundColor(.primary.opacity(0.84))
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment:.leading,spacing:8))
-            : AnyLayout(HStackLayout(alignment:.center,spacing:12))
-        layout {
-            VStack(alignment:.leading,spacing:4) {
-                Text("\(size)\(divider)\(name)")
-                    .lineSpacing(2)
-                    .fixedSize(horizontal:false,vertical:true)
-                    .accessibilityLabel(Text(verbatim:release.formattedSize + ", " + release.name))
-                if !release.uncertainty.isEmpty {
-                    Text(release.uncertainty).font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(maxWidth:.infinity,alignment:.leading)
-            Button(action:open) {
-                Group {
-                    if saved {
-                        HStack(spacing:3) {
-                            Image(systemName:"checkmark")
-                            Text("Saved")
-                        }.font(.footnote.weight(.semibold)).foregroundStyle(.green)
-                    } else {
-                        Text("Save").font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(minWidth:65,minHeight:34)
-                            .glassEffect(.clear.interactive(),in:.capsule)
+        Button(action:open) {
+            HStack(alignment:.center,spacing:12) {
+                VStack(alignment:.leading,spacing:4) {
+                    Text(verbatim:release.inlineSize)
+                        .font(.callout.bold().monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Text(verbatim:release.wrappingName)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.primary.opacity(0.78))
+                        .lineSpacing(2)
+                        .fixedSize(horizontal:false,vertical:true)
+                    if !release.uncertainty.isEmpty {
+                        Text(release.uncertainty)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if saved && typeSize.isAccessibilitySize {
+                        savedBadge.padding(.top,2)
                     }
                 }
-                .frame(minWidth:65,minHeight:44)
-                .contentShape(Rectangle())
+                .frame(maxWidth:.infinity,alignment:.leading)
+
+                HStack(spacing:7) {
+                    if saved && !typeSize.isAccessibilitySize {
+                        savedBadge
+                    }
+                    Image(systemName:"chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .fixedSize()
+                .animation(reduced ? nil : Motion.success,value:saved)
             }
-            .buttonStyle(.plain).fixedSize()
-            .animation(reduced ? nil : Motion.success,value:saved)
-            .accessibilityLabel(saved ? "Saved, view options for \(release.name)" : "Save \(release.name)")
+            .foregroundStyle(.primary)
+            .contentShape(Rectangle())
         }
-        .listRowInsets(EdgeInsets(top:15,leading:16,bottom:15,trailing:16))
+        .accessibilityLabel(accessibilityText)
+        .accessibilityHint("Opens save options")
+        .listRowInsets(EdgeInsets(top:14,leading:16,bottom:14,trailing:16))
         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
         .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
         .listRowSeparatorTint(Color(uiColor:.separator))
@@ -312,7 +327,7 @@ struct Results: View {
     @State private var searchID:String?
     @State private var snapshot:SourceSnapshot
     @State private var showCompletion = false
-    @State private var expandedSource: String?
+    @State private var expandedSources = Set<String>()
     @State private var awayFromTop = false
     @State private var reading: ReleaseGroups?
     @State private var paging: ReleaseBucket?
@@ -375,7 +390,7 @@ struct Results: View {
                 ToolbarItem(placement:.topBarTrailing) {
                     Button("Search Again") {
                         retrySource = nil
-                        expandedSource = nil
+                        expandedSources.removeAll()
                         resumeUpdates()
                         paging = nil
                         pageError = ""
@@ -383,12 +398,6 @@ struct Results: View {
                         showCompletion = false
                         searchID = UUID().uuidString
                     }.disabled(running)
-                }
-            }
-            .tbotSheet(item:$selected) { release in
-                SaveRelease(release:release,title:title) { provider,session in
-                    guard !release.sources.contains("AList") || key.privateVersion == library.privateVersion else { return }
-                    library.receipts.record(release,for:key,provider:provider,session:session)
                 }
             }
             .tbotSheet(item:$recovery,onDismiss:resumeRetry) { item in
@@ -446,15 +455,37 @@ struct Results: View {
                     library.storeSearch(snapshot,for:key)
                 }
             }
-        }.presentationDetents([.large]).presentationDragIndicator(.visible)
+        }
+        .allowsHitTesting(selected == nil)
+        .accessibilityHidden(selected != nil)
+        .overlay {
+            if let release = selected {
+                SaveRelease(release:release,title:title,close:{ selected = nil }) { provider,session in
+                    guard !release.sources.contains("AList") || key.privateVersion == library.privateVersion else { return }
+                    library.receipts.record(release,for:key,provider:provider,session:session)
+                }
+                .id(release.id)
+                .zIndex(1)
+            }
+        }
+        .animation(reduceMotion ? nil : Motion.disclosure,value:selected?.id)
+        .interactiveDismissDisabled(selected != nil)
+        .presentationDetents([.large]).presentationDragIndicator(.visible)
     }
 
+    private func changeDisclosure(_ change: () -> Void) {
+        var transaction = Transaction(animation:reduceMotion ? nil : Motion.disclosure)
+        transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+        withTransaction(transaction,change)
+    }
+
+    // Keep the tapped controls in stable list rows. Only insert/remove rows below them.
     private var sourceCard: some View {
-        VStack(spacing:0) {
+        Section {
             Button {
-                withAnimation(reduceMotion ? nil : Motion.disclosure) {
+                changeDisclosure {
                     snapshot.expanded.toggle()
-                    expandedSource = nil
+                    expandedSources.removeAll()
                 }
             } label: {
                 SourceStatusHeader(sources:key.sources,snapshot:snapshot,phase:phase,
@@ -464,29 +495,29 @@ struct Results: View {
             }
             .buttonStyle(SourceStatusButtonStyle())
             .disabled(phase != .status)
+            .id("sourceStatus")
 
             if limeFallback && retrySource == SourceSite.lime.rawValue && running {
                 Text("Couldn’t read the open page. Retrying LimeTorrents over the network…")
                     .font(.footnote).foregroundStyle(.secondary).padding(.bottom,10)
             }
-            if snapshot.expanded {
-                ForEach(key.sources,id:\.self) { source in
-                    Divider()
-                    sourceRow(source)
-                }
+            ForEach(snapshot.statusRows(for:key.sources,expandedSources:expandedSources),id:\.self) { row in
+                sourceRow(row)
             }
         }
     }
 
-    private func sourceRow(_ source:String) -> some View {
+    @ViewBuilder private func sourceRow(_ row:SourceStatusRow) -> some View {
+        let source = row.source
         let report = snapshot.status[source]
         let retrying = running && retrySource == source && report?.finished != true
         let state = report.flatMap { $0.finished ? $0.state : nil } ?? (retrying ? .retrying : .stopped)
-        let expanded = expandedSource == source
-        return VStack(alignment:.leading,spacing:0) {
+        if !row.isDetail {
+            let expanded = expandedSources.contains(source)
             Button {
-                withAnimation(reduceMotion ? nil : Motion.disclosure) {
-                    expandedSource = expanded ? nil : source
+                changeDisclosure {
+                    if expanded { expandedSources.remove(source) }
+                    else { expandedSources.insert(source) }
                 }
             } label: {
                 HStack(spacing:9) {
@@ -508,31 +539,31 @@ struct Results: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(source), \(state.rawValue)")
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            if expanded {
-                VStack(alignment:.leading,spacing:5) {
-                    if retrying {
-                        Text("Checking this source again…")
-                    } else if report?.storageFailure != true, source == SourceSite.seed.rawValue,
-                              [.failed,.partial,.timedOut].contains(state), let reason = browser.seedIssue {
-                        Text(reason)
-                    } else if let detail = report?.detail, !detail.isEmpty {
-                        Text(detail)
-                    } else if state == .complete {
-                        Text("Search completed for \(title.name).")
-                    } else if state == .empty {
-                        Text("No matches for \(title.name).")
-                    } else {
-                        Text("This source didn’t finish.")
-                    }
-                    if !retrying && report?.storageFailure != true { SessionHint(source:source) }
-                    if !running && [.failed,.partial,.timedOut,.skipped,.stopped,.limited].contains(state) {
-                        recoveryButtons(source)
-                    }
+            .listRowSeparator(expanded ? .hidden : .automatic,edges:.bottom)
+        } else {
+            VStack(alignment:.leading,spacing:5) {
+                if retrying {
+                    Text("Checking this source again…")
+                } else if report?.storageFailure != true, source == SourceSite.seed.rawValue,
+                          [.failed,.partial,.timedOut].contains(state), let reason = browser.seedIssue {
+                    Text(reason)
+                } else if let detail = report?.detail, !detail.isEmpty {
+                    Text(detail)
+                } else if state == .complete {
+                    Text("Search completed for \(title.name).")
+                } else if state == .empty {
+                    Text("No matches for \(title.name).")
+                } else {
+                    Text("This source didn’t finish.")
                 }
-                .font(.footnote).foregroundStyle(.secondary)
-                .padding(.leading,29).padding(.bottom,12)
-                .transition(.opacity)
+                if !retrying && report?.storageFailure != true { SessionHint(source:source) }
+                if !running && [.failed,.partial,.timedOut,.skipped,.stopped,.limited].contains(state) {
+                    recoveryButtons(source)
+                }
             }
+            .font(.footnote).foregroundStyle(.secondary)
+            .padding(.leading,29).padding(.bottom,12)
+            .listRowSeparator(.hidden,edges:.top)
         }
     }
 
@@ -541,7 +572,6 @@ struct Results: View {
             if !key.sources.isEmpty {
                 sourceCard
                     .listRowInsets(EdgeInsets(top:0,leading:16,bottom:0,trailing:16))
-                    .id("sourceStatus")
             }
             if !snapshot.error.isEmpty { Text(snapshot.error).foregroundStyle(.secondary) }
             if !pageError.isEmpty { Text(pageError).foregroundStyle(.secondary) }
@@ -743,75 +773,203 @@ struct SaveRelease: View {
     @Environment(Library.self) private var library
     let release: Release
     let title: Title
+    let close: () -> Void
     let onSaved: (Provider,String) -> Void
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var link = ""
     @State private var message = ""
     @State private var busy = false
     @State private var saved = false
+    @State private var copied = false
     @State private var destination: Provider?
     @State private var operations: [String:String] = [:]
     @State private var duplicate = false
+    private var locked: Bool { destination != nil && busy }
+
     var body: some View {
-        NavigationStack {
-            List {
-                Group {
-                    Section { Text(release.name).textSelection(.enabled) }
-                    if busy && destination == nil { ProgressView("Preparing link…") }
-                    if !message.isEmpty { Text(message) }
-                    if !link.isEmpty {
-                        if link.lowercased().hasPrefix("magnet:?") {
-                            Section("Save to Cloud") {
-                                ForEach(Provider.allCases) { p in
-                                    if destination == p && saved {
-                                        Label(duplicate ? "Already in \(p.name)" : "Sent to \(p.name)",systemImage:"checkmark.circle.fill")
-                                            .foregroundStyle(.green).fontWeight(.semibold)
-                                            .transition(.opacity)
-                                    } else {
-                                        Button { Task { await save(p) } } label: {
-                                            HStack {
-                                                Label(p.name,systemImage:"icloud.and.arrow.down")
-                                                Spacer()
-                                                if destination == p && busy { ProgressView() }
-                                            }
-                                        }.disabled(busy || saved)
-                                    }
-                                }
-                            }
+        GeometryReader { proxy in
+            ZStack {
+                Color.black.opacity(0.45)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { if !locked { close() } }
+                    .transition(.opacity)
+
+                VStack(spacing:0) {
+                    ZStack {
+                        Text("Save").font(.headline)
+                        HStack {
+                            Spacer()
+                            Button("Close",systemImage:"xmark") { close() }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.circle)
+                                .controlSize(.regular)
+                                .disabled(locked)
                         }
-                        Button("Copy Link",systemImage:"doc.on.doc") { UIPasteboard.general.string = link; message = "Link copied." }
-                        ShareLink(item:link)
                     }
-                }.listRowBackground(SheetSurface.row)
-            }.navigationTitle("Save").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Close().disabled(destination != nil && busy) }
-            .task {
-                busy = true
-                defer { busy = false }
-                do {
-                    var result = release.link
-                    if result.isEmpty || result.hasPrefix("/") || result.lowercased().hasPrefix("pending:") {
-                        let response = try await Engine.call("/api/torrents/\(release.id)/resolve-magnet",post:[:])
-                        guard !Task.isCancelled else { return }
-                        result = (response["torrent"] as? Object)?.str("magnet_link") ?? ""
+                    .padding(.horizontal,18).padding(.top,16).padding(.bottom,12)
+
+                    ViewThatFits(in:.vertical) {
+                        popupContent
+                        ScrollView { popupContent }
+                            .scrollIndicators(.hidden)
                     }
-                    guard !result.isEmpty else { throw Failure("No resolved link was returned.") }
-                    link = result
-                } catch {
-                    if !Task.isCancelled { message = error.localizedDescription }
                 }
+                .frame(maxWidth:400)
+                .frame(maxHeight:proxy.size.height * 0.78)
+                .background(SheetSurface.background,in:RoundedRectangle(cornerRadius:28,style:.continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius:28,style:.continuous)
+                        .strokeBorder(Color.primary.opacity(0.08),lineWidth:1)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color:.black.opacity(0.32),radius:28,y:12)
+                .padding(.horizontal,20)
+                .transition(reduceMotion ? .opacity : .scale(scale:0.94).combined(with:.opacity))
             }
-        }.presentationDetents([.medium,.large])
-        .interactiveDismissDisabled(destination != nil && busy)
+            .frame(width:proxy.size.width,height:proxy.size.height)
+        }
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { if !locked { close() } }
+        .task {
+            busy = true
+            defer { busy = false }
+            do {
+                var result = release.link
+                if result.isEmpty || result.hasPrefix("/") || result.lowercased().hasPrefix("pending:") {
+                    let response = try await Engine.call("/api/torrents/\(release.id)/resolve-magnet",post:[:])
+                    guard !Task.isCancelled else { return }
+                    result = (response["torrent"] as? Object)?.str("magnet_link") ?? ""
+                }
+                guard !result.isEmpty else { throw Failure("No resolved link was returned.") }
+                link = result
+            } catch {
+                if !Task.isCancelled { message = error.localizedDescription }
+            }
+        }
         .task(id:saved) {
             guard saved, !voiceOver else { return }
             do { try await Task.sleep(for:.milliseconds(1050)) } catch { return }
-            dismiss()
+            close()
+        }
+        .task(id:copied) {
+            guard copied else { return }
+            do { try await Task.sleep(for:.milliseconds(1600)) } catch { return }
+            copied = false
         }
         .sensoryFeedback(.success,trigger:saved)
-        .sensoryFeedback(.error,trigger:message) { _,text in !text.isEmpty && !saved && text != "Link copied." }
+        .sensoryFeedback(.selection,trigger:copied) { _,active in active }
+        .sensoryFeedback(.error,trigger:message) { _,text in !text.isEmpty && !saved }
+    }
+
+    private var popupContent: some View {
+        VStack(spacing:14) {
+            Text(release.name)
+                .font(.subheadline)
+                .foregroundStyle(Color.primary.opacity(0.84))
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .textSelection(.enabled)
+                .padding(14)
+                .background(SheetSurface.row,in:RoundedRectangle(cornerRadius:16,style:.continuous))
+
+            if busy && destination == nil {
+                HStack(spacing:10) {
+                    ProgressView()
+                    Text("Preparing link…").font(.subheadline).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth:.infinity,minHeight:52)
+            }
+
+            if !message.isEmpty {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    .padding(12)
+                    .background(Color.red.opacity(0.12),in:RoundedRectangle(cornerRadius:14,style:.continuous))
+            }
+
+            if !link.isEmpty {
+                if link.lowercased().hasPrefix("magnet:?") {
+                    VStack(spacing:10) {
+                        ForEach(Provider.allCases) { p in
+                            let active = destination == p
+                            let done = active && saved
+                            let working = active && busy
+                            Button { Task { await save(p) } } label: {
+                                HStack(spacing:8) {
+                                    if working {
+                                        ProgressView().tint(.white)
+                                    } else {
+                                        Image(systemName:done ? "checkmark.circle.fill" : "icloud.and.arrow.down")
+                                            .contentTransition(.symbolEffect(.replace))
+                                    }
+                                    Text(done
+                                        ? (duplicate ? "Already in \(p.name)" : "Sent to \(p.name)")
+                                        : (working ? "Saving to \(p.name)…" : "Save to \(p.name)"))
+                                        .lineLimit(1).minimumScaleFactor(0.85)
+                                }
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                                .frame(maxWidth:.infinity,minHeight:50)
+                                .background(done ? Color.green : Color.blue,in:Capsule())
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .glassEffect(.regular.interactive(),in:.capsule)
+                            .opacity((busy || saved) && !active ? 0.45 : 1)
+                            .disabled(busy || saved)
+                            .animation(reduceMotion ? nil : Motion.success,value:done)
+                        }
+                    }
+                }
+
+                VStack(spacing:0) {
+                    Button {
+                        UIPasteboard.general.string = link
+                        copied = true
+                    } label: {
+                        HStack(spacing:10) {
+                            Image(systemName:copied ? "checkmark" : "doc.on.doc")
+                                .frame(width:22)
+                                .foregroundStyle(copied ? Color.green : Color.accentColor)
+                                .contentTransition(.symbolEffect(.replace))
+                            Text(copied ? "Link Copied" : "Copy Link")
+                                .foregroundStyle(copied ? Color.green : Color.accentColor)
+                            Spacer()
+                        }
+                        .font(.body)
+                        .padding(.horizontal,16)
+                        .frame(minHeight:48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .animation(reduceMotion ? nil : Motion.symbol,value:copied)
+
+                    Divider().padding(.leading,16)
+
+                    ShareLink(item:link) {
+                        HStack(spacing:10) {
+                            Image(systemName:"square.and.arrow.up")
+                                .frame(width:22)
+                            Text("Share…")
+                            Spacer()
+                        }
+                        .font(.body)
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal,16)
+                        .frame(minHeight:48)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .background(SheetSurface.row,in:RoundedRectangle(cornerRadius:16,style:.continuous))
+            }
+        }
+        .padding(.horizontal,18).padding(.bottom,18)
     }
     func save(_ p:Provider) async {
         guard !busy && !saved else { return }

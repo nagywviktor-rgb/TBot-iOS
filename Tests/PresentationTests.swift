@@ -151,6 +151,21 @@ struct PresentationTests {
         precondition(SourceReport(["status":"completed","found":15,"coverage":["partial":true,"reason":"BT4G shows up to 15 results per search, biggest first."]]).detail.contains("caps results"))
         var snapshot = SourceSnapshot(groups:groups)
         let progressSources = ["A","B","C"]
+        do {
+            var card = SourceSnapshot()
+            precondition(card.statusRows(for:progressSources,expandedSources:[]).isEmpty)
+            card.expanded = true
+            let buttons = card.statusRows(for:progressSources,expandedSources:[])
+            precondition(buttons == progressSources.map { SourceStatusRow(source:$0,isDetail:false) })
+            let first = card.statusRows(for:progressSources,expandedSources:["A"])
+            let both = card.statusRows(for:progressSources,expandedSources:["A","B"])
+            var expected = first
+            expected.insert(SourceStatusRow(source:"B",isDetail:true),at:3)
+            precondition(both == expected && Set(both).count == 5)
+            precondition(both.filter { !$0.isDetail } == buttons)
+            card.refresh()
+            precondition(card.statusRows(for:progressSources,expandedSources:["A","B"]).isEmpty)
+        }
         let firstWindow:Object = ["version":"one","recommended":["items":[["id":"1","source":"A"]],"next":"one.0.1","total":2],
                                   "uncertain":["items":[["id":"3","source":"B"]],"total":1]]
         var window = ReleaseGroups(window:firstWindow,query:[:])

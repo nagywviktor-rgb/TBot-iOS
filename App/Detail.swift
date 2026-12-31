@@ -22,6 +22,7 @@ struct Detail: View {
     let origin: PosterOrigin
     let safeArea: EdgeInsets
     let glassBottom: CGFloat?
+    let glassTop: CGFloat?
     let visible: Bool
     let dismiss: () -> Void
     let showSources: (Title) -> Void
@@ -65,7 +66,7 @@ struct Detail: View {
                     .background(Color(uiColor:.systemBackground))
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
                                          reduceMotion:reduceMotion,progress:progress,dismissal:dismissal,
-                                         glassBottom:glassBottom))
+                                         glassBottom:glassBottom,glassTop:glassTop))
                     .modifier(DetailDragLayer(drag:$drag,width:card.width,background:false))
                     .offset(x:left,y:top)
             }
@@ -198,6 +199,14 @@ struct Detail: View {
         .mask {
             LinearGradient(colors:[.black,.clear],startPoint:UnitPoint(x:0.5,y:0.65),
                            endPoint:UnitPoint(x:0.5,y:0.98))
+        }
+        .visualEffect { [reduceMotion] content, geometry in
+            // The bottom travels with the title. Grow upward by exactly the pull distance.
+            let pull = max(0,geometry.frame(in:.scrollView(axis:.vertical)).minY)
+            let zoom = 1 + pull / max(1,geometry.size.height)
+            return content
+                .scaleEffect(reduceMotion ? 1 : zoom,anchor:.bottom)
+                .offset(y:reduceMotion ? -pull : 0)
         }
         .accessibilityHidden(true)
     }

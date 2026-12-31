@@ -86,6 +86,7 @@ struct Home: View {
     @State private var showingCloud = false
     @State private var homeCompact = false
     @State private var glassBottom: CGFloat?
+    @State private var glassTop: CGFloat?
     @State private var detail: (title:Title,origin:PosterOrigin)?
     @AppStorage("cloudProvider") private var provider = Provider.yun
     @State private var cloud = CloudControls()
@@ -133,6 +134,7 @@ struct Home: View {
                     if let detail {
                         Detail(title:detail.title,origin:detail.origin,safeArea:proxy.safeAreaInsets,
                                glassBottom:homeCompact ? nil : glassBottom,
+                               glassTop:glassTop,
                                visible:!showingCloud && sources == nil,
                                dismiss:{ self.detail = nil },showSources:{ sources = $0 },showCloud:openCloud)
                             .id(detail.title.id)
@@ -253,6 +255,9 @@ struct Home: View {
         .frame(width:showingCloud ? width : 48,height:48)
         .clipShape(Capsule())
         .glassEffect(.regular.interactive(),in:.capsule)
+        .onGeometryChange(for:CGFloat.self) { $0.frame(in:.global).minY } action: { edge in
+            if !showingCloud { glassTop = edge }
+        }
     }
 
     private var navigation: some View {
@@ -284,18 +289,28 @@ struct Home: View {
             .toolbar(.hidden,for:.navigationBar)
             .safeAreaInset(edge:.top,spacing:0) {
                 BrowseHeader(compact:homeCompact) {
-                    Button(likedOnly ? "Home" : "Likes",systemImage:likedOnly ? "house" : "heart") {
+                    Button {
                         editing = false
                         searchPresented = false
                         query = ""
                         likedOnly.toggle()
+                    } label: {
+                        Image(systemName:likedOnly ? "house" : "heart")
+                            .contentTransition(.symbolEffect(.replace))
+                            .scaleEffect(likedOnly ? 0.86 : 1)
+                            .frame(width:20,height:20)
+                            .animation(reduceMotion ? nil : Motion.symbol,value:likedOnly)
                     }
+                    .accessibilityLabel(likedOnly ? "Home" : "Likes")
                 } heading: {
                     if phase == .home && !likedOnly {
                         TBotWordmark().fill(.primary).frame(width:65,height:20).accessibilityLabel("TBot")
                     } else { Text(screenTitle) }
                 } trailing: {
-                    Button("Settings",systemImage:"gearshape") { editing = false; settings = true }
+                    Button { editing = false; settings = true } label: {
+                        Image(systemName:"gearshape").frame(width:20,height:20)
+                    }
+                    .accessibilityLabel("Settings")
                 } onGlassEdge: { glassBottom = $0 }
             }
             .navigationDestination(isPresented:$showingCloud) {
