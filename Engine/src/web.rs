@@ -38,7 +38,7 @@ impl Drop for Job {
 
 static SESSIONS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 pub fn use_session(source: &str) {
-    if matches!(source, "SeedHub" | "LimeTorrents" | "Torrentela") {
+    if matches!(source, "SeedHub" | "LimeTorrents" | "Torrentela" | "Mini4k") {
         SESSIONS.lock().insert(source.to_owned());
     }
 }
@@ -51,6 +51,7 @@ fn check_target(url: &str, kind: &str) -> Result<(), String> {
         Some("sidhub.cc") => matches!(kind, "page" | "tabs" | "link"),
         Some("www.limetorrents.fun") => kind == "lime",
         Some("torrentela.com") => kind == "torrentela",
+        Some("mini4k.io") => kind == "mini4k",
         _ => false,
     };
     if target.scheme() != "https"
@@ -332,6 +333,8 @@ mod tests {
     fn web_jobs_are_scoped_to_their_site() {
         assert!(check_target("https://www.limetorrents.fun/search/", "lime").is_ok());
         assert!(check_target("https://torrentela.com/", "torrentela").is_ok());
+        assert!(check_target("https://mini4k.io/torrents/1", "mini4k").is_ok());
+        assert!(check_target("https://mini4k.io/torrents/1", "link").is_err());
         assert!(check_target("https://torrentela.com/", "link").is_err());
         for kind in ["page", "tabs", "link"] {
             assert!(check_target("https://sidhub.cc/", kind).is_ok());

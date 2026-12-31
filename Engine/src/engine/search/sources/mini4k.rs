@@ -12,6 +12,7 @@ use crate::engine::search::{noop_log, Log};
 use crate::engine::Shared;
 use crate::paths::write_replacing_private;
 use crate::re;
+use base64::Engine as _;
 use parking_lot::Mutex;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
@@ -329,6 +330,13 @@ pub fn looks_like_cloudflare_challenge(html: &str) -> bool {
         || re!(r"(?i)cf-browser-verification|cf-challenge-running|_cf_chl_opt\s*=").is_match(html)
 }
 
+fn is_cloudflare_error(err: &CrawlError) -> bool {
+    err.data
+        .as_deref()
+        .and_then(Value::as_str)
+        .is_some_and(looks_like_cloudflare_challenge)
+}
+
 pub fn url_host_allowed_for_cookie(url: &str) -> bool {
     url::Url::parse(url)
         .ok()
@@ -435,16 +443,22 @@ async fn fetch_with_cookie_retry(
         }
         let failure = match answer {
             Ok(res) => {
-                if session.is_some()
-                    && (response_is_login_page(&res.url, url)
-                        || looks_like_cloudflare_challenge(&res.text()))
-                {
+                if session.is_some() && looks_like_cloudflare_challenge(&res.text()) {
+                    return Err(
+                        CrawlError::new("Mini4K required a browser security check.")
+                            .status(403),
+                    );
+                }
+                if session.is_some() && response_is_login_page(&res.url, url) {
                     CrawlError::new("Session expired and login retry limit reached for Mini4k")
                 } else {
                     return Ok((res, session));
                 }
             }
             Err(err) => {
+                if is_cloudflare_error(&err) {
+                    return Err(err);
+                }
                 if session.is_none() || !matches!(err.status, Some(401) | Some(403)) {
                     return Err(err);
                 }
@@ -566,6 +580,65 @@ enum Step {
     Retry,
 }
 
+async fn resolve_browser_payload(payload: &str, log: &Log) -> CrawlResult<Option<String>> {
+    let (html, torrent_b64) = match serde_json::from_str::<Value>(payload) {
+        Ok(Value::Object(map)) if map.contains_key("html") => (
+            map.get("html")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            map.get("torrentBase64")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        ),
+        _ => (payload.to_string(), None),
+    };
+    if html.is_empty() || looks_like_cloudflare_challenge(&html) {
+        return Err(CrawlError::new(
+            "Mini4K requires a security check. Try again and complete verification if prompted.",
+        ));
+    }
+    let page = parse_torrent_page(&html);
+    if let Some(hash) = page.direct_hash {
+        return Ok(Some(magnet_from_hash(&hash, &page.release_title)));
+    }
+    if page.anonymous {
+        return Err(CrawlError::new(SIGN_IN));
+    }
+    if let Some(encoded) = torrent_b64 {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|_| CrawlError::new("Mini4K returned an unreadable torrent file."))?;
+        if bytes.is_empty() {
+            return Err(CrawlError::new("Mini4k torrent download was empty"));
+        }
+        if is_mini4k_login_html(&bytes) {
+            return Err(CrawlError::new(SIGN_IN));
+        }
+        let (info_hash, _) = super::runtime::blocking(move || torrent_metadata(&bytes)).await?;
+        return Ok(Some(magnet_from_hash(&info_hash, &page.release_title)));
+    }
+    if page.torrent_link.starts_with("magnet:") {
+        return Ok(Some(page.torrent_link));
+    }
+    if let Some(share) = page.share_link {
+        log(&format!(
+            "Mini4k: no torrent for this release; using its cloud-drive share {share}"
+        ));
+        return Ok(Some(share));
+    }
+    Ok(None)
+}
+
+async fn resolve_via_browser(tor_url: &str, log: &Log) -> CrawlResult<Option<Step>> {
+    log("Mini4k: Resolving release via browser session.");
+    let payload = crate::web::render_page(tor_url, 30_000, "mini4k").await?;
+    Ok(resolve_browser_payload(&payload, log)
+        .await?
+        .map(Step::Done))
+}
+
 async fn resolve_step(
     engine: &Shared,
     tor_url: &str,
@@ -583,7 +656,17 @@ async fn resolve_step(
         }
     };
 
-    let (tor_res, tor_session) = fetch_with_cookie_retry(engine, Fetch::new(tor_url, log)).await?;
+    let (tor_res, tor_session) = match fetch_with_cookie_retry(engine, Fetch::new(tor_url, log)).await
+    {
+        Ok(ok) => ok,
+        Err(err)
+            if (is_cloudflare_error(&err) || err.status == Some(403))
+                && crate::web::uses_session("Mini4k") =>
+        {
+            return resolve_via_browser(tor_url, log).await;
+        }
+        Err(err) => return Err(err),
+    };
     let page = parse_torrent_page(&tor_res.text());
 
     if let Some(hash) = page.direct_hash {
@@ -632,10 +715,22 @@ async fn resolve_step(
     }
 
     let mut fetch = Fetch::new(&torrent_link, log);
-    fetch.headers = vec![("Accept".into(), "application/x-bittorrent,*/*".into())];
+    fetch.headers = vec![
+        ("Accept".into(), "application/x-bittorrent,*/*".into()),
+        ("Referer".into(), tor_url.to_string()),
+    ];
     fetch.timeout = 30_000;
     fetch.binary = true;
-    let (torrent_res, torrent_session) = fetch_with_cookie_retry(engine, fetch).await?;
+    let (torrent_res, torrent_session) = match fetch_with_cookie_retry(engine, fetch).await {
+        Ok(ok) => ok,
+        Err(err)
+            if (is_cloudflare_error(&err) || err.status == Some(403))
+                && crate::web::uses_session("Mini4k") =>
+        {
+            return resolve_via_browser(tor_url, log).await;
+        }
+        Err(err) => return Err(err),
+    };
     let buffer = &torrent_res.body[..];
     if buffer.is_empty() {
         return Err(CrawlError::new("Mini4k torrent download was empty"));
@@ -679,11 +774,17 @@ async fn resolve_magnet_inner(engine: &Shared, tor_url: &str) -> CrawlResult<Str
                 ))
             }
             Err(err) => {
-                let err = match err.status {
-                    Some(status @ (401 | 403)) => CrawlError::new(format!(
-                        "Mini4K denied access to this release (HTTP {status})."
-                    )),
-                    _ => err,
+                let err = if is_cloudflare_error(&err) {
+                    CrawlError::new(
+                        "Mini4K requires a security check. Open Mini4K in Source Status or try again.",
+                    )
+                } else {
+                    match err.status {
+                        Some(status @ (401 | 403)) => CrawlError::new(format!(
+                            "Mini4K denied access to this release (HTTP {status})."
+                        )),
+                        _ => err,
+                    }
                 };
                 return Err(err);
             }
@@ -1509,5 +1610,57 @@ mod session_tests {
         assert!(st.inner.lock().session.is_none());
         assert!(!cookie_file(&engine).exists() && !ua_file(&engine).exists());
         crate::engine::fixture::close(engine.clone()).await;
+    }
+
+    #[tokio::test]
+    async fn browser_payload_resolves_magnet_torrent_and_anonymous_pages() {
+        let log = noop_log();
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let direct = json!({
+            "html": format!("<html><h1>Love Actually</h1><a href=\"magnet:?xt=urn:btih:{hash}\">Magnet</a></html>")
+        })
+        .to_string();
+        assert!(resolve_browser_payload(&direct, &log)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(hash));
+
+        // Valid minimal bencoded torrent dictionary: d4:infod6:lengthi10e4:name4:teste12:piece lengthi16384e6:pieces20:<20 bytes>ee
+        let mut raw = b"d4:infod6:lengthi10e4:name4:test12:piece lengthi16384e6:pieces20:".to_vec();
+        raw.extend_from_slice(&[0u8; 20]);
+        raw.extend_from_slice(b"ee");
+        let torrent_payload = json!({
+            "html": "<html><h1>Love Actually 4K</h1><a href=\"/download/1068093\">Download</a></html>",
+            "torrentBase64": base64::engine::general_purpose::STANDARD.encode(&raw),
+        })
+        .to_string();
+        let magnet = resolve_browser_payload(&torrent_payload, &log)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(magnet.starts_with("magnet:?xt=urn:btih:"));
+
+        let anon = json!({
+            "html": "<html><body class=\"role-anonymous\"><h1>Love Actually</h1></body></html>"
+        })
+        .to_string();
+        assert_eq!(
+            resolve_browser_payload(&anon, &log)
+                .await
+                .unwrap_err()
+                .message,
+            SIGN_IN
+        );
+
+        let challenge = json!({
+            "html": "<html><head><title>Just a moment...</title></head><body>cf-challenge-running</body></html>"
+        })
+        .to_string();
+        assert!(resolve_browser_payload(&challenge, &log)
+            .await
+            .unwrap_err()
+            .message
+            .contains("security check"));
     }
 }

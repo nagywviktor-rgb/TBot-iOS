@@ -461,7 +461,7 @@ struct Results: View {
         .accessibilityHidden(selected != nil)
         .overlay {
             if let release = selected {
-                SaveRelease(release:release,title:title,close:{ selected = nil }) { provider,session in
+                SaveRelease(release:release,title:title,browser:browser,close:{ selected = nil }) { provider,session in
                     guard !release.sources.contains("AList") || key.privateVersion == library.privateVersion else { return }
                     library.receipts.record(release,for:key,provider:provider,session:session)
                 }
@@ -774,6 +774,7 @@ struct SaveRelease: View {
     @Environment(Library.self) private var library
     let release: Release
     let title: Title
+    let browser: SeedReader
     let close: () -> Void
     let onSaved: (Provider,String) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -866,6 +867,7 @@ struct SaveRelease: View {
         .sensoryFeedback(.success,trigger:saved)
         .sensoryFeedback(.selection,trigger:copied) { _,active in active }
         .sensoryFeedback(.error,trigger:message) { _,text in !text.isEmpty && !saved }
+        .onDisappear { browser.cancelResolutionChecks() }
     }
 
     private var popupContent: some View {
@@ -881,11 +883,24 @@ struct SaveRelease: View {
                 .background(SheetSurface.row,in:RoundedRectangle(cornerRadius:16,style:.continuous))
 
             if busy && destination == nil {
-                HStack(spacing:10) {
-                    ProgressView()
-                    Text("Preparing link…").font(.subheadline).foregroundStyle(.secondary)
+                if let check = browser.activeResolutionCheck {
+                    VStack(spacing:6) {
+                        Text("Verifying \(check.title)…").font(.subheadline.weight(.semibold))
+                        Text("Complete the check if prompted. Link preparation will continue automatically.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal:false,vertical:true)
+                        SeedVerificationView(page:check.page).id(ObjectIdentifier(check.page))
+                            .frame(maxWidth:.infinity).frame(height:260)
+                            .clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
+                    }
+                } else {
+                    HStack(spacing:10) {
+                        ProgressView()
+                        Text("Preparing link…").font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth:.infinity,minHeight:52)
                 }
-                .frame(maxWidth:.infinity,minHeight:52)
             }
 
             if !message.isEmpty {

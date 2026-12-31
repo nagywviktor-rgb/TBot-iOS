@@ -55,9 +55,7 @@ struct Detail: View {
                               height:max(1,bounds.height - top - bottom))
             ZStack(alignment:.topLeading) {
                 DetailBackground(poster:origin.image,backdrop:backdrop,active:visible && !showStatus && !closing)
-                    .opacity(progress)
-                    .animation(.easeInOut(duration:0.36),value:progress)
-                    .opacity(1 - dismissal)
+                    .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal))
                     .modifier(DetailDragLayer(drag:$drag,width:card.width,background:true))
                     .contentShape(Rectangle())
                     .onTapGesture { close() }

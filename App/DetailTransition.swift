@@ -51,14 +51,12 @@ struct PosterZoom: ViewModifier, Animatable {
         set { progress = newValue.first; dismissal = newValue.second }
     }
 
-    static let openingDuration = 0.54
+    static let openingDuration = 0.70
     static let artworkFade = Animation.easeInOut(duration:0.33)
-    private static let zoomCurve = UnitCurve.bezier(startControlPoint:UnitPoint(x:0.18,y:0.96),
-                                                    endControlPoint:UnitPoint(x:0.28,y:1.0))
 
     static func animation(opening:Bool) -> Animation {
         opening ? .linear(duration:openingDuration)
-                : .timingCurve(0.20,0.88,0.24,1.0,duration:0.30)
+                : .timingCurve(0.26,0.28,0.155,1,duration:0.36)
     }
 
     private func ramp(_ value:CGFloat,_ start:CGFloat,_ end:CGFloat) -> CGFloat {
@@ -66,11 +64,13 @@ struct PosterZoom: ViewModifier, Animatable {
         return x * x * (3 - 2 * x)
     }
 
-    // Opening launches immediately from the poster tile and settles into place
-    // before the detail page fades in from the solid canvas.
+    // Critically damped spring launch (zero initial velocity, smooth acceleration,
+    // soft settle) over the first 0.36s, followed by a silky detail fade-in.
     private var openPosition: CGFloat {
-        let u = min(1,max(0,Double(progress / 0.58)))
-        return CGFloat(Self.zoomCurve.value(at:u))
+        let u = min(1,max(0,progress / 0.514))
+        let k: CGFloat = 6.8
+        let t = k * u
+        return (1 - (1 + t) * exp(-t)) / (1 - (1 + k) * exp(-k))
     }
 
     private var position: CGFloat {
@@ -86,7 +86,7 @@ struct PosterZoom: ViewModifier, Animatable {
             let p = position
             let initial = max(source.width / destination.width,source.height / destination.height)
             let scale = initial + (1 - initial) * p
-            let crop = ramp(p,0.0,0.72)
+            let crop = ramp(p,0.02,0.72)
             let width = source.width / initial
             let height = source.height / initial
             let visible = CGSize(width:width + (destination.width - width) * crop,
@@ -94,12 +94,13 @@ struct PosterZoom: ViewModifier, Animatable {
             let radius = (origin.radius + (34 - origin.radius) * p) / scale
             let outline = CardOutline(size:visible,radius:radius)
             let dy = (source.midY - destination.midY) * (1 - p)
-            // On open, fade the poster out to the solid canvas first, then fade the
-            // details page in. On close, crossfade directly back into the poster.
-            let openPoster = 1 - ramp(progress,0.03,0.24)
+            // On open, smoothly melt the poster into the solid canvas while expanding,
+            // then glide the details page in with a soft S-curve. On close, crossfade
+            // directly back into the poster as it shrinks into its slot.
+            let openPoster = 1 - ramp(progress,0.04,0.26)
             let closePoster = 1 - CGFloat(UnitCurve.easeInOut.value(at:Double(p)))
             let posterOpacity = dismissal > 0 ? max(openPoster,closePoster) : openPoster
-            let openReveal = CGFloat(UnitCurve.easeOut.value(at:Double(min(1,max(0,(progress - 0.40) / 0.60)))))
+            let openReveal = CGFloat(UnitCurve.easeInOut.value(at:Double(min(1,max(0,(progress - 0.37) / 0.63)))))
             let veil = (1 - openReveal) * (1 - dismissal)
             content
                 .opacity(origin.image == nil ? (dismissal > 0 ? p : 1) : 1)
@@ -151,12 +152,13 @@ struct PosterZoom: ViewModifier, Animatable {
 
     private func poster(_ image:Image,size:CGSize,visible:CGSize) -> some View {
         let p = position
-        let lift = ramp(p,0.25,0.69)
-        let reveal = ramp(p,0.39,0.69)
+        // Keep the poster calm and steady during open so it melts cleanly into
+        // the canvas; apply gentle header alignment only when returning on close.
+        let lift = dismissal > 0 ? ramp(p,0.25,0.69) : 0
+        let reveal = dismissal > 0 ? ramp(p,0.39,0.69) : 0
         let headerHeight = min(destination.height,destination.width * 9 / 16)
         let headerEnd = headerHeight / destination.height
         let liftLimit = 1.11 + (headerEnd - 1.11) * reveal
-        // Preserve the original poster lift and scale without a moving fade mask.
         let bottom = min((destination.height + visible.height) / 2,destination.height * liftLimit)
         let shift = min(size.height * 0.338 * lift,(destination.height + visible.height) / 2 - bottom)
         let fill = max(visible.width / size.width,(visible.height - 2 * shift) / size.height)
@@ -172,6 +174,27 @@ struct PosterZoom: ViewModifier, Animatable {
             .compositingGroup()
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+// Keep Home calm while the poster lifts off it, then bring in the backdrop wash
+// smoothly as the card covers the screen.
+struct DetailBackdropFade: ViewModifier, Animatable {
+    var progress: CGFloat
+    var dismissal: CGFloat
+    var animatableData: AnimatablePair<CGFloat,CGFloat> {
+        get { AnimatablePair(progress,dismissal) }
+        set { progress = newValue.first; dismissal = newValue.second }
+    }
+
+    func body(content:Content) -> some View {
+        let u = min(1,max(0,Double((progress - 0.14) / 0.42)))
+        let alpha = CGFloat(UnitCurve.easeInOut.value(at:u)) * (1 - dismissal)
+        let dim = min(1,max(0,progress / 0.28)) * 0.28 * (1 - dismissal)
+        ZStack {
+            Color.black.opacity(dim)
+            content.opacity(alpha)
+        }
     }
 }
 

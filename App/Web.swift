@@ -410,10 +410,17 @@ struct SeedVerificationView: UIViewRepresentable {
     let lime = LimeListing()
     @ObservationIgnored private var jobs = [UInt64:SeedPage]()
     // Keep the first presented check in place even if another job reaches verification.
-    private var checks: [(id:UInt64, page:WKWebView)] = []
+    private var checks: [(id:UInt64, title:String, resolution:Bool, page:WKWebView)] = []
     private(set) var seedIssue: String?
     func beginSeedSearch() { seedIssue = nil }
-    var activeCheck: WKWebView? { checks.first?.page }
+    var activeCheck: WKWebView? { checks.first(where:{ !$0.resolution })?.page }
+    var activeResolutionCheck: (title:String, page:WKWebView)? {
+        checks.first(where:{ $0.resolution }).map { ($0.title,$0.page) }
+    }
+    func cancelResolutionChecks() {
+        let ids = checks.filter(\.resolution).map(\.id)
+        for id in ids { jobs[id]?.cancel() }
+    }
     func endSeedSearch() {
         // Rust owns each search's job lifetime. A late completion must never
         // cancel a replacement search or an unrelated link resolution.
@@ -426,6 +433,7 @@ struct SeedVerificationView: UIViewRepresentable {
     }
     @ObservationIgnored private var generation:UInt64 = 0
     func serve() async {
+        tbot_web_use_session(MiniSession.source)
         generation &+= 1
         let owner = generation
         defer {
@@ -442,7 +450,10 @@ struct SeedVerificationView: UIViewRepresentable {
                 if let job = (try? JSONSerialization.jsonObject(with:data)) as? Object,
                    let id = UInt64(job.str("id")), let url = URL(string:job.str("url")) {
                     guard tbot_web_active(id) else { continue }
-                    guard let site = SourceSite.allCases.first(where:{ $0.allows(url) }) else {
+                    let kind = job.str("kind")
+                    let isMini = kind == "mini4k" && MiniSession.accepts(url)
+                    let site = isMini ? nil : SourceSite.allCases.first(where:{ $0.allows(url) })
+                    guard isMini || site != nil else {
                         tbot_web_fail(id,403)
                         continue
                     }
@@ -450,15 +461,17 @@ struct SeedVerificationView: UIViewRepresentable {
                         tbot_web_finish(id,html)
                         continue
                     }
-                    let page = SeedPage(id:id,mode:job.str("kind"),site:site,showCheck:{ [weak self] view in
+                    let title = isMini ? "Mini4K" : "SeedHub"
+                    let resolution = isMini || kind == "link"
+                    let page = SeedPage(id:id,mode:kind,site:site,showCheck:{ [weak self] view in
                         guard let self, !checks.contains(where:{ $0.id == id }) else { return }
-                        checks.append((id,view))
+                        checks.append((id,title,resolution,view))
                     }, onStall:{ [weak self] reason in
                         self?.seedIssue = reason
                     }, hideCheck:{ [weak self] in
                         self?.checks.removeAll { $0.id == id }
                     }) { [weak self] in
-                        if site == .seed { self?.checks.removeAll { $0.id == id } }
+                        if site == .seed || isMini { self?.checks.removeAll { $0.id == id } }
                         self?.jobs[id] = nil
                         tbot_web_wake()
                     }
@@ -489,7 +502,9 @@ struct SeedVerificationView: UIViewRepresentable {
     private let showCheck: (WKWebView) -> Void
     private let onStall: (String) -> Void
     private var diagnostic = SeedDiagnostic()
+    private var isMini: Bool { mode == "mini4k" }
     private var seedSearch: Bool { site == .seed && (mode == "page" || mode == "tabs") }
+    private var interactiveCheck: Bool { seedSearch || isMini }
     private var done = false
     private var responseStatus = 0
     private var challenge = false
@@ -499,8 +514,8 @@ struct SeedVerificationView: UIViewRepresentable {
     private var retryAfter = ""
     private let hideCheck: () -> Void
     private let view: SeedWebView
-    let site: SourceSite
-    init(id:UInt64, mode:String,site:SourceSite,showCheck:@escaping (WKWebView) -> Void,
+    let site: SourceSite?
+    init(id:UInt64, mode:String,site:SourceSite?,showCheck:@escaping (WKWebView) -> Void,
          onStall:@escaping (String) -> Void,hideCheck:@escaping () -> Void,remove:@escaping () -> Void) {
         self.hideCheck = hideCheck
         self.onStall = onStall
@@ -509,16 +524,33 @@ struct SeedVerificationView: UIViewRepresentable {
         self.id = id
         self.mode = mode
         self.remove = remove
-        let config = site.configuration()
+        let config: WKWebViewConfiguration
+        if let site {
+            config = site.configuration()
+        } else {
+            config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            config.defaultWebpagePreferences.preferredContentMode = .mobile
+            config.defaultWebpagePreferences.allowsContentJavaScript = true
+        }
         view = SeedWebView(frame:CGRect(x:0,y:0,width:390,height:820),configuration:config)
         super.init()
         view.navigationDelegate = self
     }
+    private func allows(_ url:URL?) -> Bool {
+        if let site { return site.allows(url) }
+        return isMini && MiniSession.accepts(url)
+    }
+    private func allows(_ action:WKNavigationAction) -> Bool {
+        if let site { return site.allows(action) }
+        guard isMini, let frame = action.targetFrame, let url = action.request.url else { return false }
+        return SourceNavigation.allows(url,host:"mini4k.io",mainFrame:frame.isMainFrame)
+    }
     func load(_ url:URL) {
-        let slowListing = mode == "torrentela" || mode == "page"
+        let slowListing = mode == "torrentela" || mode == "page" || isMini
         // Rust owns the active page and source deadlines.
         var request = URLRequest(url:url,timeoutInterval:slowListing ? 18 : (seedSearch ? 14 : 10))
-        if seedSearch || mode == "link" || mode == "torrentela" || mode == "lime" {
+        if seedSearch || mode == "link" || mode == "torrentela" || mode == "lime" || isMini {
             request.cachePolicy = .reloadIgnoringLocalCacheData
         }
         view.load(request)
@@ -562,7 +594,7 @@ struct SeedVerificationView: UIViewRepresentable {
             finish(url.absoluteString)
             return
         }
-        let allow = site.allows(action)
+        let allow = allows(action)
         decisionHandler(allow ? .allow : .cancel)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -579,7 +611,7 @@ struct SeedVerificationView: UIViewRepresentable {
         readiness?.cancel()
         retryAfter = String((http.value(forHTTPHeaderField:"Retry-After") ?? "").prefix(100))
         responseStatus = http.statusCode
-        guard site.allows(http.url) else {
+        guard allows(http.url) else {
             decisionHandler(.cancel)
             finish("",failure:403)
             return
@@ -590,7 +622,7 @@ struct SeedVerificationView: UIViewRepresentable {
              http.value(forHTTPHeaderField:"cf-ray") != nil)
         challenge = cfMitigated || cfBlock
         if seedSearch { diagnostic.record(http,challenge:challenge) }
-        if seedSearch && cfMitigated && http.mimeType == "text/html" {
+        if interactiveCheck && (cfMitigated || (isMini && cfBlock)) && http.mimeType == "text/html" {
             // Hold the response before the challenge document starts. The same
             // web view stays mounted across site redirects until the job ends.
             beginCheck()
@@ -610,6 +642,10 @@ struct SeedVerificationView: UIViewRepresentable {
     // Inspect the rendered text, so hidden templates cannot satisfy this check.
     private var evidence:String {
         switch mode {
+        case "mini4k": return #"""
+            if (location.pathname.includes('/user/login') || document.querySelector('body.role-anonymous')) return true;
+            return !!document.querySelector('a[href^="magnet:?" i], a[href*=".torrent"], a[href*="/download/"], .buttons-group a[href], h1');
+            """#
         case "link": return #"""
             const a = document.querySelector('a[href^="magnet:?" i]');
             if (a && a.href) return a.href;
@@ -651,6 +687,38 @@ struct SeedVerificationView: UIViewRepresentable {
         }
     }
 
+    private func captureMini4k() async -> String? {
+        let script = #"""
+        const html = document.documentElement.outerHTML;
+        if (location.pathname.includes('/user/login') || document.querySelector('body.role-anonymous') ||
+            document.querySelector('a[href^="magnet:?" i]')) {
+            return JSON.stringify({ html });
+        }
+        let torrentHref = '';
+        for (const a of document.querySelectorAll('a[href]')) {
+            const href = a.getAttribute('href') || '';
+            if (href.includes('.torrent') || href.includes('/download/')) torrentHref = href;
+        }
+        if (!torrentHref) return JSON.stringify({ html });
+        const url = new URL(torrentHref, location.href);
+        if (url.origin !== location.origin) return JSON.stringify({ html });
+        const resp = await fetch(url.href, {
+            credentials: 'include',
+            headers: { 'Accept': 'application/x-bittorrent,*/*' }
+        });
+        if (!resp.ok) return JSON.stringify({ html });
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        if (!buf.length || buf.length > 10 * 1024 * 1024) return JSON.stringify({ html });
+        let binary = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < buf.length; i += chunk) {
+            binary += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
+        }
+        return JSON.stringify({ html, torrentBase64: btoa(binary) });
+        """#
+        return (try? await view.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.page)) as? String
+    }
+
     func webView(_ webView:WKWebView, didCommit navigation:WKNavigation!) {
         guard !done, !challenge, responseStatus == 200 else { return }
         let current = documentID
@@ -683,7 +751,13 @@ struct SeedVerificationView: UIViewRepresentable {
                 let inspection = try? await view.evaluateJavaScript(script) as? String
                 guard !Task.isCancelled, current == documentID, !done, tbot_web_active(id) else { return }
                 if let html = inspection, !html.isEmpty {
-                    finish(html)
+                    if isMini {
+                        let payload = await captureMini4k() ?? html
+                        guard !Task.isCancelled, current == documentID, !done, tbot_web_active(id) else { return }
+                        finish(payload)
+                    } else {
+                        finish(html)
+                    }
                     return
                 }
                 if !view.isLoading && inspection != nil {
@@ -691,7 +765,7 @@ struct SeedVerificationView: UIViewRepresentable {
                     // A failed JS evaluation is not evidence of a missing link.
                     let now = ContinuousClock.now
                     if let settled, now - settled >= grace {
-                        if (mode == "tabs" || mode == "link"),
+                        if (mode == "tabs" || mode == "link" || isMini),
                            let page = try? await view.evaluateJavaScript("document.documentElement.outerHTML") as? String,
                            !page.isEmpty {
                             guard !Task.isCancelled, current == documentID, !done, tbot_web_active(id) else { return }
