@@ -212,6 +212,14 @@ fn setting(connection: &Connection, key: &str) -> rusqlite::Result<Option<String
 }
 
 pub fn prepare(connection: &Connection, db: &Db) -> rusqlite::Result<()> {
+    // Result windows live only for this app session. Keep their retired IDs
+    // on the single writer, in the same transactions as the merges.
+    connection.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS merged_torrent_ids (
+             old_id INTEGER PRIMARY KEY, current_id INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS temp.merged_torrent_target ON merged_torrent_ids(current_id);",
+    )?;
     let objects = query_rows(connection, "SELECT type, name, sql FROM sqlite_master", &[])?;
     let names: HashSet<String> = objects
         .iter()

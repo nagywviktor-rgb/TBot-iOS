@@ -228,6 +228,35 @@ private struct ReleaseRow: View {
     }
 }
 
+// Measure the controls at full height throughout the animation. Only the
+// space revealed below the title changes, so text and buttons never squash.
+private struct ReleaseRevealLayout: Layout {
+    let progress: CGFloat
+
+    func sizeThatFits(proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let size = child.sizeThatFits(ProposedViewSize(width:proposal.width,height:nil))
+        return CGSize(width:size.width,height:size.height * progress)
+    }
+
+    func placeSubviews(in bounds:CGRect,proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) {
+        subviews.first?.place(at:bounds.origin,anchor:.topLeading,
+                              proposal:ProposedViewSize(width:bounds.width,height:nil))
+    }
+}
+
+private struct ReleaseReveal: ViewModifier, Animatable {
+    var animatableData: CGFloat
+
+    func body(content:Content) -> some View {
+        let progress = min(1,max(0,animatableData))
+        ReleaseRevealLayout(progress:progress) { content }
+            .clipped()
+            .opacity(Double(progress))
+            .allowsHitTesting(progress > 0.95)
+    }
+}
+
 private struct ReleaseSection: View {
     let heading: String
     let rows: [Release]
@@ -241,51 +270,76 @@ private struct ReleaseSection: View {
     let hasNext: Bool
     let loading: Bool
     let requestPage: () -> Void
+    let searchAgain: (() -> Void)?
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
-        Section {
-            ForEach(ReleaseListItem.items(rows.prefix(page.limit),expanded:selected?.release.id)) { item in
-                switch item {
-                case .title(let row):
-                    let expanded = selected?.release.id == row.id
-                    ReleaseRow(release:row,destinations:destinations[row.id] ?? [],expanded:expanded) {
-                        select(row)
-                    }
-                    .disabled(selected?.saving == true)
-                    .listRowInsets(EdgeInsets(top:14,leading:16,bottom:14,trailing:16))
-                    .listRowSeparator(expanded ? .hidden : .automatic,edges:.bottom)
-                case .actions(let id):
-                    if let selected, selected.release.id == id {
-                        InlineReleaseActions(actions:selected,browser:browser,signIn:signIn,save:save)
-                            .listRowInsets(EdgeInsets(top:0,leading:16,bottom:14,trailing:16))
-                            .listRowSeparator(.hidden,edges:.top)
+        let count = min(rows.count,page.limit)
+        let pageCount = (count + ReleasePage.step - 1) / ReleasePage.step
+        VStack(alignment:.leading,spacing:10) {
+            Text(heading).font(.headline).foregroundStyle(.secondary)
+                .padding(.horizontal,20).accessibilityAddTraits(.isHeader)
+            LazyVStack(spacing:0) {
+                // Only lay out visible pages. Inside each page SwiftUI can
+                // animate sibling positions as the controls open and close.
+                ForEach(0..<pageCount,id:\.self) { index in
+                    let start = index * ReleasePage.step
+                    let slice = rows[start..<min(start + ReleasePage.step,count)]
+                    VStack(spacing:0) {
+                        ForEach(ReleaseListItem.items(slice,expanded:selected?.release.id)) { item in
+                            result(item)
+                        }
                     }
                 }
+                pagingButtons
             }
-            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-            .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
-            .listRowSeparatorTint(Color(uiColor:.separator))
-            if rows.count > page.limit || hasNext || page.limit > ReleasePage.step {
-                HStack {
-                    if rows.count > page.limit || hasNext {
-                        Button("Show More",systemImage:"chevron.down") {
-                            if rows.count > page.limit { page.extend() }
-                            else { requestPage() }
-                        }.disabled(loading)
-                    }
-                    if page.limit > ReleasePage.step {
-                        Spacer()
-                        Button("Show Less",systemImage:"chevron.up") {
-                            if let selected, rows.dropFirst(ReleasePage.step).contains(where:{ $0.id == selected.release.id }) {
-                                select(selected.release)
-                            }
-                            page.collapse()
-                        }.disabled(loading || selected?.saving == true)
-                    }
-                }.buttonStyle(.borderless).font(.subheadline)
+            .padding(.horizontal,16)
+            .background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:26))
+        }
+    }
+
+    @ViewBuilder private func result(_ item:ReleaseListItem) -> some View {
+        switch item {
+        case .title(let row):
+            VStack(spacing:0) {
+                if row.id != rows.first?.id { Divider() }
+                ReleaseRow(release:row,destinations:destinations[row.id] ?? [],expanded:selected?.release.id == row.id) {
+                    select(row)
+                }
+                .disabled(selected?.saving == true)
+                .padding(.vertical,14)
             }
-        } header: {
-            Text(heading).font(.headline).foregroundStyle(.primary).textCase(nil)
+        case .actions(let id):
+            if let selected, selected.release.id == id {
+                InlineReleaseActions(actions:selected,browser:browser,signIn:signIn,save:save,searchAgain:searchAgain)
+                    .padding(.bottom,14)
+                    .id(item.id)
+                    .transition(reduced ? AnyTransition.identity :
+                        .modifier(active:ReleaseReveal(animatableData:0),identity:ReleaseReveal(animatableData:1)))
+            }
+        }
+    }
+
+    @ViewBuilder private var pagingButtons: some View {
+        if rows.count > page.limit || hasNext || page.limit > ReleasePage.step {
+            Divider()
+            HStack {
+                if rows.count > page.limit || hasNext {
+                    Button("Show More",systemImage:"chevron.down") {
+                        if rows.count > page.limit { page.extend() }
+                        else { requestPage() }
+                    }.disabled(loading)
+                }
+                if page.limit > ReleasePage.step {
+                    Spacer()
+                    Button("Show Less",systemImage:"chevron.up") {
+                        if let selected, rows.dropFirst(ReleasePage.step).contains(where:{ $0.id == selected.release.id }) {
+                            select(selected.release)
+                        }
+                        page.collapse()
+                    }.disabled(loading || selected?.saving == true)
+                }
+            }.buttonStyle(.borderless).font(.subheadline).frame(minHeight:48)
         }
     }
 }
@@ -402,6 +456,9 @@ struct Results: View {
                         if !away && selected == nil { resumeUpdates() }
                     }
                     .onChange(of:selected?.id) { _,_ in revealSelection(proxy) }
+                    .onChange(of:transitions) { _,count in
+                        if count == 0 { revealSelection(proxy) }
+                    }
                     .onChange(of:selected?.link.isEmpty) { previous,empty in
                         if previous == true && empty == false { revealSelection(proxy) }
                     }
@@ -435,17 +492,7 @@ struct Results: View {
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Close().disabled(saving) }
                 ToolbarItem(placement:.topBarTrailing) {
-                    Button("Search Again") {
-                        clearSelection()
-                        retrySource = nil
-                        expandedSources.removeAll()
-                        resumeUpdates()
-                        paging = nil
-                        pageError = ""
-                        snapshot.refresh()
-                        showCompletion = false
-                        searchID = UUID().uuidString
-                    }.disabled(running || saving)
+                    Button("Search Again",action:searchAgain).disabled(running || saving)
                 }
             }
             .tbotSheet(item:$recovery,onDismiss:resumeRetry) { item in
@@ -498,7 +545,7 @@ struct Results: View {
                 showCompletion = false
             }
             .task { await browser.serve() }
-            // A List may recycle an offscreen row. Keep each operation with
+            // A lazy stack may recycle an offscreen row. Keep each operation with
             // this sheet and cancel its work only when the selection changes.
             .task(id:selected?.id) {
                 guard let selected else { return }
@@ -525,8 +572,21 @@ struct Results: View {
     }
 
     private func revealSelection(_ proxy:ScrollViewProxy) {
-        guard let id = selected?.release.id else { return }
+        guard transitions == 0, let id = selected?.release.id else { return }
         withAnimation(reduceMotion ? nil : Motion.disclosure) { proxy.scrollTo(ReleaseListItem.actions(id).id) }
+    }
+
+    private func searchAgain() {
+        guard !running, !saving else { return }
+        clearSelection()
+        retrySource = nil
+        expandedSources.removeAll()
+        resumeUpdates()
+        paging = nil
+        pageError = ""
+        snapshot.refresh()
+        showCompletion = false
+        searchID = UUID().uuidString
     }
 
     private func clearSelection() {
@@ -559,7 +619,7 @@ struct Results: View {
 
     // Keep the tapped controls in stable list rows. Only insert/remove rows below them.
     private var sourceCard: some View {
-        Section {
+        VStack(alignment:.leading,spacing:0) {
             Button {
                 changeDisclosure {
                     snapshot.expanded.toggle()
@@ -580,9 +640,12 @@ struct Results: View {
                     .font(.footnote).foregroundStyle(.secondary).padding(.bottom,10)
             }
             ForEach(snapshot.statusRows(for:key.sources,expandedSources:expandedSources),id:\.self) { row in
+                if !row.isDetail { Divider() }
                 sourceRow(row)
             }
         }
+        .padding(.horizontal,16)
+        .background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:26))
     }
 
     @ViewBuilder private func sourceRow(_ row:SourceStatusRow) -> some View {
@@ -617,7 +680,6 @@ struct Results: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(source), \(state.rawValue)")
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            .listRowSeparator(expanded ? .hidden : .automatic,edges:.bottom)
         } else {
             VStack(alignment:.leading,spacing:5) {
                 if retrying {
@@ -641,40 +703,44 @@ struct Results: View {
             }
             .font(.footnote).foregroundStyle(.secondary)
             .padding(.leading,29).padding(.bottom,12)
-            .listRowSeparator(.hidden,edges:.top)
         }
     }
 
     private var resultList: some View {
         let destinations = library.receipts.destinations(for:key)
-        return List {
-            if !key.sources.isEmpty {
-                sourceCard
-                    .listRowInsets(EdgeInsets(top:0,leading:16,bottom:0,trailing:16))
+        return ScrollView {
+            VStack(alignment:.leading,spacing:26) {
+                if !key.sources.isEmpty { sourceCard }
+                if !snapshot.error.isEmpty { Text(snapshot.error).foregroundStyle(.secondary) }
+                if !pageError.isEmpty { Text(pageError).foregroundStyle(.secondary) }
+                if visibleGroups.limited { Text("Only part of the library was searched. Try a more specific title.").foregroundStyle(.secondary) }
+                if !visibleGroups.recommended.isEmpty {
+                    ReleaseSection(heading:"Recommended",rows:visibleGroups.recommended,destinations:destinations,
+                                   page:$snapshot.recommendedPage,selected:selected,browser:browser,select:selectRelease,
+                                   signIn:{ recovery = .miniRelease($0) },save:save,
+                                   hasNext:visibleGroups.next[.recommended] != nil,
+                                   loading:paging != nil,requestPage:{ paging = .recommended },
+                                   searchAgain:running ? nil : searchAgain)
+                }
+                if !visibleGroups.uncertain.isEmpty {
+                    ReleaseSection(heading:"Less Certain",rows:visibleGroups.uncertain,destinations:destinations,
+                                   page:$snapshot.uncertainPage,selected:selected,browser:browser,select:selectRelease,
+                                   signIn:{ recovery = .miniRelease($0) },save:save,
+                                   hasNext:visibleGroups.next[.uncertain] != nil,
+                                   loading:paging != nil,requestPage:{ paging = .uncertain },
+                                   searchAgain:running ? nil : searchAgain)
+                }
+                if !running && reading == nil && snapshot.isEmpty && snapshot.error.isEmpty {
+                    Text(snapshot.hasResponse ? "No matching releases. Try a shorter title." : "No results available. Check Source Status.")
+                        .foregroundStyle(.secondary)
+                }
             }
-            if !snapshot.error.isEmpty { Text(snapshot.error).foregroundStyle(.secondary) }
-            if !pageError.isEmpty { Text(pageError).foregroundStyle(.secondary) }
-            if visibleGroups.limited { Text("Only part of the library was searched. Try a more specific title.").foregroundStyle(.secondary) }
-            if !visibleGroups.recommended.isEmpty {
-                ReleaseSection(heading:"Recommended",rows:visibleGroups.recommended,destinations:destinations,
-                               page:$snapshot.recommendedPage,selected:selected,browser:browser,select:selectRelease,
-                               signIn:{ recovery = .miniRelease($0) },save:save,
-                               hasNext:visibleGroups.next[.recommended] != nil,
-                               loading:paging != nil) { paging = .recommended }
-            }
-            if !visibleGroups.uncertain.isEmpty {
-                ReleaseSection(heading:"Less Certain",rows:visibleGroups.uncertain,destinations:destinations,
-                               page:$snapshot.uncertainPage,selected:selected,browser:browser,select:selectRelease,
-                               signIn:{ recovery = .miniRelease($0) },save:save,
-                               hasNext:visibleGroups.next[.uncertain] != nil,
-                               loading:paging != nil) { paging = .uncertain }
-            }
-            if !running && reading == nil && snapshot.isEmpty && snapshot.error.isEmpty {
-                Text(snapshot.hasResponse ? "No matching releases. Try a shorter title." : "No results available. Check Source Status.")
-                    .foregroundStyle(.secondary)
-            }
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .padding(.horizontal,20)
+            .padding(.vertical,28)
         }
-        // A List row can be recycled or never appear while scrolled down.
+        .background(Color(uiColor:.systemGroupedBackground))
+        // Keep verification mounted even when the user scrolls down.
         .safeAreaInset(edge:.top,spacing:0) {
             if running, let page = browser.activeCheck {
                 VStack(spacing:6) {
@@ -939,6 +1005,7 @@ private struct InlineReleaseActions: View {
     let browser: SeedReader
     let signIn: (UUID) -> Void
     let save: (ReleaseActions,Provider) -> Void
+    let searchAgain: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("saveCloudProvider") private var selectedProvider = Provider.yun
     @State private var copied = false
@@ -956,6 +1023,11 @@ private struct InlineReleaseActions: View {
 
             if actions.link.isEmpty {
                 if actions.message.isEmpty { preparation }
+                else if actions.needsFreshResults {
+                    Button("Search Again",systemImage:"arrow.clockwise") { searchAgain?() }
+                        .buttonStyle(.bordered).controlSize(.large)
+                        .disabled(searchAgain == nil)
+                }
                 else if actions.needsMiniLogin {
                     Button("Sign In to Mini4K",systemImage:"person.crop.circle") { signIn(actions.id) }
                         .buttonStyle(.borderedProminent).controlSize(.large)

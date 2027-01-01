@@ -73,10 +73,25 @@ import SwiftUI
         return Int(context.data!.load(as:UInt8.self))
     }
 
+    // Compare the actual masks at every scan line. The same curve must
+    // run in opposite directions for the Details artwork and top bars.
+    @MainActor func tint(_ header:Bool) -> CGImage {
+        let mask = Color.white.mask(DetailGlass.tintMask(header:header))
+            .background(Color.black).frame(width:60,height:100)
+        return ImageRenderer(content:mask).cgImage!
+    }
+    let topMask = tint(true)
+    let detailMask = tint(false)
+    for y in 0..<100 {
+        let difference = brightness(topMask,CGFloat(y)) - brightness(detailMask,CGFloat(99-y))
+        precondition(abs(difference) <= 3, "Header and Details fades must match")
+    }
+
     for (progress,dismissal) in [(CGFloat(0),CGFloat(0)),(1,1)] {
         let covered = frame(progress,dismissal,glass:header)
         let levels = [42,60,76,91,105].map { brightness(covered,CGFloat($0)) }
-        precondition(levels[0] > 245 && levels[4] < 10)
+        // The header now starts fading immediately, even above the midpoint.
+        precondition(levels[0] > 100 && levels[0] < 245 && levels[4] < 10)
         precondition(levels[0] > levels[1] && levels[1] > levels[2] &&
                      levels[2] > levels[3] && levels[3] > levels[4], "Header must fade gradually")
         precondition(brightness(frame(progress,dismissal,glass:nil),50) < 10)

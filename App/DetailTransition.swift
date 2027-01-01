@@ -55,15 +55,6 @@ struct PosterZoom: ViewModifier, Animatable {
     static let openingDuration = 0.70
     static let artworkFade = Animation.easeInOut(duration:0.33)
 
-    // The grid and its moving poster copy must share the same glass falloff.
-    static let headerFade = Gradient(stops:[
-        .init(color:.black,location:0.46),
-        .init(color:.black.opacity(0.80),location:0.60),
-        .init(color:.black.opacity(0.33),location:0.76),
-        .init(color:.black.opacity(0.067),location:0.91),
-        .init(color:.clear,location:1)
-    ])
-
     static func animation(opening:Bool) -> Animation {
         opening ? .linear(duration:openingDuration)
                 : .timingCurve(0.26,0.28,0.155,1,duration:0.36)
@@ -180,9 +171,7 @@ struct PosterZoom: ViewModifier, Animatable {
                 if let glass = headerGlass, glass.height > 0, p < 0.9 {
                     let height = scale * destination.height
                     let top = 0.5 + (glass.minY - destination.midY - dy) / height
-                    LinearGradient(gradient:Self.headerFade,
-                                   startPoint:UnitPoint(x:0.5,y:top),
-                                   endPoint:UnitPoint(x:0.5,y:top + glass.height / height))
+                    DetailGlass.tintMask(header:true,top:top,height:glass.height / height)
                         .opacity(1 - ramp(p,0.15,0.9))
                         .blendMode(.destinationOut)
                         .allowsHitTesting(false)
@@ -239,6 +228,7 @@ struct PosterZoom: ViewModifier, Animatable {
 // The native material comes into focus before the canvas becomes opaque.
 struct DetailGlass: View {
     let canvas: Color
+    var header = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     static func ease(_ x:CGFloat) -> CGFloat {
@@ -251,18 +241,24 @@ struct DetailGlass: View {
         return Gradient.Stop(color:.black.opacity(Double(ease(t))),location:t)
     })
 
+    // Match the moving poster to the same reversed fade used over the grid.
+    static func tintMask(header:Bool,top:CGFloat = 0,height:CGFloat = 1) -> LinearGradient {
+        LinearGradient(gradient:ramp,
+                       startPoint:UnitPoint(x:0.5,y:top + (header ? height : 0)),
+                       endPoint:UnitPoint(x:0.5,y:top + height * (header ? 0.01 : 0.99)))
+    }
+
     var body: some View {
         GeometryReader { proxy in
             ZStack {
                 if !reduceTransparency {
                     Rectangle().fill(.ultraThinMaterial)
-                        .mask(LinearGradient(gradient:Self.ramp,startPoint:.top,
-                                             endPoint:UnitPoint(x:0.5,y:0.62)))
+                        .mask(LinearGradient(gradient:Self.ramp,startPoint:header ? .bottom : .top,
+                                             endPoint:UnitPoint(x:0.5,y:header ? 0.38 : 0.62)))
                 }
-                canvas.mask(LinearGradient(gradient:Self.ramp,startPoint:.top,
-                                           endPoint:UnitPoint(x:0.5,y:0.99)))
+                canvas.mask(Self.tintMask(header:header))
             }
-            .frame(height:proxy.size.height * 0.58)
+            .frame(height:proxy.size.height * (header ? 1 : 0.58))
             .frame(maxHeight:.infinity,alignment:.bottom)
         }
         .allowsHitTesting(false)

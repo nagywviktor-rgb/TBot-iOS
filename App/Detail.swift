@@ -311,7 +311,7 @@ struct Detail: View {
         .padding(.horizontal,AppLayout.margin).padding(.top,8)
         .padding(.bottom,safeArea.bottom > 70 ? 22 : max(12,safeArea.bottom - 12))
         .background {
-            DeepGlass(bottom:true).padding(.top,-40)
+            ActionBarGlass().padding(.top,-40)
         }
     }
 
@@ -319,7 +319,7 @@ struct Detail: View {
         VStack(alignment:.leading,spacing:12) {
             Text("Cast").font(.title2.bold()).padding(.horizontal,20)
             ScrollView(.horizontal) {
-                LazyHStack(alignment:.top,spacing:10) {
+                HStack(alignment:.top,spacing:10) {
                     ForEach(cast.indices,id:\.self) { i in
                         let person = cast[i]
                         VStack(spacing:5) {
@@ -327,8 +327,13 @@ struct Detail: View {
                                 if let image = phase.image { image.resizable().scaledToFill() }
                                 else { Image(systemName:"person.fill").font(.title).foregroundStyle(.secondary) }
                             }.frame(width:74,height:74).background(.quaternary).clippedSurface(Circle())
-                            Text(person.str("name")).font(.caption.bold()).lineLimit(2...)
-                            Text(person.str("character")).font(.caption2).foregroundStyle(.secondary).lineLimit(2...)
+                            VStack(spacing:2) {
+                                Text(person.str("name")).font(.caption.bold())
+                                if !person.str("character").isEmpty {
+                                    Text(person.str("character")).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .lineLimit(nil)
                         }
                         .multilineTextAlignment(.center)
                         .frame(width:min(220,castWidth))

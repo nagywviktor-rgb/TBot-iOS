@@ -72,7 +72,7 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
         .background {
             // Extend only the material. Keep the controls and scroll inset fixed.
             GeometryReader { bounds in
-                DeepGlass()
+                DetailGlass(canvas:Color(uiColor:.systemBackground),header:true)
                     .frame(width:bounds.size.width,
                            height:max(bounds.size.height + 40,bounds.size.width * 0.42))
                     .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { frame in
@@ -90,8 +90,14 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
     }
 }
 
-struct DeepGlass: View {
-    var bottom = false
+struct ActionBarGlass: View {
+    private static let fade = Gradient(stops:[
+        .init(color:.black,location:0.46),
+        .init(color:.black.opacity(0.80),location:0.60),
+        .init(color:.black.opacity(0.33),location:0.76),
+        .init(color:.black.opacity(0.067),location:0.91),
+        .init(color:.clear,location:1)
+    ])
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
@@ -109,8 +115,8 @@ struct DeepGlass: View {
                 ],startPoint:.top,endPoint:.bottom)
             }
         }
-        .mask(LinearGradient(gradient:PosterZoom.headerFade,startPoint:.top,endPoint:.bottom))
-        .scaleEffect(x:1,y:bottom ? -1 : 1)
+        .mask(LinearGradient(gradient:Self.fade,startPoint:.top,endPoint:.bottom))
+        .scaleEffect(x:1,y:-1)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

@@ -135,7 +135,7 @@ enum ReleaseListItem: Identifiable {
     }
 }
 
-// Owned by the results sheet, independent of List cell reuse. A fresh identity
+// Owned by the results sheet, independent of row reuse. A fresh identity
 // also distinguishes a quick close/reopen of the same pending link.
 @MainActor @Observable final class ReleaseActions {
     private(set) var id = UUID()
@@ -143,12 +143,15 @@ enum ReleaseListItem: Identifiable {
         guard link.isEmpty, !message.isEmpty, destination == nil else { return }
         message = ""
         needsMiniLogin = false
+        needsFreshResults = false
         id = UUID()
     }
     var isMiniLink: Bool { release.link.lowercased().hasPrefix("pending:mini4k:") }
     private(set) var needsMiniLogin = false
+    private(set) var needsFreshResults = false
     func preparationFailed(_ reason:String, status:Int?) {
         needsMiniLogin = status == 401 && isMiniLink
+        needsFreshResults = status == 404
         message = reason
     }
     let release: Release

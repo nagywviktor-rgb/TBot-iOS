@@ -173,6 +173,19 @@ pub(super) fn absorb_pending(
         real["id"].as_i64().unwrap(),
         pending["id"].as_i64().unwrap(),
     )?;
+    // Flatten earlier merges before retiring this ID. Never infer a match
+    // from a filename or size, which can be shared by different releases.
+    let ids = [real["id"].clone(), pending["id"].clone()];
+    execute(
+        connection,
+        "UPDATE temp.merged_torrent_ids SET current_id = ? WHERE current_id = ?",
+        &ids,
+    )?;
+    execute(
+        connection,
+        "INSERT INTO temp.merged_torrent_ids(current_id, old_id) VALUES (?, ?)",
+        &ids,
+    )?;
     execute(
         connection,
         "DELETE FROM torrents WHERE id = ?",
@@ -203,6 +216,20 @@ pub(super) fn merge_cached_rows(
     .ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
+pub(crate) fn current_torrent(
+    writer: &rusqlite::Connection,
+    id: i64,
+) -> rusqlite::Result<Option<Row>> {
+    Ok(query_rows(
+        writer,
+        "SELECT * FROM torrents WHERE id = COALESCE(
+            (SELECT current_id FROM temp.merged_torrent_ids WHERE old_id = ?1), ?1)",
+        &[json!(id)],
+    )?
+    .into_iter()
+    .next())
+}
+
 pub async fn promote_pending_torrent(
     engine: &Shared,
     id: i64,
@@ -216,13 +243,21 @@ pub async fn promote_pending_torrent(
         .write(move |connection| {
             let transaction = rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)?;
             let get = |sql: &str, params: &[Value]| -> rusqlite::Result<Option<Row>> { Ok(query_rows(&transaction, sql, params)?.into_iter().next()) };
-            let Some(pending) = get("SELECT * FROM torrents WHERE id = ?", &[json!(id)])? else {
+            // A different lookup can complete while this one is fetching the link.
+            let Some(pending) = current_torrent(&transaction, id)? else {
                 return Err(rusqlite::Error::ToSqlConversionFailure("Pending torrent row not found".into()));
             };
+            let original = id;
+            let id = pending["id"].as_i64().ok_or(rusqlite::Error::InvalidQuery)?;
+            // Private links never use promotion. Recheck a replacement that
+            // appeared after the route checked the original row's visibility.
+            if id != original && !super::super::sources::alist::visible(&pending, "") {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
             let pending_link = text(&pending, "magnet_link");
             if !pending_link.is_empty() && !super::is_pending_link(&pending_link) {
                 transaction.commit()?;
-                return Ok(json!({ "success": true, "merged": false, "resolvedId": id, "torrent": pending }));
+                return Ok(json!({ "success": true, "merged": id != original, "resolvedId": id, "torrent": pending }));
             }
             let is_cloud = crate::engine::native_shared::resources::kind::describe(&json!(&resolved_magnet))["kind"] == "cloud";
             let clean_hash = if is_cloud {
@@ -285,7 +320,7 @@ pub async fn promote_pending_torrent(
             )?;
             transaction.commit()?;
             let updated = query_rows(connection, "SELECT * FROM torrents WHERE id = ?", &[json!(id)])?.into_iter().next();
-            Ok(json!({ "success": true, "merged": false, "resolvedId": id, "torrent": updated }))
+            Ok(json!({ "success": true, "merged": id != original, "resolvedId": id, "torrent": updated }))
         })
         .await
         .map_err(|message| message.trim_start_matches("Cannot convert to SQL: ").to_string())

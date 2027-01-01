@@ -821,23 +821,34 @@ async fn resolve_magnet(State(engine): State<Shared>, Path(id): Path<String>) ->
     }
 }
 
-async fn resolve_row(engine: &Shared, id: i64) -> Result<Value, RouteError> {
+async fn resolve_row(engine: &Shared, requested: i64) -> Result<Value, RouteError> {
     let torrent = engine
         .db
-        .get("SELECT * FROM torrents WHERE id = ?", vec![json!(id)])
+        .get(
+            "SELECT * FROM torrents WHERE id = ?",
+            vec![json!(requested)],
+        )
         .await?;
-    let Some(torrent) = torrent else {
-        return Err(RouteError {
-            status: 404,
-            message: "Torrent not found".into(),
-        });
+    let torrent = match torrent {
+        Some(row) => Some(row),
+        None => {
+            engine
+                .db
+                .write(move |writer| super::library::links::current_torrent(writer, requested))
+                .await?
+        }
     };
-    if !sources::alist::visible(&torrent, &crate::engine::credentials::alist_scope(engine)) {
-        return Err(RouteError {
+    let scope = crate::engine::credentials::alist_scope(engine);
+    let torrent = torrent
+        .filter(|row| sources::alist::visible(row, &scope))
+        .ok_or_else(|| RouteError {
             status: 404,
-            message: "This result is no longer available. Refresh Sources.".into(),
-        });
-    }
+            message: "This result is no longer available. Search again for updated sources.".into(),
+        })?;
+    let id = torrent["id"].as_i64().ok_or_else(|| RouteError {
+        status: 500,
+        message: "Invalid release ID.".into(),
+    })?;
     let link = lower_pending_scheme(
         torrent
             .get("magnet_link")
@@ -846,7 +857,7 @@ async fn resolve_row(engine: &Shared, id: i64) -> Result<Value, RouteError> {
     );
     if !link.is_empty() && !super::library::is_pending_link(&link) {
         return Ok(
-            json!({ "success": true, "merged": false, "resolvedId": id, "torrent": torrent }),
+            json!({ "success": true, "merged": id != requested, "resolvedId": id, "torrent": torrent }),
         );
     }
 
@@ -878,6 +889,53 @@ async fn resolve_row(engine: &Shared, id: i64) -> Result<Value, RouteError> {
         resolution.size,
     )
     .await?)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cached_release_reopens_after_merge_and_honors_visibility() {
+    use crate::engine::fixture;
+    let engine = fixture::engine().await;
+    let hash = "0123456789abcdef0123456789abcdef01234567";
+    let link = format!("magnet:?xt=urn:btih:{hash}");
+    engine.db.run(
+        "INSERT INTO torrents(id,title,source,magnet_link,info_hash,size_bytes) VALUES
+         (81,'Same title','Mini4k','pending:mini4k:/torrents/81',NULL,64000),
+         (82,'Same title','SeedHub',?1,?2,64000),
+         (83,'Same title','SeedHub','magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',NULL,64000)",
+        vec![json!(link),json!(hash)],
+    ).await.unwrap();
+    let path = "/api/torrents/81/resolve-magnet";
+    // Also simulate a second resolver completing after the duplicate was removed.
+    for _ in 0..2 {
+        let result = promote_pending_torrent(&engine, 81, link.clone(), hash.into(), 64000.0)
+            .await
+            .unwrap();
+        assert_eq!(result["resolvedId"], 82);
+        assert_eq!(result["merged"], true);
+        let (status, body) = fixture::call(&engine, path, Some(json!({}))).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["resolvedId"], 82);
+        assert_eq!(body["torrent"]["magnet_link"], link);
+    }
+    engine
+        .db
+        .run("UPDATE torrents SET source='AList' WHERE id=82", vec![])
+        .await
+        .unwrap();
+    assert!(
+        promote_pending_torrent(&engine, 81, link, hash.into(), 64000.0)
+            .await
+            .is_err()
+    );
+    assert_eq!(fixture::call(&engine, path, Some(json!({}))).await.0, 404);
+    engine
+        .db
+        .run("DELETE FROM torrents WHERE id=82", vec![])
+        .await
+        .unwrap();
+    assert_eq!(fixture::call(&engine, path, Some(json!({}))).await.0, 404);
+    fixture::close(engine).await;
 }
 
 #[test]
