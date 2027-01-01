@@ -3,12 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Standard Mac runner (Intel starts immediately; Apple Silicon is faster when its queue is empty)
+        description: Auto prefers Apple silicon and switches to Intel after 60 seconds in queue
         type: choice
-        default: macos-26-intel
+        default: auto
         options:
-          - macos-26-intel
+          - auto
           - macos-26
+          - macos-26-intel
       live_catalogue:
         description: Also run the opt-in public catalogue probe after packaging
         type: boolean
@@ -19,9 +20,52 @@ concurrency:
   group: iphone
   cancel-in-progress: false
 jobs:
+  # A queued Mac cannot run its own timeout. Keep the queue check in the
+  # cloud, with no checkout and no write access for the build itself.
+  queue:
+    if: inputs.runner == 'auto' && github.event.repository.private == false && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    continue-on-error: true
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Switch to Intel only while the Apple silicon job is waiting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LIVE_CATALOGUE: ${{ inputs.live_catalogue }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run="$repo/actions/runs/$GITHUB_RUN_ID"
+          jobs="$run/attempts/$GITHUB_RUN_ATTEMPT/jobs"
+          # A queued job can already have a started_at timestamp.
+          waiting='.jobs[] | select(.name == "build" and .status == "queued" and .runner_name == null) | .created_at'
+          # Allow for the jobs API to register the Mac job after this one.
+          for attempt in 1 2 3; do
+            state=$(gh api "$jobs" --jq '.jobs[] | select(.name == "build") | .status')
+            [[ -n "$state" ]] && break
+            sleep 5
+          done
+          [[ "$state" == queued ]] || exit 0
+          created=$(gh api "$jobs" --jq "$waiting")
+          [[ -n "$created" ]] || exit 0
+          remaining=$(( $(date -d "$created" +%s) + 60 - $(date +%s) ))
+          if (( remaining > 0 )); then sleep "$remaining"; fi
+          # Don't displace a newer build or switch to a different revision.
+          [[ $(gh api "$repo/commits/main" --jq .sha) == "$GITHUB_SHA" ]] || exit 0
+          latest=$(gh api "$repo/actions/workflows/iphone.yml/runs?branch=main&per_page=1" --jq '.workflow_runs[0].id')
+          [[ "$latest" == "$GITHUB_RUN_ID" ]] || exit 0
+          [[ -n $(gh api "$jobs" --jq "$waiting") ]] || exit 0
+          # The iphone concurrency group holds the replacement until this
+          # run exits. Only cancel after GitHub accepts the replacement.
+          gh workflow run iphone.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f runner=macos-26-intel -f live_catalogue="$LIVE_CATALOGUE"
+          gh api --method POST "$run/cancel"
   build:
     if: github.event.repository.private == false && github.ref == 'refs/heads/main'
-    runs-on: ${{ inputs.runner == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
+    runs-on: ${{ inputs.runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 45
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '26.0'

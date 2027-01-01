@@ -27,14 +27,18 @@ Search diagnostics are off by default. Enabling **Settings → Save Search Diagn
 
 ## Build and test
 
-Run these commands from the repository root. The first command downloads locked dependencies. The second runs the mobile and shared matching tests offline, including local HTTP fixtures. The SeedHub bridge replay uses synthetic pages by default. To replay a local capture, set `SEEDHUB_REPLAY` to a file containing a one-line listing followed by its detail HTML. The live catalogue check stays opt-in. On Windows, starting Cargo in the Engine directory also loads its optional linker settings.
+Run `gh workflow run iphone.yml --ref main` on the public repository. The default `auto` mode sends all tests and compilation to a cloud Mac. It requests Apple silicon first. If the Mac is still unassigned after 60 seconds, a GitHub-hosted queue check requests an Intel run and cancels the waiting run. Follow the replacement run for the IPA. A newer main commit or build request takes priority. To pin a runner, pass `-f runner=macos-26` or `-f runner=macos-26-intel`.
+
+The workflow type-checks all Swift sources, runs the presentation fixtures and runs offline Rust tests even on a static library cache hit. The cache distinguishes toolchains, SDKs, host architecture, target, deployment version, build profile and engine inputs. The live catalogue check stays opt-in. The IPA expires after one day. Pushes and pull requests do not start Mac jobs.
+
+### Optional local development
+
+Run these commands from the repository root only for local testing. The first command downloads locked dependencies. The second runs the mobile and shared matching tests offline, including local HTTP fixtures. The SeedHub bridge replay uses synthetic pages by default. To replay a local capture, set `SEEDHUB_REPLAY` to a file containing a one-line listing followed by its detail HTML. On Windows, starting Cargo in the Engine directory also loads its optional linker settings.
 
 ```sh
 cargo fetch --manifest-path Engine/Cargo.toml --locked
 cargo test --manifest-path Engine/Cargo.toml --workspace --locked --offline
 ```
-
-The manual iPhone workflow requires a public repository on the main branch. It defaults to `macos-26-intel`. It type-checks all Swift sources, runs the presentation fixtures and runs offline Rust tests even on a static library cache hit. The cache distinguishes toolchains, SDKs, host architecture, target, deployment version, build profile and engine inputs. The IPA expires after one day. Pushes and pull requests do not start Mac jobs.
 
 For a local build with Xcode 26 or newer and Rust installed, run the following from a clean checkout on a Mac.
 
