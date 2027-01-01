@@ -19,7 +19,7 @@ struct Source {
     params: Map<String, Value>,
 }
 
-fn feed_sources(media: &str) -> Vec<Source> {
+fn feed_sources(media: &str, today: &str) -> Vec<Source> {
     let mut sources = vec![Source {
         endpoint: format!("/trending/{media}/week"),
         kind: media.into(),
@@ -39,6 +39,26 @@ fn feed_sources(media: &str) -> Vec<Source> {
             kind: kind.into(),
             params: Map::new(),
         });
+        if let Ok(date) = NaiveDate::parse_from_str(today, "%Y-%m-%d") {
+            let field = if kind == "tv" {
+                "first_air_date"
+            } else {
+                "primary_release_date"
+            };
+            sources.push(Source {
+                endpoint: format!("/discover/{kind}"),
+                kind: kind.into(),
+                params: params(&[
+                    (
+                        &format!("{field}.gte"),
+                        json!((date - chrono::Duration::days(120)).to_string()),
+                    ),
+                    (&format!("{field}.lte"), json!(today)),
+                    ("sort_by", json!("popularity.desc")),
+                    ("include_adult", json!(false)),
+                ]),
+            });
+        }
     }
     for (movie_genre, tv_genre, votes) in [
         (878, Some(10765), 120),
@@ -469,15 +489,37 @@ impl Service {
         }
         let this = self.clone();
         let m = media.to_string();
+        let person = raw_filters
+            .get("person")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|id| *id > 0 && media == "all");
         let work = async move {
-            let sources = feed_sources(&m);
+            let mut sources = feed_sources(&m, &this.today());
+            if let Some(id) = person {
+                sources.push(Source {
+                    endpoint: "/discover/movie".into(),
+                    kind: "movie".into(),
+                    params: params(&[("with_people",json!(id)),("include_adult",json!(false))]),
+                });
+            }
             let results = futures::future::join_all(sources.iter().map(|source| this.list(&source.endpoint, &source.kind, page, &source.params))).await;
             let total = results.len();
             let mut first_error = None;
             let mut lists = Vec::new();
-            for result in results {
+            let mut trending = HashSet::new();
+            let mut credits = HashSet::new();
+            for (source, result) in sources.iter().zip(results) {
                 match result {
-                    Ok(list) => lists.push(list),
+                    Ok(list) => {
+                        if source.endpoint.starts_with("/trending/") {
+                            trending.extend(items_of(&list).iter().map(key_of));
+                        }
+                        if source.params.contains_key("with_people") {
+                            credits.extend(items_of(&list).iter().map(key_of));
+                        }
+                        lists.push(list);
+                    }
                     Err(error) => {
                         first_error.get_or_insert(error);
                     }
@@ -489,8 +531,17 @@ impl Service {
             let item_lists: Vec<Vec<Title>> = lists.iter().map(items_of).collect();
             let incomplete = lists.len() != total;
             let more = page < 450 && (incomplete || lists.iter().any(|l| truthy(l.get("hasMore"))));
+            let mut items = shuffle(unique(interleave(&item_lists)));
+            for item in &mut items {
+                if credits.contains(&key_of(item)) {
+                    item.insert("personID".into(), json!(person));
+                }
+                if trending.contains(&key_of(item)) {
+                    item.insert("trending".into(), json!(true));
+                }
+            }
             Ok(json!({
-                "items": titles(&shuffle(unique(interleave(&item_lists)))),
+                "items": titles(&items),
                 "page": page,
                 "nextPage": if more { json!(page + 1) } else { Value::Null },
                 "stale": lists.iter().any(|l| truthy(l.get("stale"))),
@@ -498,7 +549,7 @@ impl Service {
             }))
         }
         .boxed();
-        let key = format!("feed:{media}:{page}:{}", self.today());
+        let key = format!("feed:{media}:{page}:{person:?}:{}", self.today());
 
         if page > 1 && raw_filters.get("refresh").and_then(Value::as_str) == Some("1") {
             self.cache.lock().remove(&key);

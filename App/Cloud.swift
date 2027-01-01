@@ -223,6 +223,7 @@ struct Cloud: View {
     @Bindable var controls: CloudControls
     let editing: Bool
     let goBack: () -> Void
+    let headerReduction:CGFloat
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var listing = CloudListing()
     private var items: [CloudFile] { listing.items }
@@ -298,10 +299,11 @@ struct Cloud: View {
             filtered = (listing.id,term,matches)
         }
         .scrollDismissesKeyboard(.immediately)
-        .contentMargins(.top,8,for:.scrollContent)
+        .contentMargins(.top,8 + headerReduction,for:.scrollContent)
         .contentMargins(.bottom, 74, for:.scrollContent)
-        .safeAreaInset(edge:.top,spacing:0) {
-            BrowseHeader(compact:controls.compact) {
+        .scrollEdgeEffectStyle(.soft,for:.top)
+        .safeAreaBar(edge:.top,spacing:0) {
+            BrowseHeader(compact:controls.compact,reduction:headerReduction) {
                 Button("Back",systemImage:"chevron.backward",action:goBack)
             } heading: { Text("Cloud") } trailing: {
                 Button { Task { await load(provider) } } label: {
@@ -339,15 +341,14 @@ struct Cloud: View {
                 Task { await load(requested) }
             }
         }
-        .confirmationDialog(pendingDelete?.folder == true ? "Delete Folder?" : "Delete File?",
-                            isPresented:Binding(get:{ pendingDelete != nil },set:{ if !$0 { pendingDelete = nil } }),
-                            titleVisibility:.visible,presenting:pendingDelete) { file in
-            Button("Delete",role:.destructive) { Task { await remove(file) } }
+        .alert(pendingDelete?.folder == true ? "Delete Folder?" : "Delete File?",
+               isPresented:Binding(get:{ pendingDelete != nil },set:{ if !$0 { pendingDelete = nil } }),
+               presenting:pendingDelete) { file in
             Button("Cancel",role:.cancel) {}
+            Button("Delete",role:.destructive) { Task { await remove(file) } }
         } message: { file in
-            Text(file.folder
-                ? "Move “\(file.name)” and everything inside it to the \(file.provider.name) Recycle Bin?"
-                : "Move “\(file.name)” to the \(file.provider.name) Recycle Bin?")
+            let target = file.folder ? "this folder and everything inside it" : "this file"
+            Text(verbatim:"\(file.name.wrappingFilename)\n\nMove \(target) to the \(file.provider.name) Recycle Bin?")
         }
         .alert("Couldn’t confirm deletion",
                isPresented:Binding(get:{ deleteError != nil },set:{ if !$0 { deleteError = nil } })) {
@@ -479,6 +480,9 @@ struct Cloud: View {
             try Task.checkCancellation()
             if id == requestID && provider == p {
                 listing = updated
+                for file in updated.items {
+                    if let saved = file.savedTitle { library.taste.record(.cloud,saved) }
+                }
             }
         } catch is CancellationError {
             return
@@ -500,6 +504,7 @@ struct Cloud: View {
 }
 
 private struct CloudThumbnail: View {
+    @Environment(Library.self) private var library
     let file: CloudFile
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var loaded: (id:String, image:UIImage)?
@@ -521,6 +526,7 @@ private struct CloudThumbnail: View {
             file.imageKey = art.imageKey
             file.posterPath = art.poster
             await CloudArtCache.shared.store(art,for:file.key)
+            if let saved = CloudFile.identify(art,release:file.release) { library.taste.record(.cloud,saved) }
         }
         .task(id:identity) {
             let current = identity
@@ -619,41 +625,42 @@ private struct CloudSeriesPoster: View {
     private let shape = RoundedRectangle(cornerRadius:8,style:.continuous)
 
     var body: some View {
-        ZStack {
-            pane(angle:12,offset:15,scale:0.91,opacity:0.78)
-            pane(angle:6,offset:7.5,scale:0.96,opacity:1)
+        ZStack(alignment:.leading) {
+            // Clip after rotation so the fan can never paint over another row.
+            ZStack {
+                pane(angle:12,offset:13.5,scale:0.88,opacity:0.78)
+                pane(angle:6,offset:7,scale:0.93,opacity:1)
+            }
+            .frame(width:70,height:78,alignment:.leading)
+            .clipped()
+            .allowsHitTesting(false)
+
             CloudThumbnail(file:file)
                 .frame(width:52,height:78)
                 .background(.quaternary)
                 .clippedSurface(shape)
                 .shadow(color:.black.opacity(0.18),radius:2,y:1)
         }
-        // Reserve the fan's width even when folded so the text stays still.
-        .padding(.trailing,18)
         .accessibilityHidden(true)
     }
 
     private func pane(angle:Double,offset:CGFloat,scale:CGFloat,opacity:Double) -> some View {
-        Group {
-            if reduceTransparency {
-                shape.fill(Color(uiColor:.systemGray5))
-            } else {
-                shape.fill(Color.primary.opacity(0.13))
-                    .glassEffect(.clear,in:shape)
+        // Draw the highlights inside the poster shape. Native glass adds a
+        // separate effect surface that can extend beyond a rotated thumbnail.
+        shape.fill(reduceTransparency ? Color(uiColor:.systemGray5) : Color.primary.opacity(0.14))
+            .overlay {
+                shape.fill(LinearGradient(
+                    colors:[.white.opacity(0.28),.white.opacity(0.04),.clear,.white.opacity(0.14)],
+                    startPoint:.topTrailing,endPoint:.bottom))
+                shape.strokeBorder(
+                    LinearGradient(colors:[.white.opacity(0.7),.primary.opacity(0.14),.white.opacity(0.4)],
+                                   startPoint:.topTrailing,endPoint:.bottomLeading),lineWidth:0.8)
             }
-        }
-        .frame(width:52,height:78)
-        .overlay {
-            shape.strokeBorder(
-                LinearGradient(colors:[.white.opacity(0.8),.white.opacity(0.2),.white.opacity(0.5)],
-                               startPoint:.topTrailing,endPoint:.bottomLeading),lineWidth:0.8)
-        }
-        .shadow(color:.black.opacity(0.16),radius:2,y:1)
-        .scaleEffect(expanded ? 0.91 : scale)
-        .rotationEffect(.degrees(expanded ? 0 : angle))
-        .offset(x:expanded ? 0 : offset)
-        .opacity(expanded ? 0 : opacity)
-        .allowsHitTesting(false)
+            .frame(width:52,height:78)
+            .scaleEffect(expanded ? 0.88 : scale)
+            .rotationEffect(.degrees(expanded ? 0 : angle))
+            .offset(x:expanded ? 0 : offset)
+            .opacity(expanded ? 0 : opacity)
     }
 }
 

@@ -395,6 +395,19 @@ mod tests {
             let (status, reply) =
                 fixture::call(&engine, "/api/discovery/feed?media=movie&page=1", None).await;
             assert_eq!(status, 200, "{reply}");
+            if expected > 0 {
+                assert_eq!(reply["items"][0]["trending"], true);
+                let (_, personal) = fixture::call(
+                    &engine,
+                    "/api/discovery/feed?media=all&page=1&person=33",
+                    None,
+                )
+                .await;
+                assert_eq!(personal["items"][0]["personID"], 33);
+                let (_, generic) =
+                    fixture::call(&engine, "/api/discovery/feed?media=all&page=1", None).await;
+                assert!(generic["items"][0].get("personID").is_none());
+            }
             assert_eq!(
                 reply["items"].as_array().unwrap().len(),
                 expected,

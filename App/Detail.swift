@@ -204,6 +204,7 @@ struct Detail: View {
             }
             .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
             .controlSize(.large).padding(12)
+            .background { ControlGuard() }
         }
     }
 
@@ -312,6 +313,7 @@ struct Detail: View {
         .padding(.bottom,safeArea.bottom > 70 ? 22 : max(12,safeArea.bottom - 12))
         .background {
             ActionBarGlass().padding(.top,-40)
+            ControlGuard()
         }
     }
 
@@ -353,6 +355,7 @@ struct Detail: View {
            let full = Title.tmdb(data) {
             guard !closing, !Task.isCancelled else { return }
             library.rememberSeasons(full)
+            library.details(full,data:data)
             title = full
             cast = data.rows("cast")
             return

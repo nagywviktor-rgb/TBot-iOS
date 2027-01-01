@@ -3,6 +3,7 @@ import Foundation
 @main
 struct PresentationTests {
     @MainActor static func main() async throws {
+        try checkTaste()
         try await checkSharedWork()
         try await checkPosters()
         for status in ["digital","recorded","checking"] {
@@ -30,6 +31,10 @@ struct PresentationTests {
         precondition(DetailSwipePolicy.completesPullDown(CGPoint(x:8,y:60),velocity:600,height:800))
         precondition(!DetailSwipePolicy.completesPullDown(CGPoint(x:8,y:30),velocity:600,height:800))
         precondition(!DetailSwipePolicy.completesPullDown(CGPoint(x:8,y:190),velocity:-220,height:800))
+        precondition(CloudSwipePolicy.starts(CGPoint(x:20,y:5),rightToLeft:false))
+        precondition(CloudSwipePolicy.starts(CGPoint(x:-20,y:5),rightToLeft:true))
+        precondition(!CloudSwipePolicy.starts(CGPoint(x:4,y:24),rightToLeft:false))
+        precondition(!CloudSwipePolicy.starts(CGPoint(x:-20,y:5),rightToLeft:false))
         let dragSamples: [CGFloat] = [0,100,300,120,-10,450]
         precondition(dragSamples.map { CloudSwipePolicy.progress(translation:$0,width:400) }
                      == [0,0.25,0.75,0.30,0,1])

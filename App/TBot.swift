@@ -126,7 +126,7 @@ struct Home: View {
 
     var body: some View {
         GeometryReader { proxy in
-            navigation
+            navigation(reduction:HeaderDepth.reduction(proxy.safeAreaInsets.top))
                 .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,forCloud:false) }
                 .allowsHitTesting(detail == nil)
                 .accessibilityHidden(detail != nil)
@@ -136,7 +136,7 @@ struct Home: View {
                                headerGlass:homeCompact || phase != .home ? nil : headerGlass,
                                glassTop:glassTop,
                                visible:!showingCloud && sources == nil,
-                               dismiss:{ self.detail = nil },showSources:{ sources = $0 },showCloud:openCloud)
+                               dismiss:{ self.detail = nil },showSources:{ library.learn(.sources,from:$0); sources = $0 },showCloud:openCloud)
                             .id(detail.title.id)
                             .ignoresSafeArea()
                     }
@@ -146,12 +146,15 @@ struct Home: View {
                 .overlay {
                     if showingCloud {
                         CloudPage(width:proxy.size.width,dismiss:{ showingCloud = false }) {
-                            Cloud(provider:$provider,controls:cloud,editing:cloudEditing,goBack:closeCloud)
+                            Cloud(provider:$provider,controls:cloud,editing:cloudEditing,goBack:closeCloud,headerReduction:HeaderDepth.reduction(proxy.safeAreaInsets.top))
                                 .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,forCloud:true) }
                         }
                         .transition(reduceMotion ? .opacity : .move(edge:.trailing))
                     }
                 }
+        }
+        .onChange(of:scenePhase) { _,phase in
+            if phase != .active { Task { await library.taste.flush() } }
         }
         .onChange(of:term) { _,new in if new.isEmpty { titleFilter = .all } }
         .tbotSheet(item:$sources) { Results(title:$0, library:library) }
@@ -173,6 +176,11 @@ struct Home: View {
             .padding(.horizontal,margin)
             .padding(.top,8)
             .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
+            .background {
+                ControlGuard().padding(.top,-2)
+                    .padding(.bottom,-max(0,proxy.safeAreaInsets.bottom > 70 ? 0 : proxy.safeAreaInsets.bottom - 26))
+                    .ignoresSafeArea(.container,edges:[.bottom,.horizontal])
+            }
     }
 
     private func beginSearch(forCloud:Bool) {
@@ -284,11 +292,11 @@ struct Home: View {
         }
     }
 
-    private var navigation: some View {
+    private func navigation(reduction:CGFloat) -> some View {
         NavigationStack {
             ZStack {
                 // Leave Home mounted at its scroll position, out of sight and out of reach.
-                grid.opacity(phase == .home ? 1 : 0)
+                grid.contentMargins(.top,reduction,for:.scrollContent).opacity(phase == .home ? 1 : 0)
                     .scaleEffect(phase == .home || reduceMotion ? 1 : 0.98)
                     .allowsHitTesting(phase == .home)
                     .accessibilityHidden(phase != .home)
@@ -296,14 +304,14 @@ struct Home: View {
                 case .home:
                     EmptyView()
                 case .blank:
-                    recentSearches.transition(.opacity)
+                    recentSearches.contentMargins(.top,22 + reduction,for:.scrollContent).transition(.opacity)
                 case .loading:
                     if spinner == suggestionRequest {
                         SearchSkeleton()
                             .transition(.opacity)
                     }
                 case .results:
-                    results.transition(.opacity.combined(with:.offset(y:reduceMotion ? 0 : 8)))
+                    results.contentMargins(.top,24 + reduction,for:.scrollContent).transition(.opacity.combined(with:.offset(y:reduceMotion ? 0 : 8)))
                 }
             }
             .animation(reduceMotion ? nil : Motion.fade,value:phase)
@@ -311,8 +319,9 @@ struct Home: View {
             .background(Color(uiColor:.systemBackground))
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden,for:.navigationBar)
-            .safeAreaInset(edge:.top,spacing:0) {
-                BrowseHeader(compact:homeCompact) {
+            .scrollEdgeEffectStyle(.soft,for:.top)
+            .safeAreaBar(edge:.top,spacing:0) {
+                BrowseHeader(compact:homeCompact,reduction:reduction) {
                     Button {
                         editing = false
                         searchPresented = false
@@ -435,13 +444,12 @@ struct Home: View {
         ScrollView {
             posterGrid(library.likes,columns:gridColumns,placement:.likes)
         }
-        .scrollEdgeEffectHidden(true,for:.top)
         .scrollDismissesKeyboard(.immediately)
         .overlay {
             if library.likes.isEmpty {
                 ContentUnavailableView {
                     Label("No Likes Yet",systemImage:"heart")
-                } description: { Text("Press and hold a title to like it.") } actions: {
+                } description: { Text("Open a title and tap the heart to like it.") } actions: {
                     Button("Browse Titles") { likedOnly = false }.buttonStyle(.glass)
                 }
             }
@@ -463,6 +471,11 @@ struct Home: View {
                         Text(t.name).font(.subheadline.bold()).lineLimit(2)
                         ReleaseBadge(title:t,placement:placement)
                     }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+                .onScrollVisibilityChange(threshold:0.5) { visible in
+                    if visible && placement == .home && !likedOnly && phase == .home && !showingCloud && detail == nil {
+                        library.saw(t)
+                    }
                 }
             }
         }.padding(.horizontal,AppLayout.margin).padding(.top,8)
@@ -498,8 +511,6 @@ struct Home: View {
                 }
             }
             .listStyle(.plain).scrollDismissesKeyboard(.immediately)
-            .scrollEdgeEffectHidden(true,for:.top)
-            .contentMargins(.top,22,for:.scrollContent)
         }
     }
     private var results: some View {
@@ -555,8 +566,6 @@ struct Home: View {
             }
         }
         .listStyle(.plain)
-        .scrollEdgeEffectHidden(true,for:.top)
-        .contentMargins(.top,24,for:.scrollContent)
         // Keep the final direct-search action clear of the floating controls.
         .contentMargins(.bottom, actionBarHeight + 20, for:.scrollContent)
         .scrollDismissesKeyboard(.immediately)
@@ -575,20 +584,14 @@ struct Home: View {
             }
             .buttonStyle(PosterPress())
             .contextMenu {
-                Button("Show Details",systemImage:"info.circle") { open(t,from:origin) }
-                Button(library.sourceAction(for:t),systemImage:"magnifyingglass") {
-                    library.remember(term)
-                    editing = false
-                    sources = t
-                }
-                Button(library.liked(t) ? "Unlike" : "Like",systemImage:library.liked(t) ? "heart.slash" : "heart") { library.toggle(t) }
-                Button("Copy Title",systemImage:"doc.on.doc") { UIPasteboard.general.string = t.name }
-                ShareLink(item:"\(t.name) · \(t.caption)")
+                Button("Show More Like This",systemImage:"hand.thumbsup") { library.learn(.more,from:t) }
+                Button("Not Interested",systemImage:"hand.thumbsdown") { library.learn(.hide,from:t) }
             }
         }
     }
     private func open(_ title:Title,from origin:PosterOrigin) {
         library.remember(term)
+        library.learn(phase == .results ? .searched : .opened,from:title)
         editing = false
         detail = (title,origin)
     }

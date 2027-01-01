@@ -28,6 +28,10 @@ enum DetailSwipePolicy {
 }
 
 enum CloudSwipePolicy {
+    static func starts(_ motion:CGPoint,rightToLeft:Bool) -> Bool {
+        DetailSwipePolicy.starts(CGPoint(x:rightToLeft ? -motion.x : motion.x,y:motion.y))
+    }
+
     static func progress(translation:CGFloat,width:CGFloat) -> CGFloat {
         guard width > 0 else { return 0 }
         return min(1,max(0,translation / width))

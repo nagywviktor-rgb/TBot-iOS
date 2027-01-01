@@ -24,7 +24,6 @@ struct BrowseControls: ViewModifier {
 
     func body(content:Content) -> some View {
         content
-            .scrollEdgeEffectHidden(true,for:.top)
             .onScrollPhaseChange { _,phase in
                 tracking.scrolling = phase == .interacting || phase == .decelerating
             }
@@ -42,10 +41,26 @@ struct BrowseControls: ViewModifier {
     }
 }
 
+// A clear hit surface behind controls intercepts misses without adding a
+// VoiceOver element or extending the button actions into the safe areas.
+struct ControlGuard: View {
+    var body: some View {
+        Color.clear.contentShape(Rectangle()).onTapGesture {}.accessibilityHidden(true)
+    }
+}
+
+enum HeaderDepth {
+    static let bar:CGFloat = 56
+    static func reduction(_ safeTop:CGFloat) -> CGFloat {
+        min(bar - 1,(bar + safeTop) * 0.20)
+    }
+}
+
 // This inset is present at the same height in both states. Only its visual
 // contents move, so neither navigation nor a reversal changes the scroll origin.
 struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
     let compact: Bool
+    let reduction: CGFloat
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let heading: () -> Heading
     @ViewBuilder let trailing: () -> Trailing
@@ -68,25 +83,28 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
             .tint(.primary)
         }
         .padding(.horizontal,18)
-        .frame(maxWidth:.infinity,minHeight:56)
+        .frame(maxWidth:.infinity,minHeight:HeaderDepth.bar)
+        .background { ControlGuard().padding(.bottom,-8).ignoresSafeArea(edges:[.top,.horizontal]) }
+        // The scroll view supplies the blur. Only measure the area covered by
+        // the bar for the poster transition, without drawing a second material.
         .background {
-            // Extend only the material. Keep the controls and scroll inset fixed.
-            GeometryReader { bounds in
-                DetailGlass(canvas:Color(uiColor:.systemBackground),header:true)
-                    .frame(width:bounds.size.width,
-                           height:max(bounds.size.height + 40,bounds.size.width * 0.42))
+            if let onGlassFrame {
+                Color.clear
                     .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { frame in
-                        onGlassFrame?(frame)
+                        onGlassFrame(CGRect(origin:frame.origin,size:CGSize(width:frame.width,height:max(0,frame.height - reduction))))
                     }
+                    .ignoresSafeArea(edges:.top)
+                    .allowsHitTesting(false)
             }
-            .ignoresSafeArea(edges:.top)
-            .allowsHitTesting(false)
         }
         .opacity(compact ? 0 : 1)
         .offset(y:compact && !reduced ? -14 : 0)
         .animation(reduced ? nil : Motion.browse(compact:compact),value:compact)
         .allowsHitTesting(!compact)
         .accessibilityHidden(compact)
+        // Shorten the native scroll-edge region only. Content margins below
+        // return this exact space to the list and the controls keep their size.
+        .padding(.bottom,-reduction)
     }
 }
 
@@ -204,11 +222,18 @@ private struct CloudBackSwipe: UIGestureRecognizerRepresentable {
     let changed: (CGFloat) -> Void
     let finished: (Bool) -> Void
 
-    // A list pan can begin before the edge recognizer, especially when a
-    // thumb moves slightly vertically at first.
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ recognizer:UIGestureRecognizer) -> Bool {
+            guard let pan = recognizer as? UIScreenEdgePanGestureRecognizer else { return false }
+            let delta = pan.translation(in:nil)
+            let motion = delta == .zero ? pan.velocity(in:nil) : delta
+            return CloudSwipePolicy.starts(motion,rightToLeft:pan.edges.contains(.right))
+        }
+
+        // The list waits for the edge gesture to fail. Once a back swipe
+        // begins, vertical movement cannot start a scroll on the same touch.
         func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,
-                               shouldRecognizeSimultaneouslyWith other:UIGestureRecognizer) -> Bool {
+                               shouldBeRequiredToFailBy other:UIGestureRecognizer) -> Bool {
             guard let scroll = other.view as? UIScrollView else { return false }
             return other === scroll.panGestureRecognizer
         }

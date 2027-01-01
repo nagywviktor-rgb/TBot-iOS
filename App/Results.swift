@@ -991,6 +991,7 @@ private extension ReleaseActions {
                 throw Failure(reason.isEmpty ? "Cloud rejected this save." : reason)
             }
             confirm(duplicate:duplicate)
+            library.learn(.saved,from:title)
             if !release.sources.contains("AList") || sourceKey.privateVersion == library.privateVersion {
                 library.receipts.record(release,for:sourceKey,provider:p,session:session)
             }

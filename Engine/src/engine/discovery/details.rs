@@ -109,6 +109,11 @@ impl Service {
         out.insert("runtime".into(), positive(raw.get("runtime")));
         out.insert("seasonCount".into(), positive(raw.get("number_of_seasons")));
         out.insert("cast".into(), Value::Array(cast));
+        out.insert("directorIDs".into(), raw[credits]["directorIDs"].clone());
+        out.insert(
+            "airedSeason".into(),
+            raw["last_episode_to_air"]["season_number"].clone(),
+        );
         out.insert("related".into(), titles(&related));
         out.insert("stale".into(), json!(truthy(raw.get("stale"))));
         if truthy(raw.get("cacheRefreshing")) {

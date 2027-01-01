@@ -177,6 +177,16 @@ fn normalize_watchlist(raw: &Value, kind: &str, date: &str) -> Option<Title> {
         artwork(or(&[g("backdropPath"), g("backdrop_path")])),
     );
     out.insert("genres".into(), Value::Array(genres));
+    out.insert("language".into(), json!(string(g("original_language"))));
+    let countries: Vec<_> = g("origin_country")
+        .or_else(|| g("production_countries"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().or_else(|| v["iso_3166_1"].as_str()))
+        .take(4)
+        .collect();
+    out.insert("countries".into(), json!(countries));
     out.insert(
         "rating".into(),
         num(clamp(
@@ -340,7 +350,20 @@ fn json_size(value: &Value) -> usize {
 fn without_crew(mut value: Value) -> Value {
     for credits in ["credits", "aggregate_credits", "combined_credits"] {
         if let Some(credits) = value.get_mut(credits).and_then(Value::as_object_mut) {
-            credits.remove("crew");
+            if let Some(Value::Array(crew)) = credits.remove("crew") {
+                let directors: Vec<_> = crew
+                    .iter()
+                    .filter(|c| {
+                        c["job"] == "Director"
+                            || c["jobs"]
+                                .as_array()
+                                .is_some_and(|jobs| jobs.iter().any(|j| j["job"] == "Director"))
+                    })
+                    .filter_map(|c| c["id"].as_u64())
+                    .take(5)
+                    .collect();
+                credits.insert("directorIDs".into(), json!(directors));
+            }
         }
     }
     value

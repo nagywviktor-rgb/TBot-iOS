@@ -313,6 +313,14 @@ actor CloudArtCache {
     let displayName: String
     let release: CloudRelease
     let seriesID: String?
+    let savedTitle:Title?
+    static func identify(_ art:CloudArt,release:CloudRelease) -> Title? {
+        guard let media = art.mediaType, ["movie","tv"].contains(media),
+              let id = Int(art.mediaID ?? ""), (1...Int(UInt32.max)).contains(id) else { return nil }
+        let season = release.part?.last ?? 0
+        return Title(id:"\(media):\(id)",name:art.title,kind:media == "tv" ? "series" : "movie",
+                     seasons:(1...999).contains(season) ? [season] : [],tmdbID:id)
+    }
     var imageKey: String?
     var needsArtwork: Bool
     var posterPath: String
@@ -341,6 +349,7 @@ actor CloudArtCache {
         let raw = o.str("name")
         let parsed = CloudRelease(raw)
         release = parsed
+        savedTitle = cached.flatMap { Self.identify($0,release:parsed) }
         let heading = cached.flatMap { art -> String? in
             guard !art.title.isEmpty else { return nil }
             if art.selected != true && parsed.title != raw &&

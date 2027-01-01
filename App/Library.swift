@@ -52,73 +52,16 @@ enum Engine {
     }
 }
 
-struct Title: Identifiable, Hashable, Codable {
-    let id: String
-    var name: String
-    var kind = "movie"
-    var year = ""
-    var genre = ""
-    var duration = ""
-    var overview = ""
-    var artwork = ""
-    var logo = ""
-    var poster = ""
-    var seasons = [Int]()
-    // Video lists can be incomplete. Only the provider's dated series summary
-    // can supply a maximum, and saved Likes can outlive that evidence.
-    var seasonSummaryDate: Date?
-    var trustedSeasonCount:Int? {
-        guard series, tmdbID != nil, let date = seasonSummaryDate,
-              (0...86_400).contains(Date().timeIntervalSince(date)) else { return nil }
-        return seasons.max()
-    }
-    var series: Bool { kind == "series" }
-    var image: String { poster.isEmpty && id.hasPrefix("tt") ? "https://images.metahub.space/poster/small/\(id)/img" : poster }
-    var tmdbID: Int?
-    var rating: Double?
-    var media: String { series ? "tv" : "movie" }
-    var category: String { series ? "TV Show" : "Movie" }
-    var caption: String { [year,category].filter { !$0.isEmpty }.joined(separator:" · ") }
-    var key: String { tmdbID.map { "\(media):\($0)" } ?? id }
-
-    static func tmdb(_ o: Object) -> Title? {
-        let type = o.str("mediaType").isEmpty ? o.str("type") : o.str("mediaType")
-        guard let n = Int(o.str("id")), n > 0, !o.str("title").isEmpty,
-              ["Movies","TV Shows","movie","tv"].contains(type) else { return nil }
-        let tv = type == "tv" || type == "TV Shows"
-        let reported = Int(o.str("seasonCount")) ?? 0
-        let count = tv && (1...999).contains(reported) && o["stale"] as? Bool != true ? reported : 0
-        let genres = (o["genreNames"] as? [String] ?? []).prefix(3).joined(separator:" · ")
-        let minutes = Int(o.str("runtime")) ?? 0
-        let poster = artURL(o.str("posterPath"))
-        return Title(id:"\(tv ? "tv" : "movie"):\(n)", name:o.str("title"),kind:tv ? "series" : "movie",
-                     year:o.str("year"),genre:genres,duration:minutes > 0 ? "\(minutes) min" : "",
-                     overview:o.str("overview"),artwork:artURL(o.str("backdropPath"),size:"w780"),
-                     poster:poster.isEmpty ? artURL(o.str("poster")) : poster,
-                     seasons:count > 0 ? Array(1...count) : [],seasonSummaryDate:count > 0 ? Date() : nil,tmdbID:n,rating:Double(o.str("rating")))
-    }
-    static func parse(_ o: Object) -> Title? {
-        let id = o.str("id")
-        guard id.range(of:"^tt[0-9]+$",options:.regularExpression) != nil, !o.str("name").isEmpty else { return nil }
-        let seasonList = Set(o.rows("videos").compactMap { Int($0.str("season")) }.filter { $0 > 0 })
-        let genres = (o["genres"] ?? o["genre"]) as? [String]
-        return Title(id:id,name:o.str("name"),kind:o.str("type"),year:String((o.str("releaseInfo").isEmpty ? o.str("year") : o.str("releaseInfo")).prefix(4)),genre:genres?.first ?? "",duration:o.str("runtime"),overview:o.str("description"),artwork:o.str("background"),logo:o.str("logo"),poster:o.str("poster"),seasons:seasonList.sorted(),tmdbID:Int(o.str("moviedb_id")),rating:Double(o.str("imdbRating")))
-    }
-}
-func artURL(_ path:String,size:String = "w500") -> String {
-    if path.hasPrefix("https://image.tmdb.org/") { return path }
-    return path.hasPrefix("/") ? "https://image.tmdb.org/t/p/\(size)\(path)" : ""
-}
 enum Catalog {
-    static func feedPage(_ page:Int,existing:[Title]) async throws -> (rows:[Title],next:Int?,warning:String) {
-        let params = ["media":"all","sort":"recommended","page":String(page),
+    static func feedPage(_ page:Int,existing:[Title],profile:TasteProfile) async throws -> (rows:[Title],next:Int?,warning:String) {
+        var params = ["media":"all","sort":"recommended","page":String(page),
                       "refresh":page == 1 && !existing.isEmpty ? "1" : "0"]
+        params["person"] = profile.person(page:page)
         let data = try await Engine.call("/api/discovery/feed",params)
         let rows = data.rows("items").compactMap(Title.tmdb)
-        let updated = unique((page == 1 ? [] : existing) + rows)
         let next = Int(data.str("nextPage"))
         let warning = data["stale"] as? Bool == true ? "Showing cached titles." : data.str("warning")
-        return (updated,!rows.isEmpty && (next ?? 0) > page ? next : nil,warning)
+        return (rows,!rows.isEmpty && (next ?? 0) > page ? next : nil,warning)
     }
 
     static func matches(_ query:String) async -> (rows:[Title],notice:String) {
@@ -170,6 +113,92 @@ enum Catalog {
 
 @Observable @MainActor final class Library {
     var feed = [Title]()
+    let taste = TasteStore()
+    @ObservationIgnored private var related = [String:[Title]]()
+    @ObservationIgnored private var suggestionsTask:Task<Void,Never>?
+    @ObservationIgnored private var rankingTask:Task<Void,Never>?
+    @ObservationIgnored private var visited = Set<String>()
+
+    func replaceTaste(_ profile:TasteProfile) {
+        suggestionsTask?.cancel()
+        rankingTask?.cancel()
+        related = [:]
+        visited = []
+        taste.replace(with:profile)
+        loadID = UUID()
+        refreshing = false
+        feed = []
+        nextPage = nil
+        Task { await reload() }
+    }
+
+    func saw(_ title:Title) {
+        visited.insert(title.key)
+        taste.record(.seen,title)
+    }
+
+    func learn(_ action:TasteAction,from title:Title) {
+        guard title.id != "query" else { return }
+        taste.record(action,title)
+        if action == .hide { feed.removeAll { $0.key == title.key } }
+        if action == .more || action == .like || action == .saved { expandPool(prefer:title.key) }
+        adjustUnseen()
+    }
+
+    func details(_ title:Title, data:Object) {
+        guard taste.profile.entries[title.key] != nil else { return }
+        let matches = data.rows("related").compactMap(Title.tmdb)
+        if data["stale"] as? Bool != true { taste.enrich(title,related:matches) }
+        if related.count >= 10 { related = [:] }
+        related[title.key] = matches + (taste.profile.entries[title.key]?.returning == true ? [title] : [])
+        adjustUnseen()
+    }
+
+    // Use a handful of cached or asynchronously loaded detail responses. A slow
+    // recommendation lookup must never hold up the first page or a tap.
+    private func expandPool(prefer:String? = nil) {
+        suggestionsTask?.cancel()
+        suggestionsTask = Task {
+            let profile = taste.profile
+            var keys = await Task.detached(priority:.utility) { profile.seeds(at:Date()) }.value
+            if let prefer, prefer.contains(":") { keys = [prefer] + keys.filter { $0 != prefer } }
+            for key in keys.prefix(4) {
+                guard !Task.isCancelled else { return }
+                guard TasteProfile.validKey(key), related[key] == nil else { continue }
+                let path = key.replacingOccurrences(of:":",with:"/")
+                guard let data = try? await Engine.call("/api/discovery/title/" + path),
+                      !Task.isCancelled, let title = Title.tmdb(data), title.key == key else { continue }
+                details(title,data:data)
+            }
+        }
+    }
+
+    private var extraCandidates:[Title] {
+        related.flatMap { key,items -> [Title] in
+            guard let interest = taste.profile.entries[key], interest.strength(Date()) > 0 else { return [] }
+            return items
+        }
+    }
+
+    private func adjustUnseen() {
+        rankingTask?.cancel()
+        rankingTask = Task {
+            do { try await Task.sleep(for:.milliseconds(320)) } catch { return }
+            guard !loading, !feed.isEmpty else { return }
+            // Freeze every poster through the last visible row plus a buffer.
+            let start = min(feed.count,(feed.lastIndex { visited.contains($0.key) } ?? 0) + 7)
+            let prefix = Array(feed.prefix(start))
+            let tail = Array(feed.dropFirst(start))
+            let pool = Array(tail.prefix(240)) + extraCandidates
+            let keep = Set((prefix + Array(tail.dropFirst(240))).map(\.key))
+            let profile = taste.profile
+            let rows = await Task.detached(priority:.utility) { profile.rank(pool,excluding:keep) }.value
+            guard !Task.isCancelled, !loading, feed.count == start + tail.count else { return }
+            let fresh = rows.prefix(min(240,tail.count) + 16)
+            guard !tail.prefix(fresh.count).contains(where:{ visited.contains($0.key) }) else { return }
+            feed = prefix + Array(fresh) + Array(tail.dropFirst(240))
+        }
+    }
     var nextPage: Int?
     var pageNeedsRetry = false
     var feedWarning = ""
@@ -263,6 +292,7 @@ enum Catalog {
             try await Engine.boot()
             sources = try await Engine.call("/mobile/sources")["sources"] as? [String] ?? []
             if !sources.isEmpty { disabled.formIntersection(sources) }
+            await taste.load(likes:likes)
             ready = true
             await reload()
         } catch { self.error = error.localizedDescription }
@@ -281,15 +311,29 @@ enum Catalog {
         refreshing = page == 1
         loading = true
         defer { if loadID == id { loading = false; refreshing = false } }
-        let update = try? await Catalog.feedPage(page,existing:feed)
+        rankingTask?.cancel()
+        if page == 1 { suggestionsTask?.cancel() }
+        let update = try? await Catalog.feedPage(page,existing:feed,profile:taste.profile)
         guard loadID == id, !Task.isCancelled else { return }
         if let updated = update, !updated.rows.isEmpty {
             feedWarning = updated.warning
             if page == 1 && !feed.isEmpty && !updated.warning.isEmpty { return }
+            let profile = taste.profile
+            let previous = page == 1 ? [] : feed
+            let pool = updated.rows + extraCandidates
+            let ranked = await Task.detached(priority:.userInitiated) {
+                profile.rank(pool,excluding:Set(previous.map(\.key)))
+            }.value
+            guard loadID == id, !Task.isCancelled else { return }
+            if page == 1 { visited = [] }
             nextPage = updated.next
             // Don't continuously fetch if the next page only repeated existing titles.
-            pageNeedsRetry = page > 1 && updated.rows.count == feed.count && nextPage != nil
-            feed = updated.rows
+            pageNeedsRetry = page > 1 && ranked.isEmpty && nextPage != nil
+            feed = (page == 1 ? [] : feed) + ranked.filter { taste.profile.entries[$0.key]?.suppressed != true }
+            if page == 1 {
+                related = [:]
+                expandPool()
+            }
             return
         }
         if page == 1 {
@@ -301,7 +345,15 @@ enum Catalog {
             let titles = alternate.rows
             guard loadID == id, !Task.isCancelled else { return }
             feedWarning = titles.isEmpty ? "Titles are temporarily unavailable." : "Showing alternate catalog results."
-            if !titles.isEmpty { feed = titles; nextPage = nil; pageNeedsRetry = false }
+            if !titles.isEmpty {
+                let profile = taste.profile
+                let rows = await Task.detached { profile.rank(titles) }.value
+                guard loadID == id, !Task.isCancelled else { return }
+                visited = []
+                feed = rows
+                nextPage = nil
+                pageNeedsRetry = false
+            }
         } else { pageNeedsRetry = true }
     }
     func liked(_ t: Title) -> Bool { likedIDs.contains(t.id) || likedKeys.contains(t.key) }
@@ -316,6 +368,7 @@ enum Catalog {
             likedKeys.insert(t.key)
             likedIDs.insert(t.id)
         }
+        learn(liked(t) ? .like : .unlike,from:t)
         // Serialize writes so rapid taps can't persist an older snapshot last.
         likeWrites.async { [likes] in
             if let data = try? JSONEncoder().encode(likes) {

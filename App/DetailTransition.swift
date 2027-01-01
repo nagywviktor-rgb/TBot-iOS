@@ -228,7 +228,6 @@ struct PosterZoom: ViewModifier, Animatable {
 // The native material comes into focus before the canvas becomes opaque.
 struct DetailGlass: View {
     let canvas: Color
-    var header = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     static func ease(_ x:CGFloat) -> CGFloat {
@@ -241,7 +240,7 @@ struct DetailGlass: View {
         return Gradient.Stop(color:.black.opacity(Double(ease(t))),location:t)
     })
 
-    // Match the moving poster to the same reversed fade used over the grid.
+    // The moving copy fades out where it overlaps the native top bar.
     static func tintMask(header:Bool,top:CGFloat = 0,height:CGFloat = 1) -> LinearGradient {
         LinearGradient(gradient:ramp,
                        startPoint:UnitPoint(x:0.5,y:top + (header ? height : 0)),
@@ -253,12 +252,12 @@ struct DetailGlass: View {
             ZStack {
                 if !reduceTransparency {
                     Rectangle().fill(.ultraThinMaterial)
-                        .mask(LinearGradient(gradient:Self.ramp,startPoint:header ? .bottom : .top,
-                                             endPoint:UnitPoint(x:0.5,y:header ? 0.38 : 0.62)))
+                        .mask(LinearGradient(gradient:Self.ramp,startPoint:.top,
+                                             endPoint:UnitPoint(x:0.5,y:0.62)))
                 }
-                canvas.mask(Self.tintMask(header:header))
+                canvas.mask(Self.tintMask(header:false))
             }
-            .frame(height:proxy.size.height * (header ? 1 : 0.58))
+            .frame(height:proxy.size.height * 0.58)
             .frame(maxHeight:.infinity,alignment:.bottom)
         }
         .allowsHitTesting(false)

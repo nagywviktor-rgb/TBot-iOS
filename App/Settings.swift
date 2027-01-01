@@ -31,6 +31,9 @@ struct SettingsScreen: View {
 
                 Section {
                     NavigationLink {
+                        RecommendationSettings()
+                    } label: { Label("Recommendations",systemImage:"sparkles") }
+                    NavigationLink {
                         sourceSettings
                     } label: {
                         LabeledContent {
