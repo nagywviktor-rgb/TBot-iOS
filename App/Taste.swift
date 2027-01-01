@@ -36,7 +36,7 @@ extension Title {
         if traits?.genres.isEmpty != false && !genre.isEmpty { features["category:" + genre.lowercased()] = 0.8 }
         // Stable hashes keep plot text out of the backup. Only use catalog descriptions.
         for word in overview.lowercased().split(whereSeparator:{ !$0.isLetter }).filter({ $0.count >= 6 }).prefix(18) {
-            let token = word.utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+            let token = String(word).utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }
             features["topic:\(token)"] = 0.32
         }
         return features
