@@ -49,7 +49,7 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let heading: () -> Heading
     @ViewBuilder let trailing: () -> Trailing
-    var onGlassEdge: ((CGFloat) -> Void)? = nil
+    var onGlassFrame: ((CGRect) -> Void)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
@@ -71,18 +71,48 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
         .frame(maxWidth:.infinity,minHeight:56)
         .background {
             // Extend only the material. Keep the controls and scroll inset fixed.
-            Rectangle().fill(.regularMaterial)
-                .ignoresSafeArea(edges:.top)
-                .onGeometryChange(for:CGFloat.self) { $0.frame(in:.global).maxY } action: { edge in
-                    onGlassEdge?(edge)
-                }
-                .padding(.bottom,-3)
+            GeometryReader { bounds in
+                DeepGlass()
+                    .frame(width:bounds.size.width,
+                           height:max(bounds.size.height + 40,bounds.size.width * 0.42))
+                    .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { frame in
+                        onGlassFrame?(frame)
+                    }
+            }
+            .ignoresSafeArea(edges:.top)
+            .allowsHitTesting(false)
         }
         .opacity(compact ? 0 : 1)
         .offset(y:compact && !reduced ? -14 : 0)
         .animation(reduced ? nil : Motion.browse(compact:compact),value:compact)
         .allowsHitTesting(!compact)
         .accessibilityHidden(compact)
+    }
+}
+
+struct DeepGlass: View {
+    var bottom = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        let canvas = Color(uiColor:.systemBackground)
+        ZStack {
+            if reduceTransparency {
+                canvas
+            } else {
+                Rectangle().fill(.regularMaterial)
+                LinearGradient(stops:[
+                    .init(color:canvas.opacity(0.93),location:0),
+                    .init(color:canvas.opacity(0.77),location:0.40),
+                    .init(color:canvas.opacity(0.54),location:0.58),
+                    .init(color:canvas.opacity(0),location:0.92)
+                ],startPoint:.top,endPoint:.bottom)
+            }
+        }
+        .mask(LinearGradient(gradient:PosterZoom.headerFade,startPoint:.top,endPoint:.bottom))
+        .scaleEffect(x:1,y:bottom ? -1 : 1)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

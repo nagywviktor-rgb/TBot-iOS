@@ -17,6 +17,17 @@ enum Provider: String, CaseIterable, Identifiable {
     var capacity = CloudCapacity.checking
 }
 
+enum SignInWindow {
+    // Guangyapan returns an absolute expiry in milliseconds. 115 returns a
+    // request timestamp, so display our own 55 x 2 second polling window.
+    static func deadline(provider:Provider,time:String,now:Date) -> Date {
+        if provider == .guangya, let ms = Double(time), ms.isFinite, ms > 0 {
+            return Date(timeIntervalSince1970:ms / 1000)
+        }
+        return now.addingTimeInterval(110)
+    }
+}
+
 enum CloudCapacity: Equatable {
     case checking, unavailable
     case available(fractionFree:Double, remaining:String, total:String)
@@ -374,13 +385,17 @@ struct CloudGroup: Identifiable {
         first = files[0]
         fileIDs = files.map { ObjectIdentifier($0) }
         sections = Self.makeSections(files)
-        summary = Self.makeSummary(files)
+        summary = Self.makeSummary(files,sections:sections)
     }
 
     var bytes:String { bytesForDisplay(expanded:true) }
 
     func bytesForDisplay(expanded:Bool) -> String {
-        if files.count == 1 { return first.bytes }
+        Self.combinedSize(files,expanded:expanded)
+    }
+
+    private static func combinedSize(_ files:[CloudFile],expanded:Bool) -> String {
+        if files.count == 1 { return files[0].bytes }
         var total: Int64 = 0
         var pending = false
         for file in files {
@@ -399,6 +414,25 @@ struct CloudGroup: Identifiable {
     struct Section: Identifiable {
         let id:Int
         var rows:[CloudFile]
+        var bytes:String { CloudGroup.combinedSize(rows,expanded:true) }
+        var seasonLabel:String? {
+            guard id != Int.max, rows.allSatisfy({ $0.release.part?.last == id }) else { return nil }
+            return "Season \(id)"
+        }
+        var episodeCount:Int? {
+            var episodes = IndexSet()
+            for row in rows {
+                guard let part = row.release.part, let number = part.number else {
+                    return nil
+                }
+                episodes.insert(integersIn:number...max(number,part.end ?? number))
+            }
+            return episodes.count
+        }
+        var countLabel:String {
+            guard let count = episodeCount else { return rows.count == 1 ? "1 item" : "\(rows.count) items" }
+            return count == 1 ? "1 episode" : "\(count) episodes"
+        }
     }
     private static func makeSections(_ files:[CloudFile]) -> [Section] {
         let sorted = files.sorted { a,b in
@@ -419,10 +453,11 @@ struct CloudGroup: Identifiable {
         return result
     }
 
-    private static func makeSummary(_ files:[CloudFile]) -> String {
+    private static func makeSummary(_ files:[CloudFile],sections:[Section]) -> String {
         let parts = files.compactMap { $0.release.part }
         if parts.count == files.count && parts.allSatisfy({ $0.number != nil }) {
-            return "\(files.count) episodes"
+            let count = sections.reduce(0) { $0 + ($1.episodeCount ?? 0) }
+            return count == 1 ? "1 episode" : "\(count) episodes"
         }
         if parts.count == files.count && parts.allSatisfy({ $0.number == nil && $0.season == $0.last && $0.season != Int.max }) {
             let count = Set(parts.map(\.season)).count

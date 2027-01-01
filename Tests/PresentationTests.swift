@@ -100,12 +100,50 @@ struct PresentationTests {
             precondition(MiniAccount.migrate(Data(bad.utf8)) { _ in fatalError() } == nil)
         }
 
+        for series in [false,true] {
+            precondition(TitleFilter.all.accepts(series:series))
+            precondition(TitleFilter.shows.accepts(series:series) == series)
+            precondition(TitleFilter.movies.accepts(series:series) != series)
+        }
+        let startQR = Date(timeIntervalSince1970:100)
+        precondition(SignInWindow.deadline(provider:.guangya,time:"145000",now:startQR).timeIntervalSince(startQR) == 45)
+        precondition(SignInWindow.deadline(provider:.yun,time:"145000",now:startQR).timeIntervalSince(startQR) == 110)
         let filename = "示例.Movie_Title.2160p.Blu-Ray.mkv"
         let release = Release(["id":"sample","title":filename,"size_bytes":156_590_000_000 as Int64])
         precondition(!release.inlineSize.contains(" ") && release.inlineSize != "Size\u{00a0}unknown")
         precondition(release.wrappingName.contains(".\u{200b}Movie_\u{200b}Title"))
         precondition(release.wrappingName.replacingOccurrences(of:"\u{200b}",with:"") == filename)
         precondition(release.name == filename)
+        precondition(release.readyLink == nil)
+        for pending in ["/resolve/1","Pending:sample"] {
+            precondition(Release(["magnet_link":pending]).readyLink == nil)
+        }
+        for ready in ["magnet:?xt=example","https://example.org/file"] {
+            precondition(Release(["magnet_link":ready]).readyLink == ready)
+        }
+        // A recycled row or a late completion must not share a different expansion's state.
+        let firstOpen = ReleaseActions(release)
+        let reopenedRow = ReleaseActions(release)
+        precondition(firstOpen.id != reopenedRow.id && !firstOpen.beginSave(.yun))
+        let initialAttempt = firstOpen.id
+        firstOpen.message = "Could not prepare link"
+        firstOpen.retryPreparation()
+        precondition(firstOpen.id != initialAttempt && firstOpen.message.isEmpty)
+        let retryAttempt = firstOpen.id
+        firstOpen.retryPreparation()
+        precondition(firstOpen.id == retryAttempt)
+        firstOpen.link = "MAGNET:?xt=example"
+        precondition(reopenedRow.link.isEmpty && !reopenedRow.isMagnet)
+        precondition(firstOpen.beginSave(.yun) && firstOpen.saving)
+        precondition(!firstOpen.beginSave(.guangya) && firstOpen.destination == .yun)
+        firstOpen.fail("Retry")
+        precondition(!firstOpen.saving && firstOpen.message == "Retry")
+        precondition(firstOpen.beginSave(.guangya) && firstOpen.message.isEmpty)
+        firstOpen.confirm(duplicate:true)
+        precondition(firstOpen.saved && firstOpen.duplicate && !firstOpen.saving)
+        precondition(!firstOpen.beginSave(.yun))
+        let copyOnly = ReleaseActions(Release(["magnet_link":"https://example.org/file"]))
+        precondition(!copyOnly.isMagnet && !copyOnly.beginSave(.yun))
         precondition(Release([:]).inlineSize == "Size\u{00a0}unknown")
         var rows = [Object]()
         for n in 1...25 {
@@ -199,6 +237,12 @@ struct PresentationTests {
         var receipts = CloudReceipts()
         receipts.activate(.yun,session:"old")
         receipts.record(Release(["id":"2","source":"C"]),for:known,provider:.yun,session:"old")
+        var twoAccounts = receipts
+        twoAccounts.activate(.guangya,session:"other")
+        twoAccounts.record(Release(["id":"2","source":"C"]),for:known,provider:.guangya,session:"other")
+        precondition(twoAccounts.destinations(for:known)["2"] == [.yun,.guangya])
+        twoAccounts.activate(.yun,session:"new")
+        precondition(twoAccounts.destinations(for:known)["2"] == [.guangya])
         retry.refresh()
         retry.updateReports(["A":["status":"completed","found":0], "B":["status":"failed"],
                              "C":["status":"timed_out","storageFailed":1]],retry:nil)
@@ -317,7 +361,11 @@ struct PresentationTests {
         let series = CloudGroup.collect(files)
         precondition(series.count == 1 && series[0].files.count == 2)
         precondition(series[0].bytes == ByteCountFormatter.string(fromByteCount:2000,countStyle:.file))
+        let firstSeason = series[0].sections[0]
+        precondition(firstSeason.seasonLabel == "Season 1" && firstSeason.countLabel == "2 episodes")
+        precondition(firstSeason.bytes == series[0].bytes)
         files[1].size = nil
+        precondition(firstSeason.bytes == "Calculating size…")
         precondition(series[0].bytesForDisplay(expanded:false) == "Expand for total size")
         precondition(series[0].bytesForDisplay(expanded:true) == "Calculating size…")
         files[1].size = Int64.max
@@ -329,6 +377,8 @@ struct PresentationTests {
             let match = CloudArt(title:"Example",poster:"/image.jpg",mediaType:media,mediaID:tmdb,imageKey:"\(media)/\(tmdb ?? "")")
             return CloudFile(data,provider:.guangya,listing:listing,art:[item.key:match])
         }
+        let rangeSeason = CloudGroup.collect([cloud("Show.S01E01-E04",id:"x"), cloud("Show.S01E03",id:"y")])
+        precondition(rangeSeason.count == 1 && rangeSeason[0].sections[0].episodeCount == 4)
         let s2 = cloud("Example.Season.2.1080p",id:"2")
         let s1 = cloud("[Group] Example.S01.2160p",id:"1",media:"tv",tmdb:"42")
         let s10 = cloud("Example.第十季",id:"10")

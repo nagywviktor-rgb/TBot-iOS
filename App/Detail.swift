@@ -34,11 +34,46 @@ private struct DetailDragLayer: ViewModifier {
     }
 }
 
+// Measure both layouts at the actual text width, including Dynamic Type.
+private struct Synopsis: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var expanded = false
+    @State private var fullHeight:CGFloat = 0
+    @State private var previewHeight:CGFloat = 0
+
+    private func paragraph(_ limit:Int?) -> some View {
+        Text(text).lineSpacing(4).lineLimit(limit)
+            .fixedSize(horizontal:false,vertical:true)
+            .frame(maxWidth:.infinity,alignment:.leading)
+    }
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:0) {
+            paragraph(expanded ? nil : 4)
+                .background {
+                    paragraph(nil).hidden()
+                        .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+                }
+                .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { height in
+                    if !expanded { previewHeight = height }
+                }
+            if expanded || fullHeight > previewHeight + 0.5 {
+                Button(expanded ? "Less" : "More") {
+                    withAnimation(reduced ? nil : Motion.disclosure) { expanded.toggle() }
+                }
+                .font(.subheadline.weight(.semibold))
+                .frame(minWidth:44,minHeight:44,alignment:.leading)
+            }
+        }
+    }
+}
+
 struct Detail: View {
     @State var title: Title
     let origin: PosterOrigin
     let safeArea: EdgeInsets
-    let glassBottom: CGFloat?
+    let headerGlass: CGRect?
     let glassTop: CGFloat?
     let visible: Bool
     let dismiss: () -> Void
@@ -46,6 +81,8 @@ struct Detail: View {
     let showCloud: () -> Void
     @Environment(Library.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ScaledMetric(relativeTo:.caption) private var castWidth:CGFloat = 112
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var progress: CGFloat = 0
     @State private var dismissal: CGFloat = 0
     @State private var startFrame: CGRect?
@@ -72,7 +109,9 @@ struct Detail: View {
                               width:max(1,bounds.width - left - right),
                               height:max(1,bounds.height - top - bottom))
             ZStack(alignment:.topLeading) {
-                DetailBackground(poster:origin.image,backdrop:backdrop,active:visible && !showStatus)
+                // Let the row settle before starting the separate backdrop drift.
+                DetailBackground(poster:origin.image,backdrop:backdrop,
+                                 active:visible && !showStatus && (!origin.fromList || fullyOpen))
                     .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal,fastClear:origin.fromList))
                     .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:true))
                     .contentShape(Rectangle())
@@ -82,7 +121,7 @@ struct Detail: View {
                     .background(Color(uiColor:.systemBackground))
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
                                          reduceMotion:reduceMotion,progress:progress,dismissal:dismissal,
-                                         glassBottom:glassBottom,glassTop:glassTop,
+                                         headerGlass:headerGlass,glassTop:glassTop,
                                          canvas:Color(uiColor:.systemBackground)))
                     .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:false))
                     .offset(x:left,y:top)
@@ -101,6 +140,11 @@ struct Detail: View {
             } finished: { dismiss in
                 if dismiss { close() } else { cancelDrag() }
             })
+        }
+        .background {
+            if !reduceMotion && visible && (!fullyOpen || closing) {
+                TransitionRefresh()
+            }
         }
         .accessibilityAction(.escape) { close() }
         .onAppear {
@@ -145,16 +189,7 @@ struct Detail: View {
                 header
                     .zIndex(0)
                 metadata
-                    .padding(.top,15)
-                    .background(alignment:.top) {
-                        VStack(spacing:0) {
-                            LinearGradient(colors:[.clear,Color(uiColor:.systemBackground)],
-                                           startPoint:.top,endPoint:.bottom)
-                                .frame(height:44)
-                            Color(uiColor:.systemBackground)
-                        }
-                        .padding(.top,-24)
-                    }
+                    .background(Color(uiColor:.systemBackground))
                     .zIndex(1)
             }.padding(.bottom,20)
         }
@@ -174,11 +209,13 @@ struct Detail: View {
 
     private var metadata: some View {
         VStack(spacing:15) {
-            VStack(spacing:10) {
+            VStack(spacing:7) {
                 Text(title.name).font(.largeTitle.bold()).multilineTextAlignment(.center).textSelection(.enabled)
                 Text([title.caption,title.genre,title.duration].filter { !$0.isEmpty }.joined(separator:" · "))
-                    .multilineTextAlignment(.center).font(.subheadline).foregroundStyle(.secondary)
-                HStack {
+                    .multilineTextAlignment(.center).font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                let layout = typeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(spacing:8)) : AnyLayout(HStackLayout(spacing:14))
+                layout {
                     if let score = title.rating, score > 0 {
                         Label(score.formatted(.number.precision(.fractionLength(1))),systemImage:"star.fill")
                             .font(.subheadline.bold()).foregroundStyle(.orange)
@@ -187,9 +224,9 @@ struct Detail: View {
                         HStack(spacing:6) { ReleaseBadge(title:title); Image(systemName:"chevron.down").font(.caption2.bold()) }
                     }.buttonStyle(.glass).accessibilityHint("Show release details")
                 }
-            }.padding(.horizontal).padding(.top,-15)
+            }.padding(.horizontal,20)
             if !title.overview.isEmpty {
-                Text(title.overview).lineSpacing(4).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20)
+                Synopsis(text:title.overview).id(title.overview).padding(.horizontal,20)
             }
             if loading { ProgressView() }
             if failed {
@@ -230,13 +267,7 @@ struct Detail: View {
             }
         }
         .frame(maxWidth:.infinity)
-        // Fade the overscanned artwork itself to the card's single background.
-        // Leave the last pixels clear even at fractional zoom scales.
         .clipped()
-        .mask {
-            LinearGradient(colors:[.black,.clear],startPoint:UnitPoint(x:0.5,y:0.65),
-                           endPoint:UnitPoint(x:0.5,y:0.98))
-        }
         .visualEffect { [reduceMotion] content, geometry in
             // On overscroll at top, stretch upward from the bottom edge.
             // On downward scroll, trail the backdrop at half speed so text rises over it.
@@ -251,6 +282,8 @@ struct Detail: View {
                 .offset(y:reduceMotion ? -pull : parallax)
                 .opacity(1 - dim)
         }
+        // Keep the glass anchored to the title while the artwork moves behind it.
+        .overlay { DetailGlass(canvas:Color(uiColor:.systemBackground)) }
         .accessibilityHidden(true)
     }
 
@@ -261,13 +294,13 @@ struct Detail: View {
                     Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
                         .font(.headline).foregroundStyle(.white)
                         .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(maxWidth:.infinity,minHeight:48)
+                        .frame(maxWidth:.infinity,minHeight:AppLayout.actionHeight)
                         .background(.blue,in:Capsule())
                         .contentShape(Capsule())
                 }
                 .glassEffect(.regular.interactive(),in:.capsule)
                 Button(action:showCloud) {
-                    Image(systemName:"icloud").font(.title3).frame(width:48,height:48).contentShape(Circle())
+                    Image(systemName:"icloud").font(.title3).frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight).contentShape(Circle())
                 }
                 .glassEffect(.regular.interactive(),in:.circle)
                 .accessibilityLabel("Cloud")
@@ -275,16 +308,18 @@ struct Detail: View {
             .buttonStyle(.plain)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
-        .padding(.horizontal,14).padding(.top,8)
+        .padding(.horizontal,AppLayout.margin).padding(.top,8)
         .padding(.bottom,safeArea.bottom > 70 ? 22 : max(12,safeArea.bottom - 12))
-        .background(Color(uiColor:.systemBackground))
+        .background {
+            DeepGlass(bottom:true).padding(.top,-40)
+        }
     }
 
     private var credits: some View {
         VStack(alignment:.leading,spacing:12) {
             Text("Cast").font(.title2.bold()).padding(.horizontal,20)
             ScrollView(.horizontal) {
-                LazyHStack(alignment:.top,spacing:14) {
+                LazyHStack(alignment:.top,spacing:10) {
                     ForEach(cast.indices,id:\.self) { i in
                         let person = cast[i]
                         VStack(spacing:5) {
@@ -292,11 +327,15 @@ struct Detail: View {
                                 if let image = phase.image { image.resizable().scaledToFill() }
                                 else { Image(systemName:"person.fill").font(.title).foregroundStyle(.secondary) }
                             }.frame(width:74,height:74).background(.quaternary).clippedSurface(Circle())
-                            Text(person.str("name")).font(.caption.bold())
-                            Text(person.str("character")).font(.caption2).foregroundStyle(.secondary)
-                        }.multilineTextAlignment(.center).lineLimit(2).frame(width:92)
+                            Text(person.str("name")).font(.caption.bold()).lineLimit(2...)
+                            Text(person.str("character")).font(.caption2).foregroundStyle(.secondary).lineLimit(2...)
+                        }
+                        .multilineTextAlignment(.center)
+                        .frame(width:min(220,castWidth))
+                        .fixedSize(horizontal:false,vertical:true)
+                        .accessibilityElement(children:.combine)
                     }
-                }.padding(.horizontal,16)
+                }.padding(.horizontal,AppLayout.margin)
             }.scrollIndicators(.hidden)
         }
     }

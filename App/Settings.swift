@@ -3,6 +3,9 @@ import SwiftUI
 struct SettingsScreen: View {
     @Environment(Library.self) var library
     @AppStorage("appearance") var appearance = "System"
+    let openCloud: () -> Void
+    @AppStorage("cloudProvider") private var provider = Provider.yun
+    @AppStorage("saveCloudProvider") private var saveProvider = Provider.yun
     @State private var accounts = [Object]()
     @State private var hasMiniLogin = false
     @State private var refreshID = UUID()
@@ -14,51 +17,120 @@ struct SettingsScreen: View {
         }
     }
 
+    private var configuredCount:Int {
+        accounts.filter { $0.str("id") != "mini4k" && $0["configured"] as? Bool == true }.count
+            + (hasMiniLogin ? 1 : 0)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Picker("Appearance",selection:$appearance) {
+                Picker(selection:$appearance) {
                     ForEach(["System","Light","Dark"],id:\.self) { Text($0) }
-                }
-                Section("Search Sources") {
-                    ForEach(library.sources,id:\.self) { source in
-                        Toggle(source, isOn:Binding(get:{ !library.disabled.contains(source) },set:{ enabled in
-                            if enabled { library.disabled.remove(source) } else { library.disabled.insert(source) }
-                        }))
+                } label: { Label("Appearance",systemImage:"circle.lefthalf.filled") }
+
+                Section {
+                    NavigationLink {
+                        sourceSettings
+                    } label: {
+                        LabeledContent {
+                            Text("\(library.selected.count) of \(library.sources.count)")
+                        } label: { Label("Search Sources",systemImage:"magnifyingglass") }
+                    }
+                    NavigationLink {
+                        accountSettings
+                    } label: {
+                        LabeledContent {
+                            Text("\(configuredCount) set up")
+                        } label: { Label("Accounts",systemImage:"person.crop.circle") }
+                    }
+                    NavigationLink {
+                        storageSettings
+                    } label: {
+                        LabeledContent {
+                            Text(provider.name)
+                        } label: { Label("Cloud Storage",systemImage:"icloud") }
                     }
                 }
                 Section {
                     NavigationLink {
-                        MiniAccountEditor { refreshID = UUID() }
-                    } label: {
-                        accountLabel("Mini4K",configured:hasMiniLogin)
-                    }
-                    ForEach(accounts.indices,id:\.self) { index in
-                        let account = accounts[index]
-                        if account.str("id") != "mini4k" {
-                            NavigationLink {
-                                EditAccount(account:account) { _ in refreshID = UUID() }
-                            } label: {
-                                accountLabel(account.str("name"),configured:account["configured"] as? Bool == true)
-                            }
-                        }
-                    }
-                    if !message.isEmpty { Text(message) }
-                } header: { Text("Accounts") } footer: {
-                    Text("Account settings are stored in this app on your iPhone. A TMDB read token enables discovery, release checks and title translations. Sign in to storage in Cloud.")
+                        Form { SearchDiagnostics() }.navigationTitle("Diagnostics")
+                    } label: { Label("Diagnostics",systemImage:"waveform.path.ecg") }
+                    NavigationLink {
+                        Form {
+                            LabeledContent("Version",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "–")
+                            LabeledContent("Build",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "–")
+                            Text("Catalog data from TMDB and Cinemeta. Source searches run on this device.").foregroundStyle(.secondary)
+                        }.navigationTitle("About TBot")
+                    } label: { Label("About",systemImage:"info.circle") }
                 }
-                SearchDiagnostics()
-                Section {
-                    LabeledContent("TBot",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "–")
-                    Text("Catalog data from TMDB and Cinemeta. Source searches run on this device.").font(.footnote).foregroundStyle(.secondary)
-                }
-            }.navigationTitle("Settings").toolbar { Close() }
+            }
+            .navigationTitle("Settings").toolbar { Close() }
             .task(id:refreshID) {
+                message = ""
                 hasMiniLogin = await MiniSession.hasLogin()
                 do { accounts = try await Engine.call("/api/source-credentials").rows("sources") }
                 catch { message = error.localizedDescription }
             }
         }
+    }
+
+    private var sourceSettings: some View {
+        Form {
+            Section {
+                ForEach(library.sources,id:\.self) { source in
+                    Toggle(source,isOn:Binding(get:{ !library.disabled.contains(source) },set:{ enabled in
+                        if enabled { library.disabled.remove(source) } else { library.disabled.insert(source) }
+                    }))
+                }
+            } footer: {
+                if library.selected.isEmpty { Text("Enable a source to search for releases.") }
+            }
+        }.navigationTitle("Search Sources")
+    }
+
+    private var accountSettings: some View {
+        Form {
+            Section {
+                NavigationLink {
+                    MiniAccountEditor { refreshID = UUID() }
+                } label: {
+                    accountLabel("Mini4K",configured:hasMiniLogin)
+                }
+                ForEach(accounts.indices,id:\.self) { index in
+                    let account = accounts[index]
+                    if account.str("id") != "mini4k" {
+                        NavigationLink {
+                            EditAccount(account:account) { _ in refreshID = UUID() }
+                        } label: {
+                            accountLabel(account.str("name"),configured:account["configured"] as? Bool == true)
+                        }
+                    }
+                }
+                if !message.isEmpty {
+                    Text(message).foregroundStyle(.red)
+                    Button("Retry") { refreshID = UUID() }
+                }
+            } footer: {
+                Text("Accounts are stored on this iPhone. A TMDB read token enables discovery, release checks and title translations.")
+            }
+        }.navigationTitle("Accounts")
+    }
+
+    private var storageSettings: some View {
+        Form {
+            Section {
+                Picker("Browse",selection:$provider) {
+                    ForEach(Provider.allCases) { Text($0.name).tag($0) }
+                }
+                Picker("Save to",selection:$saveProvider) {
+                    ForEach(Provider.allCases) { Text($0.name).tag($0) }
+                }
+            } footer: {
+                Text("Cloud and Sources remember your last selection separately.")
+            }
+            Button("Open Cloud",systemImage:"icloud",action:openCloud)
+        }.navigationTitle("Cloud Storage")
     }
 }
 
@@ -138,6 +210,7 @@ struct MiniAccountForm: View {
     @Environment(\.dismiss) private var dismiss
     @State private var message = ""
     @State private var saving = false
+    @State private var confirmClear = false
     @State private var task: Task<Void,Never>?
 
     private var setup: Bool { openBrowser == nil }
@@ -159,7 +232,10 @@ struct MiniAccountForm: View {
             Button(setup ? "Enable Automatic Sign-In" : "Save") { submit(clear:false) }
                 .disabled(saving || user.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || password.isEmpty)
             if let openBrowser {
-                Button("Clear Account",role:.destructive) { submit(clear:true) }.disabled(saving)
+                Button("Clear Account",role:.destructive) { confirmClear = true }.disabled(saving)
+                    .confirmationDialog("Remove the saved Mini4K login and session from this iPhone?",isPresented:$confirmClear,titleVisibility:.visible) {
+                        Button("Clear Account",role:.destructive) { submit(clear:true) }
+                    }
                 Section { Button("Open Mini4K Website",action:openBrowser) }
             } else if saving {
                 ProgressView("Checking Mini4K…")
@@ -210,6 +286,7 @@ private struct EditAccount: View {
     @State private var values = [String:String]()
     @State private var message = ""
     @State private var saving = false
+    @State private var confirmClear = false
     @State private var confirmHTTP = false
     private var usesHTTP: Bool {
         account.str("id") == "alist" &&
@@ -256,7 +333,10 @@ private struct EditAccount: View {
                 Text("Anyone who can observe this connection could read your AList password, session token and searches. This setting applies only to AList.")
             }
             if account["configured"] as? Bool == true || fields.contains(where:{ $0["stored"] as? Bool == true }) {
-                Button("Clear Account",role:.destructive) { Task { await save(clear:true) } }.disabled(saving)
+                Button("Clear Account",role:.destructive) { confirmClear = true }.disabled(saving)
+                    .confirmationDialog("Remove the saved \(account.str("name")) credentials from this iPhone?",isPresented:$confirmClear,titleVisibility:.visible) {
+                        Button("Clear Account",role:.destructive) { Task { await save(clear:true) } }
+                    }
             }
         }.textInputAutocapitalization(.never).autocorrectionDisabled()
         .navigationTitle(account.str("name")).navigationBarTitleDisplayMode(.inline)

@@ -149,12 +149,19 @@ struct Availability {
 struct ReleaseBadge: View {
     @Environment(Library.self) private var library
     let title: Title
+    var subtle = false
     var body: some View {
         let check = library.checks.record(title)
         let label = check.label
-        HStack(spacing:4) {
-            Image(systemName:check.symbol).foregroundStyle(check.tint)
-            Text(label).lineLimit(2).minimumScaleFactor(0.85)
+        Group {
+            if subtle && (check.status == "digital" || check.status == "recorded") {
+                Text(label).font(.caption2).foregroundStyle(.secondary)
+            } else {
+                HStack(spacing:4) {
+                    Image(systemName:check.symbol).foregroundStyle(check.tint)
+                    Text(label).lineLimit(2).minimumScaleFactor(0.85)
+                }
+            }
         }
         .accessibilityElement(children:.ignore)
         .font(.caption.weight(.semibold))

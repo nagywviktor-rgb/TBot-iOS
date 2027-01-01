@@ -69,6 +69,7 @@ extension CloudFile {
 struct CloudProviderPicker: View {
     @Binding var provider: Provider
     let controls: CloudControls
+    let iconOnly: Bool
     @State private var showingCapacity = false
 
     var body: some View {
@@ -120,7 +121,7 @@ struct CloudProviderPicker: View {
             Image(systemName:controls.signedIn ? "checkmark.icloud.fill" : "icloud")
                 .font(.title3)
                 .foregroundStyle(controls.signedIn ? Color.green : Color.secondary)
-            if !controls.compact {
+            if !iconOnly {
                 Text(provider.name).font(.subheadline.weight(.semibold))
                     .lineLimit(1).minimumScaleFactor(0.72)
                     .transition(.opacity)
@@ -128,7 +129,7 @@ struct CloudProviderPicker: View {
             Image(systemName:"chevron.up.chevron.down").font(.caption2.bold())
         }
         .padding(.horizontal,10)
-        .frame(maxWidth:.infinity,minHeight:48)
+        .frame(maxWidth:.infinity,minHeight:AppLayout.actionHeight)
         .contentShape(Capsule())
     }
 }
@@ -188,11 +189,11 @@ private struct CloudSkeleton: View {
                     .padding(.trailing,32)
                 }
                 .padding(12)
-                .background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:22))
+                .background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:AppLayout.cardRadius))
             }
         }
         .modifier(Skeleton())
-        .padding(.horizontal,16).padding(.vertical,8)
+        .padding(.horizontal,AppLayout.margin).padding(.vertical,8)
         .accessibilityElement(children:.ignore)
         .accessibilityLabel("Loading Cloud")
     }
@@ -264,6 +265,11 @@ struct Cloud: View {
         let hasFilter = !term.isEmpty && filtered?.id == listing.id && filtered?.term == term
         let groups = term.isEmpty ? listing.groups : (hasFilter ? (filtered?.groups ?? []) : [])
         return ScrollView {
+            if controls.signedIn, case let .available(_,remaining,total) = controls.capacity {
+                Label("\(remaining) free of \(total)",systemImage:"internaldrive")
+                    .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    .frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20)
+            }
             if !message.isEmpty && !items.isEmpty {
                 HStack {
                     Label("Refresh failed. Showing previous files.",systemImage:"exclamationmark.triangle")
@@ -284,7 +290,7 @@ struct Cloud: View {
                         CloudCard(group:group,info:$info).id(group.first.key)
                             .transition(reduced ? .opacity : .opacity.combined(with:.scale(scale:0.95)))
                     }
-                }.padding(.horizontal,16).padding(.vertical,8)
+                }.padding(.horizontal,AppLayout.margin).padding(.vertical,8)
             }
         }
         .animation(reduced ? nil : Motion.fade,value:waiting)
@@ -301,9 +307,17 @@ struct Cloud: View {
                     if !controls.signedIn { Button("Sign In to \(provider.name)") { controls.login = provider }.buttonStyle(.glassProminent) }
                 }
             } else if items.isEmpty {
-                ContentUnavailableView("No Saved Files",systemImage:"icloud",description:Text("Items saved to \(provider.name) will appear here."))
+                ContentUnavailableView {
+                    Label("No Saved Files",systemImage:"icloud")
+                } description: { Text("Items saved to \(provider.name) will appear here.") }
+                actions: { Button("Back to Titles",action:goBack).buttonStyle(.glass) }
             } else if !term.isEmpty && !hasFilter { ProgressView("Filtering…") }
-            else if groups.isEmpty && hasFilter { ContentUnavailableView.search(text:controls.filter) }
+            else if groups.isEmpty && hasFilter {
+                ContentUnavailableView {
+                    Label("No Matching Files",systemImage:"magnifyingglass")
+                } description: { Text("Try another name or episode number.") }
+                actions: { Button("Clear Filter") { controls.filter = "" } }
+            }
         }
         .task(id:listing.id.uuidString + term) { [listing] in
             guard !term.isEmpty else { filtered = nil; return }
@@ -314,6 +328,7 @@ struct Cloud: View {
         .navigationTitle("Cloud").navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden,for:.navigationBar)
         .scrollDismissesKeyboard(.immediately)
+        .contentMargins(.top,26,for:.scrollContent)
         .contentMargins(.bottom, 74, for:.scrollContent)
         .safeAreaInset(edge:.top,spacing:0) {
             BrowseHeader(compact:controls.compact) {
@@ -572,10 +587,18 @@ private struct CloudCard: View {
                 ForEach(sections) { section in
                     VStack(spacing:12) {
                         Divider()
-                        if section.rows.count > 1 && section.id != Int.max && sections.count > 1 {
-                            DisclosureGroup("Season \(section.id)") {
+                        if let season = section.seasonLabel {
+                            let heading = VStack(alignment:.leading,spacing:3) {
+                                Text(season).font(.subheadline.bold())
+                                Text("\(section.countLabel) · \(section.bytes)")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }.frame(maxWidth:.infinity,alignment:.leading)
+                            if section.rows.count > 1 && sections.count > 1 {
+                                DisclosureGroup { episodes(section.rows) } label: { heading }
+                            } else {
+                                heading
                                 episodes(section.rows)
-                            }.font(.subheadline.bold())
+                            }
                         } else {
                             episodes(section.rows)
                         }
@@ -583,7 +606,7 @@ private struct CloudCard: View {
                 }
             }
         }
-        .padding(12).background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:22))
+        .padding(12).background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:AppLayout.cardRadius))
         .sensoryFeedback(.selection,trigger:expanded)
         .tbotSheet(isPresented:$choosingPoster) { PosterPicker(files:group.files) }
         .task(id:work) {
@@ -653,29 +676,39 @@ private struct FileInfo: View {
     var body: some View {
         NavigationStack {
             List {
-                Text(file.name).textSelection(.enabled).listRowBackground(SheetSurface.row)
-                LabeledContent("Size",value:file.bytes).listRowBackground(SheetSurface.row)
-                if !error.isEmpty { Text(error).foregroundStyle(.red).listRowBackground(SheetSurface.row) }
-                if stale || file.deleteBody == nil { Text("Refresh Cloud before deleting this item.").foregroundStyle(.secondary).listRowBackground(SheetSurface.row) }
+                Section {
+                    VStack(alignment:.leading,spacing:8) {
+                        Label(file.displayName,systemImage:file.folder ? "folder" : "doc")
+                            .font(.headline)
+                        if file.displayName != file.name {
+                            Text(file.name).font(.subheadline).foregroundStyle(.secondary)
+                                .fixedSize(horizontal:false,vertical:true)
+                        }
+                    }.textSelection(.enabled).padding(.vertical,4)
+                    LabeledContent("Storage",value:file.provider.name)
+                    LabeledContent("Size",value:file.bytes)
+                }.listRowBackground(SheetSurface.row)
+                Section {
+                    Button(role:.destructive) { confirm = true } label: {
+                        if deleting { ProgressView("Moving to Recycle Bin…") }
+                        else { Label(action,systemImage:"trash") }
+                    }
+                    .disabled(deleting || stale || file.deleteBody == nil)
+                    .confirmationDialog("\(action)?",isPresented:$confirm,titleVisibility:.visible) {
+                        Button(action,role:.destructive) { Task { await remove() } }
+                        Button("Cancel",role:.cancel) {}
+                    } message: {
+                        Text(file.folder
+                            ? "Move “\(file.name)” and everything inside it to the \(file.provider.name) Recycle Bin?"
+                            : "Move “\(file.name)” to the \(file.provider.name) Recycle Bin?")
+                    }
+                } footer: {
+                    if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                    else if stale || file.deleteBody == nil { Text("Refresh Cloud before deleting this item.") }
+                }.listRowBackground(SheetSurface.row)
             }
             .navigationTitle(file.folder ? "Folder Info" : "File Info").navigationBarTitleDisplayMode(.inline)
             .toolbar { Close().disabled(deleting) }
-            .safeAreaInset(edge:.bottom) {
-                Button(role:.destructive) { confirm = true } label: {
-                    if deleting { ProgressView().frame(maxWidth:.infinity) }
-                    else { Label(action,systemImage:"trash").frame(maxWidth:.infinity) }
-                }
-                .buttonStyle(.glassProminent).tint(.red).controlSize(.large).padding(.horizontal)
-                .disabled(deleting || stale || file.deleteBody == nil)
-                .confirmationDialog("\(action)?",isPresented:$confirm,titleVisibility:.visible) {
-                    Button(action,role:.destructive) { Task { await remove() } }
-                    Button("Cancel",role:.cancel) {}
-                } message: {
-                    Text(file.folder
-                        ? "Move “\(file.name)” and everything inside it to the \(file.provider.name) Recycle Bin?"
-                        : "Move “\(file.name)” to the \(file.provider.name) Recycle Bin?")
-                }
-            }
             .task { await file.fetchSize() }
         }
         .interactiveDismissDisabled(deleting)
@@ -718,36 +751,61 @@ struct CloudLogin: View {
     let reconcile: () -> Void
     @Environment(\.dismiss) var dismiss
     @State private var qr: UIImage?
+    @State private var timer:ClosedRange<Date>?
+    @State private var scanned = false
     @State private var message = ""
     @State private var attempt = 0
     var body: some View {
         NavigationStack {
-            VStack(spacing:24) {
-                if let qr {
-                    Image(uiImage:qr).interpolation(.none).resizable().scaledToFit().frame(width:238,height:238)
-                        .padding(20).background(.white,in:.rect(cornerRadius:18))
-                    Text("Scan with \(provider.name) on another device and confirm the sign-in.").multilineTextAlignment(.center)
-                } else if message.isEmpty { ProgressView() }
-                if !message.isEmpty {
-                    Text(message).foregroundStyle(.secondary)
-                    Button("New Code") { attempt += 1 }.buttonStyle(.glass)
+            ScrollView {
+                VStack(spacing:18) {
+                    if let qr, let timer {
+                        Image(uiImage:qr).interpolation(.none).resizable().scaledToFit()
+                            .frame(maxWidth:238).padding(20).background(.white,in:.rect(cornerRadius:18))
+                            .accessibilityLabel("Sign-in QR code")
+                        Label(scanned ? "Waiting for confirmation" : "Waiting for scan",
+                              systemImage:scanned ? "checkmark.circle" : "qrcode.viewfinder")
+                            .font(.headline)
+                        Text(scanned ? "Confirm sign-in on the other device." :
+                             "Scan with \(provider.name) on another device, then confirm sign-in.")
+                            .foregroundStyle(.secondary)
+                        HStack(spacing:5) {
+                            Text(provider == .guangya ? "Code expires in" : "Sign-in window ends in")
+                            Text(timerInterval:timer,countsDown:true).monospacedDigit().fixedSize()
+                        }.font(.subheadline)
+                    } else if message.isEmpty {
+                        ProgressView("Requesting code…")
+                    } else {
+                        Label(message,systemImage:"exclamationmark.triangle").foregroundStyle(.secondary)
+                        Button("New Code") { attempt += 1 }.buttonStyle(.glassProminent)
+                    }
                 }
-            }.padding().navigationTitle("Sign In").toolbar { Close() }
+                .frame(maxWidth:.infinity).padding().multilineTextAlignment(.center)
+            }
+            .navigationTitle("Sign in to \(provider.name)").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Close() }
             .task(id:attempt) { [attempt] in await signIn(attempt) }
         }
     }
     func signIn(_ expected:Int) async {
         qr = nil
+        timer = nil
+        scanned = false
         message = ""
         do {
             let token = try await Engine.call(provider.base+"qr/token")
             guard !Task.isCancelled, expected == attempt else { return }
             let image = try await LoginCode.render(token.str("qrcodeUrl"))
             guard !Task.isCancelled, expected == attempt else { return }
+            let start = Date()
+            let end = SignInWindow.deadline(provider:provider,time:token.str("time"),now:start)
+            guard end > start else { throw Failure("Sign-in code expired.") }
+            timer = start...end
             qr = image
             let query = ["uid":token.str("uid"),"time":token.str("time"),"sign":token.str("sign")]
-            for _ in 0..<55 {
-                try await Task.sleep(for:.seconds(2))
+            while end > Date() {
+                try await Task.sleep(for:.seconds(max(0,min(2,end.timeIntervalSinceNow))))
+                guard !Task.isCancelled, expected == attempt else { return }
                 let state:Object
                 do {
                     state = try await Engine.call(provider.base+"qr/status",query)
@@ -762,7 +820,11 @@ struct CloudLogin: View {
                     return
                 }
                 guard !Task.isCancelled, expected == attempt else { return }
-                if state.str("status").hasPrefix("-") { break }
+                if state.str("status") == "1" { scanned = true }
+                if state.str("status").hasPrefix("-") {
+                    if !state.str("msg").isEmpty { throw Failure(state.str("msg")) }
+                    break
+                }
             }
             throw Failure("Sign-in code expired.")
         } catch {

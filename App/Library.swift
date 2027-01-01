@@ -185,6 +185,10 @@ enum Catalog {
         recentSearches = Array(recentSearches.prefix(8))
         UserDefaults.standard.set(recentSearches,forKey:"recentTitleSearches")
     }
+    func removeRecentSearch(_ name:String) {
+        recentSearches.removeAll { $0 == name }
+        UserDefaults.standard.set(recentSearches,forKey:"recentTitleSearches")
+    }
     func clearRecentSearches() {
         recentSearches = []
         UserDefaults.standard.removeObject(forKey:"recentTitleSearches")

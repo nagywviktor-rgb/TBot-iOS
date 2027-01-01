@@ -1,4 +1,57 @@
 import SwiftUI
+import UIKit
+
+// Share one refresh preference across the window, including presented sheets.
+// Only high-impact transitions need to generate frames between input events.
+@MainActor @Observable final class FramePacing {
+    var transitions = Set<UUID>()
+}
+
+struct SceneRefresh: UIViewRepresentable {
+    @Environment(FramePacing.self) private var pacing
+    @Environment(\.scenePhase) private var phase
+
+    final class RefreshView: UIView {
+        lazy var updates = UIUpdateLink(view:self)
+    }
+
+    func makeUIView(context:Context) -> RefreshView {
+        let view = RefreshView()
+        view.isUserInteractionEnabled = false
+        view.accessibilityElementsHidden = true
+        view.updates.preferredFrameRateRange = CAFrameRateRange(minimum:80,maximum:120,preferred:120)
+        return view
+    }
+
+    func updateUIView(_ view:RefreshView,context:Context) {
+        // Stay passive at rest. UIKit chooses the actual cadence for this display.
+        view.updates.requiresContinuousUpdates = phase == .active && !pacing.transitions.isEmpty
+        view.updates.isEnabled = phase == .active
+    }
+
+    static func dismantleUIView(_ view:RefreshView,coordinator:Void) {
+        view.updates.isEnabled = false
+    }
+}
+
+struct TransitionRefresh: View {
+    @Environment(FramePacing.self) private var pacing
+    @State private var id = UUID()
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onAppear { pacing.transitions.insert(id) }
+            .onDisappear { pacing.transitions.remove(id) }
+    }
+}
+
+enum AppLayout {
+    static let margin: CGFloat = 16
+    static let actionHeight: CGFloat = 48
+    static let posterRadius: CGFloat = 16
+    static let cardRadius: CGFloat = 22
+}
 
 enum Motion {
     static let press = Animation.easeOut(duration:0.10)
@@ -61,13 +114,35 @@ struct Skeleton: ViewModifier {
     }
 }
 
+struct SearchSkeleton: View {
+    var body: some View {
+        VStack(spacing:20) {
+            ForEach(0..<4,id:\.self) { _ in
+                HStack(spacing:12) {
+                    RoundedRectangle(cornerRadius:9).frame(width:48,height:72)
+                    VStack(alignment:.leading,spacing:8) {
+                        Capsule().frame(maxWidth:190).frame(height:14)
+                        Capsule().frame(width:100,height:10)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+            }
+        }
+        .modifier(Skeleton())
+        .padding(.horizontal,AppLayout.margin).padding(.top,32)
+        .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        .clipped()
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel("Searching")
+    }
+}
+
 struct CatalogSkeleton: View {
     let columns: [GridItem]
     var body: some View {
         LazyVGrid(columns:columns,alignment:.leading,spacing:18) {
             ForEach(0..<8,id:\.self) { _ in
                 VStack(alignment:.leading,spacing:6) {
-                    RoundedRectangle(cornerRadius:16).aspectRatio(2.0/3,contentMode:.fit)
+                    RoundedRectangle(cornerRadius:AppLayout.posterRadius).aspectRatio(2.0/3,contentMode:.fit)
                     Capsule().frame(height:14).padding(.trailing,16)
                     Capsule().frame(width:82,height:10)
                     Capsule().frame(width:64,height:10)
@@ -77,6 +152,6 @@ struct CatalogSkeleton: View {
         .modifier(Skeleton())
         .accessibilityElement(children:.ignore)
         .accessibilityLabel("Loading titles")
-        .padding(.horizontal,16).padding(.top,8)
+        .padding(.horizontal,AppLayout.margin).padding(.top,8)
     }
 }

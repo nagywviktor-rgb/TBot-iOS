@@ -1,0 +1,8 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 200 200" aria-label="TBot Slate"><path fill="#E9EDF2" d="M0 0H200V200H0Z"/><g fill="#1C2431">
+<rect x="94" y="39" width="12" height="27"/>
+<rect x="87" y="25" width="26" height="23" rx="6"/>
+<rect x="24" y="54" width="152" height="117" rx="34"/>
+</g>
+<rect x="36" y="66" width="128" height="93" rx="22" fill="#E9EDF2"/>
+<g fill="#1C2431"><rect x="56" y="86" width="29" height="28" rx="6"/><rect x="115" y="86" width="29" height="28" rx="6"/>
+<path d="M91 123Q91 118 96 121L116 132Q120 135 116 138L96 149Q91 152 91 147Z"/></g></svg>

@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import Observation
 
 enum SourceNavigation {
     static func allows(_ url: URL, host: String, mainFrame: Bool) -> Bool {
@@ -46,6 +47,14 @@ enum CloudReceipt: Equatable {
     }
 }
 
+enum TitleFilter: String, CaseIterable {
+    case all = "All", movies = "Movies", shows = "TV Shows"
+
+    func accepts(series:Bool) -> Bool {
+        self == .all || (self == .shows) == series
+    }
+}
+
 enum TitleSearchPhase: Equatable {
     case home, blank, loading, results
 
@@ -80,6 +89,11 @@ struct Release: Identifiable, Equatable {
         size = (o["size_bytes"] as? NSNumber)?.int64Value ?? 0
     }
 
+    var readyLink: String? {
+        guard !link.isEmpty, !link.hasPrefix("/"), !link.lowercased().hasPrefix("pending:") else { return nil }
+        return link
+    }
+
     var formattedSize: String {
         size > 0 ? ByteCountFormatter.string(fromByteCount:size,countStyle:.file) : "Size unknown"
     }
@@ -96,6 +110,48 @@ struct Release: Identifiable, Equatable {
             if character == "." || character == "_" || character == "-" { text.append("\u{200b}") }
         }
         return text
+    }
+}
+
+// Owned by the results sheet, independent of List cell reuse. A fresh identity
+// also distinguishes a quick close/reopen of the same pending link.
+@MainActor @Observable final class ReleaseActions {
+    private(set) var id = UUID()
+    func retryPreparation() {
+        guard link.isEmpty, !message.isEmpty, destination == nil else { return }
+        message = ""
+        id = UUID()
+    }
+    let release: Release
+    var link: String
+    var message = ""
+    private(set) var destination: Provider?
+    private(set) var saved = false
+    private(set) var duplicate = false
+    var saving: Bool { destination != nil && !saved }
+    var isMagnet: Bool { link.lowercased().hasPrefix("magnet:?") }
+    @ObservationIgnored var operations = [String:String]()
+
+    init(_ release:Release) {
+        self.release = release
+        link = release.readyLink ?? ""
+    }
+
+    func beginSave(_ provider:Provider) -> Bool {
+        guard isMagnet, destination == nil else { return false }
+        message = ""
+        destination = provider
+        return true
+    }
+
+    func confirm(duplicate:Bool) {
+        self.duplicate = duplicate
+        saved = true
+    }
+
+    func fail(_ reason:String) {
+        destination = nil
+        message = reason
     }
 }
 
@@ -411,13 +467,18 @@ struct CloudReceipts {
         accounts[provider] = account
     }
 
-    func ids(for key:SourceKey) -> Set<String> {
-        var result = Set<String>()
-        for account in accounts.values {
-            for entry in account.entries where entry.title == key.title { result.insert(entry.id) }
+    func destinations(for key:SourceKey) -> [String:[Provider]] {
+        var result = [String:[Provider]]()
+        for provider in Provider.allCases {
+            guard let account = accounts[provider] else { continue }
+            for entry in account.entries where entry.title == key.title {
+                result[entry.id,default:[]].append(provider)
+            }
         }
         return result
     }
+
+    func ids(for key:SourceKey) -> Set<String> { Set(destinations(for:key).keys) }
 
     mutating func invalidatePrivateResults() {
         for provider in Provider.allCases {

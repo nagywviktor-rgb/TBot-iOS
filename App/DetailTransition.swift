@@ -44,7 +44,7 @@ struct PosterZoom: ViewModifier, Animatable {
     // A dismissal during opening reverses progress as dismissal increases.
     var progress: CGFloat
     var dismissal: CGFloat = 0
-    var glassBottom: CGFloat? = nil
+    var headerGlass: CGRect? = nil
     var glassTop: CGFloat? = nil
     var canvas: Color = .black
     var animatableData: AnimatablePair<CGFloat,CGFloat> {
@@ -54,6 +54,15 @@ struct PosterZoom: ViewModifier, Animatable {
 
     static let openingDuration = 0.70
     static let artworkFade = Animation.easeInOut(duration:0.33)
+
+    // The grid and its moving poster copy must share the same glass falloff.
+    static let headerFade = Gradient(stops:[
+        .init(color:.black,location:0.46),
+        .init(color:.black.opacity(0.80),location:0.60),
+        .init(color:.black.opacity(0.33),location:0.76),
+        .init(color:.black.opacity(0.067),location:0.91),
+        .init(color:.clear,location:1)
+    ])
 
     static func animation(opening:Bool) -> Animation {
         opening ? .linear(duration:openingDuration)
@@ -108,22 +117,24 @@ struct PosterZoom: ViewModifier, Animatable {
         let outline = CardOutline(size:visible,radius:radius)
         let dy = (source.midY - destination.midY) * (1 - p)
         let dx = closing ? 0 : (source.midX - destination.midX) * (1 - p)
-        let openReveal = CGFloat(UnitCurve.easeInOut.value(at:Double(min(1,max(0,(progress - 0.37) / 0.63)))))
-        let veil = (1 - openReveal) * (1 - dismissal)
+        // Hide the page itself while the row lifts. Fading a covering layer
+        // together with the card can briefly expose the synopsis and cast.
+        // Start revealing as the spring settles, without remounting the page.
+        let reveal = CGFloat(UnitCurve.easeInOut.value(at:Double(min(1,max(0,(progress - 0.30) / 0.70)))))
         let openAlpha = ramp(progress,0.0,0.14)
         let closeAlpha = CGFloat(UnitCurve.easeInOut.value(at:Double(ramp(p,0.08,0.92))))
         let cardAlpha = closing ? closeAlpha : openAlpha
         return content
-            .overlay {
-                if veil > 0 {
-                    canvas.opacity(veil)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
+            .compositingGroup()
+            .opacity(reveal)
+            .clipShape(outline.inset(by:1))
+            .background {
+                // Cast the shadow from a simple shape, independent of the
+                // changing artwork, glass and cast underneath the moving mask.
+                outline.inset(by:1.5).fill(canvas)
+                    .shadow(color:.black.opacity(0.38 * ramp(p,0,0.7)),radius:18,y:9)
             }
-            .clippedSurface(outline)
             .opacity(cardAlpha)
-            .shadow(color:.black.opacity(0.38 * ramp(p,0,0.7) * cardAlpha),radius:18,y:9)
             .scaleEffect(scale)
             .offset(x:dx,y:dy)
     }
@@ -165,12 +176,13 @@ struct PosterZoom: ViewModifier, Animatable {
                 }
             }
             .overlay(alignment:.top) {
-                // The real cell stays behind the glass. Fade only the part of
-                // the moving copy above that edge, inside the card's group.
-                if let glassBottom, p < 0.9 {
-                    let edge = (glassBottom - destination.midY - dy) / scale + destination.height / 2
-                    Color.black
-                        .frame(height:min(destination.height,max(0,edge)))
+                // Undo the card's transform so the fade stays fixed to the header.
+                if let glass = headerGlass, glass.height > 0, p < 0.9 {
+                    let height = scale * destination.height
+                    let top = 0.5 + (glass.minY - destination.midY - dy) / height
+                    LinearGradient(gradient:Self.headerFade,
+                                   startPoint:UnitPoint(x:0.5,y:top),
+                                   endPoint:UnitPoint(x:0.5,y:top + glass.height / height))
                         .opacity(1 - ramp(p,0.15,0.9))
                         .blendMode(.destinationOut)
                         .allowsHitTesting(false)
@@ -220,6 +232,41 @@ struct PosterZoom: ViewModifier, Animatable {
             .compositingGroup()
             .allowsHitTesting(false)
             .accessibilityHidden(true)
+    }
+}
+
+// Use one gradual, system-colored blend at the bottom of the artwork.
+// The native material comes into focus before the canvas becomes opaque.
+struct DetailGlass: View {
+    let canvas: Color
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    static func ease(_ x:CGFloat) -> CGFloat {
+        let t = min(1,max(0,x))
+        return t * t * (3 - 2 * t)
+    }
+
+    private static let ramp = Gradient(stops:(0...24).map { index in
+        let t = CGFloat(index) / 24
+        return Gradient.Stop(color:.black.opacity(Double(ease(t))),location:t)
+    })
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack {
+                if !reduceTransparency {
+                    Rectangle().fill(.ultraThinMaterial)
+                        .mask(LinearGradient(gradient:Self.ramp,startPoint:.top,
+                                             endPoint:UnitPoint(x:0.5,y:0.62)))
+                }
+                canvas.mask(LinearGradient(gradient:Self.ramp,startPoint:.top,
+                                           endPoint:UnitPoint(x:0.5,y:0.99)))
+            }
+            .frame(height:proxy.size.height * 0.58)
+            .frame(maxHeight:.infinity,alignment:.bottom)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

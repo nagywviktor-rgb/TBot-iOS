@@ -2,6 +2,7 @@ import SwiftUI
 
 @main struct TBotApp: App {
     @State private var library = Library()
+    @State private var pacing = FramePacing()
     @AppStorage("appearance") private var appearance = "System"
     var body: some Scene {
         WindowGroup {
@@ -17,6 +18,8 @@ import SwiftUI
                     }
                 }
             }
+            .background { SceneRefresh() }
+            .environment(pacing)
             .environment(library)
             .preferredColorScheme(appearance == "System" ? nil : (appearance == "Light" ? .light : .dark))
             .task { if !library.ready { await library.boot() } }
@@ -81,14 +84,16 @@ struct Close: View {
 struct Home: View {
     @Environment(Library.self) private var library
     @State private var settings = false
+    @State private var cloudAfterSettings = false
     @State private var query = ""
+    @State private var titleFilter = TitleFilter.all
     @State private var matches = [Title]()
     @State private var searchPresented = false
     @State private var likedOnly = false
     @State private var likesLoaded = false
     @State private var showingCloud = false
     @State private var homeCompact = false
-    @State private var glassBottom: CGFloat?
+    @State private var headerGlass: CGRect?
     @State private var glassTop: CGFloat?
     @State private var detail: (title:Title,origin:PosterOrigin)?
     @AppStorage("cloudProvider") private var provider = Provider.yun
@@ -133,7 +138,7 @@ struct Home: View {
                 .overlay {
                     if let detail {
                         Detail(title:detail.title,origin:detail.origin,safeArea:proxy.safeAreaInsets,
-                               glassBottom:homeCompact ? nil : glassBottom,
+                               headerGlass:homeCompact || phase != .home ? nil : headerGlass,
                                glassTop:glassTop,
                                visible:!showingCloud && sources == nil,
                                dismiss:{ self.detail = nil },showSources:{ sources = $0 },showCloud:openCloud)
@@ -146,6 +151,7 @@ struct Home: View {
                 }
         }
         .onChange(of:showingCloud) { _,_ in editing = false }
+        .onChange(of:term) { _,new in if new.isEmpty { titleFilter = .all } }
         .tbotSheet(item:$sources) { Results(title:$0, library:library) }
         .sensoryFeedback(.impact(weight:.light),trigger:sources != nil) { _,open in open }
         .task(id:scenePhase == .active && library.ready) {
@@ -157,7 +163,7 @@ struct Home: View {
 
     // One inset and one text field keep the controls anchored during pushes and pops.
     private let actionBarHeight: CGFloat = 54
-    private var barMotion: Animation? { reduceMotion ? nil : .easeInOut(duration:0.26) }
+    private var barMotion: Animation? { reduceMotion ? nil : Motion.artwork }
     private var compact: Bool { showingCloud ? cloud.compact : homeCompact }
 
     private func beginSearch() {
@@ -167,17 +173,27 @@ struct Home: View {
         editing = true
     }
 
+    private func closeSearch() {
+        editing = false
+        searchPresented = false
+        query = ""
+        likedOnly = false
+        homeCompact = false
+    }
+
     private func actionBar(width:CGFloat) -> some View {
-        let providerWidth = max(72,min(184,width * 0.45))
+        let smallPicker = showingCloud && (cloud.compact || editing || !cloud.filter.isEmpty)
+        let providerWidth = smallPicker ? 72 : max(72,min(184,width * 0.45))
         let fieldWidth = max(48,width - (showingCloud ? providerWidth : 48) - 12)
         return GlassEffectContainer(spacing:8) {
             HStack(spacing:0) {
                 searchControl(width:fieldWidth)
                 Spacer(minLength:12)
-                cloudButton(width:showingCloud && cloud.compact ? 72 : providerWidth)
+                cloudButton(width:providerWidth)
             }
             .animation(reduceMotion ? nil : Motion.browse(compact:compact),value:compact)
             .animation(barMotion,value:showingCloud)
+            .animation(barMotion,value:smallPicker)
             .frame(width:width,height:actionBarHeight)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
@@ -198,21 +214,16 @@ struct Home: View {
                     .onChange(of:editing) { _,active in
                         if active && !showingCloud { searchPresented = true }
                     }
-                if showingCloud ? !cloud.filter.isEmpty : (searchPresented || editing || !query.isEmpty) {
+                if showingCloud ? !cloud.filter.isEmpty : !query.isEmpty {
                     Button {
                         if showingCloud { cloud.filter = ""; return }
-                        if !query.isEmpty {
-                            query = ""
-                            editing = true
-                            return
-                        }
-                        editing = false
-                        searchPresented = false
+                        query = ""
+                        editing = true
                     } label: {
                         Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
                             .frame(width:44,height:44).contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                        .accessibilityLabel(showingCloud ? "Clear filter" : (query.isEmpty ? "Close search" : "Clear search"))
+                        .accessibilityLabel(showingCloud ? "Clear filter" : "Clear search")
                         .padding(.trailing,-12)
                 }
             }
@@ -223,36 +234,41 @@ struct Home: View {
             .accessibilityHidden(compact)
             Button(action:beginSearch) {
                 Image(systemName:"magnifyingglass").font(.body.weight(.medium))
-                    .frame(width:48,height:48).contentShape(Circle())
+                    .frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight).contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(prompt))
             .accessibilityHidden(!compact)
         }
-        .frame(width:compact ? 48 : width,height:48,alignment:.leading)
+        .frame(width:compact ? 48 : width,height:AppLayout.actionHeight,alignment:.leading)
         .clipShape(Capsule())
         .glassEffect(.regular.interactive(),in:.capsule)
     }
 
     private func cloudButton(width:CGFloat) -> some View {
-        ZStack {
-            Button(action:openCloud) {
-                Image(systemName:"icloud").font(.title3).frame(width:48,height:48)
+        let closingSearch = !showingCloud && phase != .home
+        return ZStack {
+            Button(action:closingSearch ? closeSearch : openCloud) {
+                Image(systemName:closingSearch ? "xmark" : "icloud")
+                    .font(.title3)
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .animation(reduceMotion ? nil : Motion.fade,value:closingSearch)
+                    .frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight)
                     .contentShape(Circle())
             }
-            .accessibilityLabel("Cloud")
+            .accessibilityLabel(closingSearch ? "Close search" : "Cloud")
             .opacity(showingCloud ? 0 : 1)
             .allowsHitTesting(!showingCloud)
             .accessibilityHidden(showingCloud)
 
-            CloudProviderPicker(provider:$provider,controls:cloud)
-                .frame(width:width,height:48)
+            CloudProviderPicker(provider:$provider,controls:cloud,iconOnly:width == 72)
+                .frame(width:width,height:AppLayout.actionHeight)
                 .opacity(showingCloud ? 1 : 0)
                 .allowsHitTesting(showingCloud)
                 .accessibilityHidden(!showingCloud)
         }
         .buttonStyle(.plain)
-        .frame(width:showingCloud ? width : 48,height:48)
+        .frame(width:showingCloud ? width : 48,height:AppLayout.actionHeight)
         .clipShape(Capsule())
         .glassEffect(.regular.interactive(),in:.capsule)
         .onGeometryChange(for:CGFloat.self) { $0.frame(in:.global).minY } action: { edge in
@@ -275,7 +291,7 @@ struct Home: View {
                     recentSearches.transition(.opacity)
                 case .loading:
                     if spinner == suggestionRequest {
-                        ProgressView("Searching…")
+                        SearchSkeleton()
                             .transition(.opacity)
                     }
                 case .results:
@@ -312,12 +328,22 @@ struct Home: View {
                         Image(systemName:"gearshape").frame(width:20,height:20)
                     }
                     .accessibilityLabel("Settings")
-                } onGlassEdge: { glassBottom = $0 }
+                } onGlassFrame: { headerGlass = $0 }
             }
             .navigationDestination(isPresented:$showingCloud) {
                 Cloud(provider:$provider,controls:cloud,editing:editing,goBack:{ showingCloud = false })
             }
-            .tbotSheet(isPresented:$settings) { SettingsScreen() }
+            .tbotSheet(isPresented:$settings,onDismiss:{
+                if cloudAfterSettings {
+                    cloudAfterSettings = false
+                    openCloud()
+                }
+            }) {
+                SettingsScreen {
+                    cloudAfterSettings = true
+                    settings = false
+                }
+            }
             .sensoryFeedback(.selection,trigger:likedOnly)
             .task(id:suggestionRequest) { [request = suggestionRequest] in await search(request) }
             .task(id:suggestionRequest) { [request = suggestionRequest] in
@@ -368,7 +394,7 @@ struct Home: View {
                         Text(library.feedWarning).foregroundStyle(.secondary)
                         Spacer()
                         Button("Retry") { Task { await library.reload() } }.disabled(library.loading)
-                    }.font(.subheadline).padding(.horizontal,16)
+                    }.font(.subheadline).padding(.horizontal,AppLayout.margin)
                 }
                 posterGrid(library.feed,columns:columns)
             }
@@ -408,7 +434,11 @@ struct Home: View {
         .scrollDismissesKeyboard(.immediately)
         .overlay {
             if library.likes.isEmpty {
-                ContentUnavailableView("No Likes Yet",systemImage:"heart",description:Text("Press and hold a title to like it."))
+                ContentUnavailableView {
+                    Label("No Likes Yet",systemImage:"heart")
+                } description: { Text("Press and hold a title to like it.") } actions: {
+                    Button("Browse Titles") { likedOnly = false }.buttonStyle(.glass)
+                }
             }
         }
     }
@@ -416,22 +446,22 @@ struct Home: View {
         LazyVGrid(columns:columns,alignment:.leading,spacing:18) {
             ForEach(items) { t in
                 titleButton(t) { origin in
-                    VStack(alignment:.leading,spacing:3) {
-                        Art(title:t,origin:origin,radius:16)
+                    VStack(alignment:.leading,spacing:2) {
+                        Art(title:t,origin:origin,radius:AppLayout.posterRadius)
                             .aspectRatio(2.0/3,contentMode:.fit)
                             .overlay(alignment:.topTrailing) {
                                 if library.liked(t) {
                                     Image(systemName:"heart.fill").foregroundStyle(.pink).padding(7).background(.thinMaterial,in:Circle()).padding(8)
                                 }
                             }
-                            .padding(.bottom,3)
+                            .padding(.bottom,5)
                         Text(t.name).font(.subheadline.bold()).lineLimit(2)
                         Text(t.caption).font(.caption).foregroundStyle(.secondary)
-                        ReleaseBadge(title:t).foregroundStyle(.secondary)
+                        ReleaseBadge(title:t,subtle:true)
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
             }
-        }.padding(.horizontal,16).padding(.top,8)
+        }.padding(.horizontal,AppLayout.margin).padding(.top,8)
     }
     @ViewBuilder private var recentSearches: some View {
         if library.recentSearches.isEmpty {
@@ -449,6 +479,11 @@ struct Home: View {
                             Label(recent,systemImage:"clock.arrow.circlepath")
                                 .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
                         }.buttonStyle(.plain)
+                        .swipeActions {
+                            Button("Delete",systemImage:"trash",role:.destructive) {
+                                library.removeRecentSearch(recent)
+                            }
+                        }
                     }
                 } header: {
                     HStack {
@@ -459,21 +494,41 @@ struct Home: View {
                 }
             }
             .listStyle(.plain).scrollDismissesKeyboard(.immediately)
+            .scrollEdgeEffectHidden(true,for:.top)
+            .contentMargins(.top,22,for:.scrollContent)
         }
     }
     private var results: some View {
-        List {
+        let filtered = matches.filter { titleFilter.accepts(series:$0.series) }
+        return List {
+            if !matches.isEmpty {
+                let picker = Picker("Title type",selection:$titleFilter) {
+                    ForEach(TitleFilter.allCases,id:\.self) { type in
+                        Text(type.rawValue).tag(type)
+                    }
+                }
+                Group {
+                    if typeSize.isAccessibilitySize { picker.pickerStyle(.menu) }
+                    else { picker.pickerStyle(.segmented) }
+                }
+                .listRowSeparator(.hidden)
+            }
             if !suggestionsNotice.isEmpty {
                 Text(suggestionsNotice).foregroundStyle(.secondary)
             } else if matches.isEmpty { Text("No matching titles").foregroundStyle(.secondary) }
-            ForEach(matches) { t in
+            if filtered.isEmpty && !matches.isEmpty {
+                ContentUnavailableView {
+                    Label(titleFilter == .movies ? "No movies" : "No TV shows",systemImage:"magnifyingglass")
+                } description: { Text("Try a different title type.") } actions: { Button("Show All") { titleFilter = .all } }
+            }
+            ForEach(filtered) { t in
                 titleButton(t) { origin in
                     HStack(spacing:12) {
                         Art(title:t,origin:origin,radius:9,tracksRect:false).frame(width:48,height:72)
                         VStack(alignment:.leading,spacing:4) {
                             Text(highlight(t.name)).font(.headline)
                             Text(t.caption).font(.subheadline).foregroundStyle(.secondary)
-                            ReleaseBadge(title:t)
+                            ReleaseBadge(title:t,subtle:true)
                         }
                         Spacer()
                         Image(systemName:"chevron.right").foregroundStyle(.tertiary).font(.caption.bold())
@@ -497,6 +552,8 @@ struct Home: View {
             }
         }
         .listStyle(.plain)
+        .scrollEdgeEffectHidden(true,for:.top)
+        .contentMargins(.top,24,for:.scrollContent)
         // Keep the final direct-search action clear of the floating controls.
         .contentMargins(.bottom, actionBarHeight + 20, for:.scrollContent)
         .scrollDismissesKeyboard(.immediately)

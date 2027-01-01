@@ -46,8 +46,8 @@ import SwiftUI
     print("Detail swipe, card edges, crossfade and header checks passed.")
 }
 
-// A dark thumbnail starts partly behind the header. Sample above and below
-// the glass edge as it returns, then check the same frame with the header hidden.
+// A dark thumbnail starts partly behind the header. Check the entire glass
+// falloff at both ends of the zoom, then compare with the header hidden.
 @MainActor private func checkPosterHandoff() {
     let origin = PosterOrigin()
     let source = CGRect(x:12,y:30,width:60,height:90)
@@ -55,12 +55,13 @@ import SwiftUI
     let poster = ImageRenderer(content:Color.black.frame(width:60,height:90)).cgImage!
     origin.image = Image(decorative:poster,scale:1)
 
-    @MainActor func frame(_ progress:CGFloat, _ dismissal:CGFloat, glass:CGFloat?, bar:CGFloat? = nil,
+    let header = CGRect(x:0,y:0,width:120,height:100)
+    @MainActor func frame(_ progress:CGFloat, _ dismissal:CGFloat, glass:CGRect?, bar:CGFloat? = nil,
                           from rect:CGRect? = nil) -> CGImage {
         let card = Color.white.frame(width:120,height:240)
             .modifier(PosterZoom(origin:origin,source:rect ?? source,destination:destination,
                                  reduceMotion:false,progress:progress,dismissal:dismissal,
-                                 glassBottom:glass,glassTop:bar))
+                                 headerGlass:glass,glassTop:bar))
             .background(Color.white)
         return ImageRenderer(content:card).cgImage!
     }
@@ -73,8 +74,11 @@ import SwiftUI
     }
 
     for (progress,dismissal) in [(CGFloat(0),CGFloat(0)),(1,1)] {
-        let covered = frame(progress,dismissal,glass:60)
-        precondition(brightness(covered,50) > 245 && brightness(covered,70) < 10)
+        let covered = frame(progress,dismissal,glass:header)
+        let levels = [42,60,76,91,105].map { brightness(covered,CGFloat($0)) }
+        precondition(levels[0] > 245 && levels[4] < 10)
+        precondition(levels[0] > levels[1] && levels[1] > levels[2] &&
+                     levels[2] > levels[3] && levels[3] > levels[4], "Header must fade gradually")
         precondition(brightness(frame(progress,dismissal,glass:nil),50) < 10)
     }
     let low = CGRect(x:12,y:140,width:60,height:90)
@@ -93,23 +97,44 @@ import SwiftUI
     let top = brightness(half,50)
     let bottom = brightness(half,160)
     precondition((20...235).contains(top) && abs(top - bottom) <= 3, "The full page must fade together")
-    precondition(brightness(frame(1,0,glass:60),50) > 245)
+    precondition(brightness(frame(1,0,glass:header),50) > 245)
     precondition(brightness(frame(1,0,glass:nil,bar:200,from:low),210) > 245)
 
     // Verify search list-row transition expands through the solid canvas and fades cleanly on close.
     let listOrigin = PosterOrigin()
     listOrigin.fromList = true
     let row = CGRect(x:8,y:90,width:104,height:44)
-    @MainActor func listFrame(_ progress:CGFloat, _ dismissal:CGFloat) -> CGImage {
-        let card = Color.white.frame(width:120,height:240)
+    @MainActor func listFrame(_ progress:CGFloat, _ dismissal:CGFloat, page:Color = .white,
+                              canvas:Color = .black) -> CGImage {
+        let card = page.frame(width:120,height:240)
             .modifier(PosterZoom(origin:listOrigin,source:row,destination:destination,
-                                 reduceMotion:false,progress:progress,dismissal:dismissal))
+                                 reduceMotion:false,progress:progress,dismissal:dismissal,canvas:canvas))
             .background(Color.black)
         return ImageRenderer(content:card).cgImage!
     }
-    precondition(brightness(listFrame(0.30,0),120) < 10, "List row open should reach solid canvas before reveal")
+    // The recorded flash occurs before the card reaches full opacity. Check
+    // both canvas colors, including a reversal while the card is still lifting.
+    for step in 0...15 {
+        let p = CGFloat(step) / 50
+        precondition(brightness(listFrame(p,0),112) < 10, "Page flashed through the dark canvas")
+        let light = brightness(listFrame(p,0,page:.black,canvas:.white),112)
+        let plain = brightness(listFrame(p,0,canvas:.white),112)
+        precondition(abs(light - plain) <= 3, "Page flashed through the light canvas")
+    }
+    precondition(brightness(listFrame(0.25,0.25),112) < 10, "Reversing early should keep the page hidden")
+    var previous = 0
+    for step in 6...20 {
+        let level = brightness(listFrame(CGFloat(step) / 20,0),120)
+        precondition(level >= previous, "List page should fade in only once")
+        previous = level
+    }
     precondition((20...235).contains(brightness(listFrame(0.70,0),120)), "List row open should fade page in smoothly")
     precondition(brightness(listFrame(1,0),120) > 245, "List row open should settle fully opaque")
     precondition((20...235).contains(brightness(listFrame(1,0.5),120)), "List row close should fade card smoothly")
     precondition(brightness(listFrame(1,1),120) < 10, "List row close should dissolve completely")
+
+    // Soft glass starts clear and ends opaque with a shallow slope on both edges.
+    let ramp = (0...24).map { DetailGlass.ease(CGFloat($0) / 24) }
+    precondition(ramp.first == 0 && ramp.last == 1 && ramp == ramp.sorted())
+    precondition(ramp[1] < 0.01 && ramp[23] > 0.99 && ramp[12] == 0.5)
 }
