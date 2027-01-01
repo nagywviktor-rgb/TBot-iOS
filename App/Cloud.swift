@@ -178,38 +178,26 @@ private struct CapacityRing: View {
 
 private struct CloudSkeleton: View {
     var body: some View {
-        VStack(spacing:12) {
+        VStack(spacing:24) {
             ForEach(0..<6,id:\.self) { _ in
-                HStack(spacing:14) {
-                    RoundedRectangle(cornerRadius:12).frame(width:76,height:112)
+                HStack(spacing:12) {
+                    RoundedRectangle(cornerRadius:8).frame(width:52,height:78)
                     VStack(alignment:.leading,spacing:10) {
                         Capsule().frame(height:14)
                         Capsule().frame(width:80,height:10)
                     }
                     .padding(.trailing,32)
                 }
-                .padding(12)
-                .background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:AppLayout.cardRadius))
             }
         }
         .modifier(Skeleton())
-        .padding(.horizontal,AppLayout.margin).padding(.vertical,8)
+        .padding(.vertical,12)
         .accessibilityElement(children:.ignore)
         .accessibilityLabel("Loading Cloud")
     }
 }
 
-// Parse filenames and group series once per listing, outside the view update.
-private struct CloudListing {
-    let id = UUID()
-    let items: [CloudFile]
-    let groups: [CloudGroup]
-
-    init(_ files:[CloudFile] = []) {
-        items = files
-        groups = CloudGroup.collect(files)
-    }
-
+private extension CloudListing {
     static func fetch(_ provider:Provider,session:String) async throws -> CloudListing {
         let result = try await Engine.call(provider.base+"yun-list",["readOnly":"1"])
         guard !session.isEmpty, result.str("session") == session else {
@@ -226,18 +214,6 @@ private struct CloudListing {
         }
         return CloudListing(files)
     }
-
-    // Filtering reads only immutable names, never the live size/artwork fields.
-    func matching(_ term:String) async throws -> [CloudGroup] {
-        try groups.filter {
-            try Task.checkCancellation()
-            return $0.matches(term)
-        }
-    }
-
-    func removing(_ key:String) async -> CloudListing {
-        CloudListing(items.filter { $0.key != key })
-    }
 }
 
 struct Cloud: View {
@@ -247,29 +223,25 @@ struct Cloud: View {
     @Bindable var controls: CloudControls
     let editing: Bool
     let goBack: () -> Void
-    @Environment(\.layoutDirection) private var direction
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var listing = CloudListing()
     private var items: [CloudFile] { listing.items }
-    @State private var filtered: (id:UUID,term:String,groups:[CloudGroup])?
+    @State private var filtered: (id:UUID,term:String,results:CloudListing)?
+    @State private var expandedSeries = Set<String>()
+    @State private var collapsedMatches = Set<String>()
     @State private var busy = true
     @State private var message = ""
-    @State private var info: CloudFile?
-    @State private var deletedKey: String?
+    @State private var pendingDelete: CloudFile?
+    @State private var deleting: CloudFile?
+    @State private var deleteError: String?
     @State private var requestID = UUID()
 
     var body: some View {
         let waiting = busy && items.isEmpty
         let term = controls.filter.trimmingCharacters(in:.whitespacesAndNewlines)
-        // Keep the current list mounted until its replacement is ready.
         let hasFilter = !term.isEmpty && filtered?.id == listing.id && filtered?.term == term
-        let groups = term.isEmpty ? listing.groups : (hasFilter ? (filtered?.groups ?? []) : [])
-        return ScrollView {
-            if controls.signedIn, case let .available(_,remaining,total) = controls.capacity {
-                Label("\(remaining) free of \(total)",systemImage:"internaldrive")
-                    .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
-                    .frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20)
-            }
+        let groups = term.isEmpty ? listing.groups : (hasFilter ? (filtered?.results.groups ?? []) : [])
+        return List {
             if !message.isEmpty && !items.isEmpty {
                 HStack {
                     Label("Refresh failed. Showing previous files.",systemImage:"exclamationmark.triangle")
@@ -280,23 +252,22 @@ struct Cloud: View {
                         Button("Sign In") { controls.login = provider }
                     }
                 }
-                .font(.subheadline).padding().background(.regularMaterial)
+                .font(.subheadline).buttonStyle(.borderless)
             }
             if waiting {
-                CloudSkeleton()
+                CloudSkeleton().listRowSeparator(.hidden)
             } else {
-                LazyVStack(spacing:12) {
-                    ForEach(groups) { group in
-                        CloudCard(group:group,info:$info).id(group.first.key)
-                            .transition(reduced ? .opacity : .opacity.combined(with:.scale(scale:0.95)))
-                    }
-                }.padding(.horizontal,AppLayout.margin).padding(.vertical,8)
+                ForEach(groups) { group in
+                    cloudRows(group,searching:hasFilter)
+                }
             }
         }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .animation(reduced ? nil : Motion.fade,value:waiting)
         .id(provider)
         .modifier(BrowseControls(compact:$controls.compact,enabled:!editing && controls.filter.isEmpty && !items.isEmpty))
-        .background(Color(uiColor:.systemGroupedBackground))
+        .background(Color(uiColor:.systemBackground))
         .overlay {
             if waiting { EmptyView() }
             else if !message.isEmpty && items.isEmpty {
@@ -320,15 +291,14 @@ struct Cloud: View {
             }
         }
         .task(id:listing.id.uuidString + term) { [listing] in
+            if filtered?.term != term { collapsedMatches.removeAll() }
             guard !term.isEmpty else { filtered = nil; return }
             guard let matches = try? await listing.matching(term), !Task.isCancelled else { return }
             guard controls.filter.trimmingCharacters(in:.whitespacesAndNewlines) == term else { return }
             filtered = (listing.id,term,matches)
         }
-        .navigationTitle("Cloud").navigationBarTitleDisplayMode(.inline)
-        .toolbar(.hidden,for:.navigationBar)
         .scrollDismissesKeyboard(.immediately)
-        .contentMargins(.top,26,for:.scrollContent)
+        .contentMargins(.top,8,for:.scrollContent)
         .contentMargins(.bottom, 74, for:.scrollContent)
         .safeAreaInset(edge:.top,spacing:0) {
             BrowseHeader(compact:controls.compact) {
@@ -336,13 +306,16 @@ struct Cloud: View {
             } heading: { Text("Cloud") } trailing: {
                 Button { Task { await load(provider) } } label: {
                     if busy { ProgressView() } else { Image(systemName:"arrow.clockwise") }
-                }.accessibilityLabel("Refresh Cloud").disabled(busy)
+                }.accessibilityLabel("Refresh Cloud").disabled(busy || deleting?.provider == provider)
             }
         }
         .accessibilityAction(.escape,goBack)
-        .gesture(CloudBackSwipe(rightToLeft:direction == .rightToLeft,goBack:goBack))
         .sensoryFeedback(.selection,trigger:provider)
         .task(id:provider) {
+            pendingDelete = nil
+            deleteError = nil
+            expandedSeries.removeAll()
+            collapsedMatches.removeAll()
             controls.compact = false
             controls.filter = ""
             withAnimation(reduced ? nil : Motion.fade) { listing = CloudListing() }
@@ -366,33 +339,124 @@ struct Cloud: View {
                 Task { await load(requested) }
             }
         }
-        .tbotSheet(item:$info,onDismiss:{
-            guard let key = deletedKey else { return }
-            deletedKey = nil
-            Task {
-                let current = listing
-                let updated = await current.removing(key)
-                guard current.id == listing.id else { return }
-                withAnimation(reduced ? nil : Motion.disclosure) { listing = updated }
+        .confirmationDialog(pendingDelete?.folder == true ? "Delete Folder?" : "Delete File?",
+                            isPresented:Binding(get:{ pendingDelete != nil },set:{ if !$0 { pendingDelete = nil } }),
+                            titleVisibility:.visible,presenting:pendingDelete) { file in
+            Button("Delete",role:.destructive) { Task { await remove(file) } }
+            Button("Cancel",role:.cancel) {}
+        } message: { file in
+            Text(file.folder
+                ? "Move “\(file.name)” and everything inside it to the \(file.provider.name) Recycle Bin?"
+                : "Move “\(file.name)” to the \(file.provider.name) Recycle Bin?")
+        }
+        .alert("Couldn’t confirm deletion",
+               isPresented:Binding(get:{ deleteError != nil },set:{ if !$0 { deleteError = nil } })) {
+            Button("OK") {}
+        } message: { Text(deleteError ?? "") }
+    }
+
+    @ViewBuilder private func cloudRows(_ group:CloudGroup,searching:Bool) -> some View {
+        if let summary = group.stackSummary {
+            let expanded = searching ? !collapsedMatches.contains(group.id) : expandedSeries.contains(group.id)
+            CloudSeriesHeader(group:group,summary:summary,expanded:expanded) {
+                withAnimation(reduced ? nil : Motion.disclosure) {
+                    if searching {
+                        if expanded { collapsedMatches.insert(group.id) }
+                        else { collapsedMatches.remove(group.id) }
+                    } else {
+                        if expanded { expandedSeries.remove(group.id) }
+                        else { expandedSeries.insert(group.id) }
+                    }
+                }
             }
-        }) { file in
-            FileInfo(file:file,stale:!message.isEmpty || busy) {
-                deletedKey = file.key
-                Task { await CloudArtCache.shared.store(nil,for:file.key) }
+            .listRowInsets(EdgeInsets(top:14,leading:18,bottom:14,trailing:18))
+            if expanded {
+                ForEach(group.sections) { section in
+                    if section.rows.count > 1 || section.episodeCount != nil, let season = section.seasonLabel {
+                        SeasonHeading(title:season,count:section.countLabel,size:section.bytes)
+                            .accessibilityAddTraits(.isHeader)
+                            .listRowInsets(EdgeInsets(top:12,leading:34,bottom:4,trailing:18))
+                            .listRowSeparator(.hidden,edges:.bottom)
+                    }
+                    ForEach(section.rows,id:\.key) { file in
+                        fileRow(file,inSeries:true)
+                    }
+                }
             }
+        } else {
+            ForEach(group.sorted,id:\.key) { file in
+                fileRow(file,inSeries:false)
+            }
+        }
+    }
+
+    private func fileRow(_ file:CloudFile,inSeries:Bool) -> some View {
+        CloudFileRow(file:file,deleting:deleting === file,inSeries:inSeries)
+            .listRowInsets(EdgeInsets(top:12,leading:inSeries ? 34 : 18,bottom:12,trailing:18))
+            .listRowSeparator(.visible,edges:.bottom)
+            .swipeActions(edge:.trailing,allowsFullSwipe:true) {
+                if canDelete(file) {
+                    // Keep the row in place until the provider confirms removal.
+                    Button("Delete",systemImage:"trash") { pendingDelete = file }
+                        .tint(.red)
+                }
+            }
+    }
+
+    private func canDelete(_ file:CloudFile) -> Bool {
+        !busy && message.isEmpty && deleting == nil && controls.signedIn &&
+        file.provider == provider && file.session == activeSession && file.deleteBody != nil
+    }
+
+    private func remove(_ file:CloudFile) async {
+        guard canDelete(file), items.contains(where:{ $0 === file }), let body = file.deleteBody else { return }
+        let current = listing
+        deleting = file
+        defer { if deleting === file { deleting = nil } }
+        do {
+            let result = try await Engine.call(file.provider.base+"delete",post:body)
+            let receipt = CloudReceipt(result,session:file.session)
+            if receipt == .pending { throw Failure("Deletion pending. Refresh Cloud to check.") }
+            guard receipt == .confirmed else {
+                throw Failure("Deletion wasn’t confirmed. Refresh Cloud to check.")
+            }
+            await CloudArtCache.shared.store(nil,for:file.key)
+            let updated = await current.removing(file.key)
+            let previousFilter = filtered
+            let updatedMatches = await previousFilter?.results.removing(file.key)
+            guard provider == file.provider else { return }
+            // A round trip through the provider picker may have started a new
+            // listing before the server finished deleting the file.
+            guard current.id == listing.id, activeSession == file.session else {
+                deleting = nil
+                await load(file.provider)
+                return
+            }
+            withAnimation(reduced ? nil : Motion.disclosure) {
+                if let previousFilter, previousFilter.id == current.id,
+                   previousFilter.term == filtered?.term, let updatedMatches {
+                    filtered = (updated.id,previousFilter.term,updatedMatches)
+                }
+                listing = updated
+            }
+        } catch {
+            if provider == file.provider && activeSession == file.session { deleteError = error.localizedDescription }
         }
     }
 
     private func selectedAccountChanged(_ p:Provider,session:String) {
         activeSession = session
-        info = nil
+        expandedSeries.removeAll()
+        collapsedMatches.removeAll()
+        pendingDelete = nil
         filtered = nil
         controls.filter = ""
         library.receipts.activate(p,session:session)
     }
 
     func load(_ p:Provider) async {
-        guard provider == p else { return }
+        guard provider == p, deleting?.provider != p || activeSession.isEmpty else { return }
+        pendingDelete = nil
         let id = UUID()
         requestID = id
         controls.capacity = .checking
@@ -449,6 +513,15 @@ private struct CloudThumbnail: View {
             }
         }
         .animation(reduced ? nil : Motion.artwork,value:loaded?.id == identity)
+        .task(id:ObjectIdentifier(file)) {
+            do { try await Task.sleep(for:.milliseconds(220)) } catch { return }
+            guard file.needsArtwork, let art = await file.findArtwork(), !Task.isCancelled,
+                  file.needsArtwork, !art.poster.isEmpty || file.posterPath.isEmpty else { return }
+            file.needsArtwork = art.poster.isEmpty
+            file.imageKey = art.imageKey
+            file.posterPath = art.poster
+            await CloudArtCache.shared.store(art,for:file.key)
+        }
         .task(id:identity) {
             let current = identity
             guard loaded?.id != current, let image = await thumbnail(key:file.imageKey,path:file.posterPath),
@@ -539,198 +612,177 @@ private struct PosterPicker: View {
     }
 }
 
-private struct CloudCard: View {
-    @Environment(\.accessibilityReduceMotion) private var reduced
-    let group: CloudGroup
-    @Binding var info: CloudFile?
-    @State private var expanded = false
-    @State private var choosingPoster = false
-    private var file: CloudFile { group.first }
-    private var multiple: Bool { group.files.count > 1 }
-    private struct GroupWork:Equatable {
-        let ids:[ObjectIdentifier]
-        let expanded:Bool
-    }
-    private var work:GroupWork { GroupWork(ids:group.fileIDs,expanded:expanded) }
-    private var artwork: CloudFile {
-        group.files.first { $0.imageKey != nil } ?? group.files.first { !$0.posterPath.isEmpty } ?? file
-    }
+private struct CloudSeriesPoster: View {
+    let file: CloudFile
+    let expanded: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    private let shape = RoundedRectangle(cornerRadius:8,style:.continuous)
+
     var body: some View {
-        VStack(spacing:12) {
-            Button {
-                if multiple { toggleGroup() } else { info = file }
-            } label: {
-                HStack(spacing:14) {
-                    CloudThumbnail(file:artwork)
-                        .frame(width:76,height:112).background(.quaternary).clippedSurface(.rect(cornerRadius:12))
-                    VStack(alignment:.leading,spacing:7) {
-                        Text(file.displayName).font(.headline).lineLimit(3)
-                        Text(group.bytesForDisplay(expanded:expanded)).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
-                        if multiple {
-                            Label(group.summary,systemImage:"rectangle.stack").font(.subheadline).foregroundStyle(.tint)
-                        } else if let ep = file.episode {
-                            Text(ep).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                    }.frame(maxWidth:.infinity,alignment:.leading)
-                    Image(systemName:"chevron.right").font(.caption.bold()).foregroundStyle(.tertiary)
-                        .rotationEffect(.degrees(multiple && expanded ? 90 : 0))
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            .contextMenu {
-                if multiple {
-                    Button(expanded ? "Collapse" : "Show " + group.summary,systemImage:"rectangle.stack",action:toggleGroup)
-                } else { fileMenu(file) }
-                Button("Choose Poster",systemImage:"photo") { choosingPoster = true }
-            }
-            if expanded && multiple {
-                let sections = group.sections
-                ForEach(sections) { section in
-                    VStack(spacing:12) {
-                        Divider()
-                        if let season = section.seasonLabel {
-                            let heading = VStack(alignment:.leading,spacing:3) {
-                                Text(season).font(.subheadline.bold())
-                                Text("\(section.countLabel) · \(section.bytes)")
-                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            }.frame(maxWidth:.infinity,alignment:.leading)
-                            if section.rows.count > 1 && sections.count > 1 {
-                                DisclosureGroup { episodes(section.rows) } label: { heading }
-                            } else {
-                                heading
-                                episodes(section.rows)
-                            }
-                        } else {
-                            episodes(section.rows)
-                        }
-                    }
-                }
+        ZStack {
+            pane(angle:12,offset:15,scale:0.91,opacity:0.78)
+            pane(angle:6,offset:7.5,scale:0.96,opacity:1)
+            CloudThumbnail(file:file)
+                .frame(width:52,height:78)
+                .background(.quaternary)
+                .clippedSurface(shape)
+                .shadow(color:.black.opacity(0.18),radius:2,y:1)
+        }
+        // Reserve the fan's width even when folded so the text stays still.
+        .padding(.trailing,18)
+        .accessibilityHidden(true)
+    }
+
+    private func pane(angle:Double,offset:CGFloat,scale:CGFloat,opacity:Double) -> some View {
+        Group {
+            if reduceTransparency {
+                shape.fill(Color(uiColor:.systemGray5))
+            } else {
+                shape.fill(Color.primary.opacity(0.13))
+                    .glassEffect(.clear,in:shape)
             }
         }
-        .padding(12).background(Color(uiColor:.secondarySystemGroupedBackground),in:.rect(cornerRadius:AppLayout.cardRadius))
-        .sensoryFeedback(.selection,trigger:expanded)
-        .tbotSheet(isPresented:$choosingPoster) { PosterPicker(files:group.files) }
-        .task(id:work) {
-            do { try await Task.sleep(for:.milliseconds(120)) } catch { return }
-            for row in group.files.prefix(expanded ? group.files.count : 1) {
-                guard !Task.isCancelled else { return }
-                await row.fetchSize()
-            }
+        .frame(width:52,height:78)
+        .overlay {
+            shape.strokeBorder(
+                LinearGradient(colors:[.white.opacity(0.8),.white.opacity(0.2),.white.opacity(0.5)],
+                               startPoint:.topTrailing,endPoint:.bottomLeading),lineWidth:0.8)
         }
-        .task(id:work) {
-            do { try await Task.sleep(for:.milliseconds(220)) } catch { return }
-            // Only the representative thumbnail is displayed when collapsed.
-            let candidates = expanded ? group.files : [artwork]
-            for item in candidates where item.needsArtwork {
-                guard !Task.isCancelled else { return }
-                if let art = await item.findArtwork(), !Task.isCancelled, item.needsArtwork {
-                    if !art.poster.isEmpty || item.posterPath.isEmpty {
-                        item.needsArtwork = art.poster.isEmpty
-                        item.imageKey = art.imageKey
-                        item.posterPath = art.poster
-                        await CloudArtCache.shared.store(art,for:item.key)
-                    }
-                }
-            }
-        }
-    }
-    private func toggleGroup() {
-        withAnimation(reduced ? nil : Motion.disclosure) { expanded.toggle() }
-    }
-    private func episodes(_ rows:[CloudFile]) -> some View {
-        ForEach(Array(rows.enumerated()),id:\.element.key) { index,row in
-            itemButton(row)
-                .transition(reduced ? AnyTransition.opacity : .asymmetric(
-                    insertion:.opacity.combined(with:.offset(y:-6))
-                        .animation(Motion.disclosure.delay(Double(min(index,4)) * 0.035)),
-                    removal:.opacity))
-        }
-    }
-    private func itemButton(_ row:CloudFile) -> some View {
-        Button { info = row } label: {
-            HStack {
-                VStack(alignment:.leading,spacing:4) {
-                    if let label = row.episode { Text(label).font(.subheadline.bold().monospacedDigit()) }
-                    Text(row.name).lineLimit(2).font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Text(row.bytes).font(.caption).foregroundStyle(.secondary)
-            }.frame(minHeight:44).contentShape(Rectangle())
-        }.buttonStyle(.plain).contextMenu { fileMenu(row) }
-    }
-    @ViewBuilder private func fileMenu(_ row:CloudFile) -> some View {
-        Button(row.folder ? "Folder Info" : "File Info",systemImage:"info.circle") { info = row }
-        ShareLink(item:row.name) { Label("Share Name",systemImage:"square.and.arrow.up") }
+        .shadow(color:.black.opacity(0.16),radius:2,y:1)
+        .scaleEffect(expanded ? 0.91 : scale)
+        .rotationEffect(.degrees(expanded ? 0 : angle))
+        .offset(x:expanded ? 0 : offset)
+        .opacity(expanded ? 0 : opacity)
+        .allowsHitTesting(false)
     }
 }
 
-private struct FileInfo: View {
-    let file: CloudFile
-    let stale: Bool
-    let onDeleted: () -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var confirm = false
-    @State private var deleting = false
-    @State private var error = ""
-
-    private var action: String { file.folder ? "Delete Folder" : "Delete File" }
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    VStack(alignment:.leading,spacing:8) {
-                        Label(file.displayName,systemImage:file.folder ? "folder" : "doc")
-                            .font(.headline)
-                        if file.displayName != file.name {
-                            Text(file.name).font(.subheadline).foregroundStyle(.secondary)
-                                .fixedSize(horizontal:false,vertical:true)
-                        }
-                    }.textSelection(.enabled).padding(.vertical,4)
-                    LabeledContent("Storage",value:file.provider.name)
-                    LabeledContent("Size",value:file.bytes)
-                }.listRowBackground(SheetSurface.row)
-                Section {
-                    Button(role:.destructive) { confirm = true } label: {
-                        if deleting { ProgressView("Moving to Recycle Bin…") }
-                        else { Label(action,systemImage:"trash") }
-                    }
-                    .disabled(deleting || stale || file.deleteBody == nil)
-                    .confirmationDialog("\(action)?",isPresented:$confirm,titleVisibility:.visible) {
-                        Button(action,role:.destructive) { Task { await remove() } }
-                        Button("Cancel",role:.cancel) {}
-                    } message: {
-                        Text(file.folder
-                            ? "Move “\(file.name)” and everything inside it to the \(file.provider.name) Recycle Bin?"
-                            : "Move “\(file.name)” to the \(file.provider.name) Recycle Bin?")
-                    }
-                } footer: {
-                    if !error.isEmpty { Text(error).foregroundStyle(.red) }
-                    else if stale || file.deleteBody == nil { Text("Refresh Cloud before deleting this item.") }
-                }.listRowBackground(SheetSurface.row)
-            }
-            .navigationTitle(file.folder ? "Folder Info" : "File Info").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Close().disabled(deleting) }
-            .task { await file.fetchSize() }
-        }
-        .interactiveDismissDisabled(deleting)
-        .presentationDetents([.medium,.large])
-        .sensoryFeedback(.error,trigger:error) { _,message in !message.isEmpty }
+private struct CloudSeriesHeader: View {
+    let group: CloudGroup
+    let summary: String
+    let expanded: Bool
+    let toggle: () -> Void
+    @State private var choosingPoster = false
+    private var artwork: CloudFile {
+        group.files.first { $0.imageKey != nil || !$0.posterPath.isEmpty } ?? group.first
     }
 
-    private func remove() async {
-        guard !deleting, let body = file.deleteBody else { return }
-        deleting = true
-        defer { deleting = false }
-        error = ""
-        do {
-            let result = try await Engine.call(file.provider.base+"delete",post:body)
-            let receipt = CloudReceipt(result,session:file.session)
-            if receipt == .pending { throw Failure("Deletion pending. Refresh Cloud to check.") }
-            guard receipt == .confirmed else {
-                throw Failure("Deletion wasn’t confirmed. Refresh Cloud to check.")
+    var body: some View {
+        Button(action:toggle) {
+            HStack(spacing:14) {
+                CloudSeriesPoster(file:artwork,expanded:expanded)
+                VStack(alignment:.leading,spacing:4) {
+                    Text(verbatim:group.first.displayName).font(.headline)
+                    Text(summary).font(.footnote).foregroundStyle(.secondary)
+                    Text(group.bytes).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal:false,vertical:true)
+                .frame(maxWidth:.infinity,alignment:.leading)
+                Image(systemName:"chevron.right").font(.footnote.bold())
+                    .foregroundStyle(expanded ? Color.accentColor : Color.secondary)
+                    .rotationEffect(.degrees(expanded ? 90 : 0))
+                    .accessibilityHidden(true)
             }
-            onDeleted()
-            dismiss()
-        } catch { self.error = error.localizedDescription }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        .accessibilityHint(expanded ? "Collapse seasons" : "Show seasons")
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        .sensoryFeedback(.selection,trigger:expanded)
+        .contextMenu {
+            Button("Choose Poster",systemImage:"photo") { choosingPoster = true }
+        }
+        .tbotSheet(isPresented:$choosingPoster) { PosterPicker(files:group.files) }
+        .task(id:group.fileIDs) {
+            do { try await Task.sleep(for:.milliseconds(120)) } catch { return }
+            for file in group.files where file.size == nil {
+                guard !Task.isCancelled else { return }
+                await file.fetchSize()
+            }
+        }
+    }
+}
+
+private struct SeasonHeading: View {
+    let title: String
+    var count: String? = nil
+    let size: String
+
+    var body: some View {
+        ViewThatFits(in:.horizontal) {
+            HStack(alignment:.firstTextBaseline,spacing:8) {
+                Text(title).font(.subheadline.weight(.semibold))
+                if let count { Text(count).font(.caption).foregroundStyle(.secondary) }
+                Spacer(minLength:0)
+                Text(size).font(.footnote.monospacedDigit())
+            }.lineLimit(1)
+            VStack(alignment:.leading,spacing:3) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(count.map { $0 + " · " + size } ?? size)
+                    .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct CloudFileRow: View {
+    let file: CloudFile
+    let deleting: Bool
+    let inSeries: Bool
+    @State private var choosingPoster = false
+
+    private var filename: some View {
+        Text(verbatim:file.name.wrappingFilename)
+            .lineLimit(nil).fixedSize(horizontal:false,vertical:true)
+            .accessibilityLabel(Text(verbatim:file.name))
+    }
+
+    private var progress: some View {
+        HStack(spacing:5) {
+            ProgressView().controlSize(.small)
+            Text("Moving to Recycle Bin…")
+        }.font(.footnote).foregroundStyle(.secondary)
+    }
+
+    var body: some View {
+        Group {
+            if inSeries, let label = file.episode {
+                VStack(alignment:.leading,spacing:4) {
+                    SeasonHeading(title:label,size:file.bytes)
+                    filename.font(.subheadline).foregroundStyle(.secondary)
+                    if deleting { progress }
+                }.frame(maxWidth:.infinity,alignment:.leading)
+            } else {
+                HStack(spacing:12) {
+                    CloudThumbnail(file:file)
+                        .frame(width:52,height:78).background(.quaternary).clippedSurface(.rect(cornerRadius:8))
+                        .accessibilityHidden(true)
+                    VStack(alignment:.leading,spacing:6) {
+                        filename.font(.subheadline.weight(.medium))
+                        if deleting { progress }
+                        else {
+                            HStack(spacing:5) {
+                                if file.folder { Image(systemName:"folder").accessibilityLabel("Folder") }
+                                Text(file.bytes)
+                            }.font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+            }
+        }
+        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+        .contentShape(Rectangle())
+        .accessibilityElement(children:.combine)
+        .contextMenu {
+            ShareLink(item:file.name) { Label("Share Name",systemImage:"square.and.arrow.up") }
+            if !inSeries { Button("Choose Poster",systemImage:"photo") { choosingPoster = true } }
+        }
+        .tbotSheet(isPresented:$choosingPoster) { PosterPicker(files:[file]) }
+        .task(id:ObjectIdentifier(file)) {
+            do { try await Task.sleep(for:.milliseconds(120)) } catch { return }
+            await file.fetchSize()
+        }
     }
 }
 

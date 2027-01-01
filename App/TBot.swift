@@ -102,6 +102,7 @@ struct Home: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var sources: Title?
     @FocusState private var editing: Bool
+    @FocusState private var cloudEditing: Bool
     private struct SuggestionRequest: Equatable {
         let term:String
         let version:UInt
@@ -126,15 +127,9 @@ struct Home: View {
     var body: some View {
         GeometryReader { proxy in
             navigation
-                .safeAreaInset(edge:.bottom,spacing:0) {
-                    let margin = min(28,proxy.size.width * 0.064)
-                    actionBar(width:proxy.size.width - 2 * margin)
-                        .padding(.horizontal,margin)
-                        .padding(.top,8)
-                        .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
-                }
-                .allowsHitTesting(detail == nil || showingCloud)
-                .accessibilityHidden(detail != nil && !showingCloud)
+                .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,forCloud:false) }
+                .allowsHitTesting(detail == nil)
+                .accessibilityHidden(detail != nil)
                 .overlay {
                     if let detail {
                         Detail(title:detail.title,origin:detail.origin,safeArea:proxy.safeAreaInsets,
@@ -144,13 +139,20 @@ struct Home: View {
                                dismiss:{ self.detail = nil },showSources:{ sources = $0 },showCloud:openCloud)
                             .id(detail.title.id)
                             .ignoresSafeArea()
-                            .opacity(showingCloud ? 0 : 1)
-                            .allowsHitTesting(!showingCloud)
-                            .accessibilityHidden(showingCloud)
+                    }
+                }
+                .allowsHitTesting(!showingCloud)
+                .accessibilityHidden(showingCloud)
+                .overlay {
+                    if showingCloud {
+                        CloudPage(width:proxy.size.width,dismiss:{ showingCloud = false }) {
+                            Cloud(provider:$provider,controls:cloud,editing:cloudEditing,goBack:closeCloud)
+                                .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,forCloud:true) }
+                        }
+                        .transition(reduceMotion ? .opacity : .move(edge:.trailing))
                     }
                 }
         }
-        .onChange(of:showingCloud) { _,_ in editing = false }
         .onChange(of:term) { _,new in if new.isEmpty { titleFilter = .all } }
         .tbotSheet(item:$sources) { Results(title:$0, library:library) }
         .sensoryFeedback(.impact(weight:.light),trigger:sources != nil) { _,open in open }
@@ -161,16 +163,27 @@ struct Home: View {
         }
     }
 
-    // One inset and one text field keep the controls anchored during pushes and pops.
+    // Both bars stay with their own screen during an interactive return.
     private let actionBarHeight: CGFloat = 54
     private var barMotion: Animation? { reduceMotion ? nil : Motion.artwork }
-    private var compact: Bool { showingCloud ? cloud.compact : homeCompact }
 
-    private func beginSearch() {
-        if showingCloud { cloud.compact = false }
-        else { homeCompact = false }
-        if !showingCloud { searchPresented = true }
-        editing = true
+    private func bottomBar(_ proxy:GeometryProxy,forCloud:Bool) -> some View {
+        let margin = min(28,proxy.size.width * 0.064)
+        return actionBar(width:proxy.size.width - 2 * margin,forCloud:forCloud)
+            .padding(.horizontal,margin)
+            .padding(.top,8)
+            .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
+    }
+
+    private func beginSearch(forCloud:Bool) {
+        if forCloud {
+            cloud.compact = false
+            cloudEditing = true
+        } else {
+            homeCompact = false
+            searchPresented = true
+            editing = true
+        }
     }
 
     private func closeSearch() {
@@ -181,49 +194,49 @@ struct Home: View {
         homeCompact = false
     }
 
-    private func actionBar(width:CGFloat) -> some View {
-        let smallPicker = showingCloud && (cloud.compact || editing || !cloud.filter.isEmpty)
+    private func actionBar(width:CGFloat,forCloud:Bool) -> some View {
+        let compact = forCloud ? cloud.compact : homeCompact
+        let smallPicker = forCloud && (cloud.compact || cloudEditing || !cloud.filter.isEmpty)
         let providerWidth = smallPicker ? 72 : max(72,min(184,width * 0.45))
-        let fieldWidth = max(48,width - (showingCloud ? providerWidth : 48) - 12)
+        let fieldWidth = max(48,width - (forCloud ? providerWidth : 48) - 12)
         return GlassEffectContainer(spacing:8) {
             HStack(spacing:0) {
-                searchControl(width:fieldWidth)
+                searchControl(width:fieldWidth,forCloud:forCloud,compact:compact)
                 Spacer(minLength:12)
-                cloudButton(width:providerWidth)
+                cloudButton(width:providerWidth,forCloud:forCloud)
             }
             .animation(reduceMotion ? nil : Motion.browse(compact:compact),value:compact)
-            .animation(barMotion,value:showingCloud)
             .animation(barMotion,value:smallPicker)
             .frame(width:width,height:actionBarHeight)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
     }
 
-    private func searchControl(width:CGFloat) -> some View {
-        let prompt = showingCloud ? "Search files" : "Search titles"
+    private func searchControl(width:CGFloat,forCloud:Bool,compact:Bool) -> some View {
+        let prompt = forCloud ? "Search files" : "Search titles"
         return ZStack(alignment:.leading) {
             // Keep the field mounted and at its full width so the first tap can focus it.
             HStack(spacing:8) {
-                TextField(prompt,text:showingCloud ? $cloud.filter : $query)
-                    .focused($editing).submitLabel(.search)
+                TextField(prompt,text:forCloud ? $cloud.filter : $query)
+                    .focused(forCloud ? $cloudEditing : $editing).submitLabel(.search)
                     .frame(minHeight:44).contentShape(Rectangle())
                     .autocorrectionDisabled().onSubmit {
-                        if !showingCloud { library.remember(term) }
-                        editing = false
+                        if forCloud { cloudEditing = false }
+                        else { library.remember(term); editing = false }
                     }
                     .onChange(of:editing) { _,active in
-                        if active && !showingCloud { searchPresented = true }
+                        if active && !forCloud { searchPresented = true }
                     }
-                if showingCloud ? !cloud.filter.isEmpty : !query.isEmpty {
+                if forCloud ? !cloud.filter.isEmpty : !query.isEmpty {
                     Button {
-                        if showingCloud { cloud.filter = ""; return }
+                        if forCloud { cloud.filter = ""; return }
                         query = ""
                         editing = true
                     } label: {
                         Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)
                             .frame(width:44,height:44).contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                        .accessibilityLabel(showingCloud ? "Clear filter" : "Clear search")
+                        .accessibilityLabel(forCloud ? "Clear filter" : "Clear search")
                         .padding(.trailing,-12)
                 }
             }
@@ -232,7 +245,7 @@ struct Home: View {
             .opacity(compact ? 0 : 1)
             .allowsHitTesting(!compact)
             .accessibilityHidden(compact)
-            Button(action:beginSearch) {
+            Button(action:{ beginSearch(forCloud:forCloud) }) {
                 Image(systemName:"magnifyingglass").font(.body.weight(.medium))
                     .frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight).contentShape(Circle())
             }
@@ -245,34 +258,29 @@ struct Home: View {
         .glassEffect(.regular.interactive(),in:.capsule)
     }
 
-    private func cloudButton(width:CGFloat) -> some View {
-        let closingSearch = !showingCloud && phase != .home
-        return ZStack {
-            Button(action:closingSearch ? closeSearch : openCloud) {
-                Image(systemName:closingSearch ? "xmark" : "icloud")
-                    .font(.title3)
-                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                    .animation(reduceMotion ? nil : Motion.fade,value:closingSearch)
-                    .frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight)
-                    .contentShape(Circle())
+    private func cloudButton(width:CGFloat,forCloud:Bool) -> some View {
+        let closingSearch = phase != .home
+        return Group {
+            if forCloud {
+                CloudProviderPicker(provider:$provider,controls:cloud,iconOnly:width == 72)
+            } else {
+                Button(action:closingSearch ? closeSearch : openCloud) {
+                    Image(systemName:closingSearch ? "xmark" : "icloud")
+                        .font(.title3)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                        .animation(reduceMotion ? nil : Motion.fade,value:closingSearch)
+                        .frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight)
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel(closingSearch ? "Close search" : "Cloud")
             }
-            .accessibilityLabel(closingSearch ? "Close search" : "Cloud")
-            .opacity(showingCloud ? 0 : 1)
-            .allowsHitTesting(!showingCloud)
-            .accessibilityHidden(showingCloud)
-
-            CloudProviderPicker(provider:$provider,controls:cloud,iconOnly:width == 72)
-                .frame(width:width,height:AppLayout.actionHeight)
-                .opacity(showingCloud ? 1 : 0)
-                .allowsHitTesting(showingCloud)
-                .accessibilityHidden(!showingCloud)
         }
         .buttonStyle(.plain)
-        .frame(width:showingCloud ? width : 48,height:AppLayout.actionHeight)
+        .frame(width:forCloud ? width : 48,height:AppLayout.actionHeight)
         .clipShape(Capsule())
         .glassEffect(.regular.interactive(),in:.capsule)
         .onGeometryChange(for:CGFloat.self) { $0.frame(in:.global).minY } action: { edge in
-            if !showingCloud { glassTop = edge }
+            if !forCloud { glassTop = edge }
         }
     }
 
@@ -329,9 +337,6 @@ struct Home: View {
                     }
                     .accessibilityLabel("Settings")
                 } onGlassFrame: { headerGlass = $0 }
-            }
-            .navigationDestination(isPresented:$showingCloud) {
-                Cloud(provider:$provider,controls:cloud,editing:editing,goBack:{ showingCloud = false })
             }
             .tbotSheet(isPresented:$settings,onDismiss:{
                 if cloudAfterSettings {
@@ -396,7 +401,7 @@ struct Home: View {
                         Button("Retry") { Task { await library.reload() } }.disabled(library.loading)
                     }.font(.subheadline).padding(.horizontal,AppLayout.margin)
                 }
-                posterGrid(library.feed,columns:columns)
+                posterGrid(library.feed,columns:columns,placement:.home)
             }
             if !library.feed.isEmpty {
                 if library.loading { ProgressView().padding() }
@@ -428,7 +433,7 @@ struct Home: View {
     }
     private var likesGrid: some View {
         ScrollView {
-            posterGrid(library.likes,columns:gridColumns)
+            posterGrid(library.likes,columns:gridColumns,placement:.likes)
         }
         .scrollEdgeEffectHidden(true,for:.top)
         .scrollDismissesKeyboard(.immediately)
@@ -442,7 +447,7 @@ struct Home: View {
             }
         }
     }
-    private func posterGrid(_ items:[Title],columns:[GridItem]) -> some View {
+    private func posterGrid(_ items:[Title],columns:[GridItem],placement:ReleaseBadge.Placement) -> some View {
         LazyVGrid(columns:columns,alignment:.leading,spacing:18) {
             ForEach(items) { t in
                 titleButton(t) { origin in
@@ -456,8 +461,7 @@ struct Home: View {
                             }
                             .padding(.bottom,5)
                         Text(t.name).font(.subheadline.bold()).lineLimit(2)
-                        Text(t.caption).font(.caption).foregroundStyle(.secondary)
-                        ReleaseBadge(title:t,subtle:true)
+                        ReleaseBadge(title:t,placement:placement)
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
             }
@@ -527,8 +531,7 @@ struct Home: View {
                         Art(title:t,origin:origin,radius:9,tracksRect:false).frame(width:48,height:72)
                         VStack(alignment:.leading,spacing:4) {
                             Text(highlight(t.name)).font(.headline)
-                            Text(t.caption).font(.subheadline).foregroundStyle(.secondary)
-                            ReleaseBadge(title:t,subtle:true)
+                            ReleaseBadge(title:t,placement:.search)
                         }
                         Spacer()
                         Image(systemName:"chevron.right").foregroundStyle(.tertiary).font(.caption.bold())
@@ -592,7 +595,11 @@ struct Home: View {
     private func openCloud() {
         editing = false
         cloud = CloudControls()
-        showingCloud = true
+        withAnimation(reduceMotion ? Motion.fade : Motion.disclosure) { showingCloud = true }
+    }
+    private func closeCloud() {
+        cloudEditing = false
+        withAnimation(reduceMotion ? Motion.fade : Motion.disclosure) { showingCloud = false }
     }
     private func direct() {
         guard term.count >= 2 else { return }

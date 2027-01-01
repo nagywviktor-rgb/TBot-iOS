@@ -5,6 +5,15 @@ struct PresentationTests {
     @MainActor static func main() async throws {
         try await checkSharedWork()
         try await checkPosters()
+        for status in ["digital","recorded","checking"] {
+            precondition(BrowseReleaseStyle(status:status) == .hidden)
+        }
+        for status in ["unconfirmed","upcoming","listed"] {
+            precondition(BrowseReleaseStyle(status:status) == .warning)
+        }
+        for status in ["unavailable","incomplete"] {
+            precondition(BrowseReleaseStyle(status:status) == .secondary)
+        }
         precondition(DetailSwipePolicy.starts(CGPoint(x:12,y:-5)))
         precondition(!DetailSwipePolicy.starts(CGPoint(x:-20,y:0)))
         precondition(!DetailSwipePolicy.starts(CGPoint(x:6,y:19)))
@@ -21,6 +30,14 @@ struct PresentationTests {
         precondition(DetailSwipePolicy.completesPullDown(CGPoint(x:8,y:60),velocity:600,height:800))
         precondition(!DetailSwipePolicy.completesPullDown(CGPoint(x:8,y:30),velocity:600,height:800))
         precondition(!DetailSwipePolicy.completesPullDown(CGPoint(x:8,y:190),velocity:-220,height:800))
+        let dragSamples: [CGFloat] = [0,100,300,120,-10,450]
+        precondition(dragSamples.map { CloudSwipePolicy.progress(translation:$0,width:400) }
+                     == [0,0.25,0.75,0.30,0,1])
+        precondition(!CloudSwipePolicy.completes(translation:120,velocity:0,width:400))
+        precondition(CloudSwipePolicy.completes(translation:260,velocity:0,width:400))
+        precondition(!CloudSwipePolicy.completes(translation:260,velocity:-300,width:400))
+        precondition(CloudSwipePolicy.completes(translation:40,velocity:650,width:400))
+        precondition(!CloudSwipePolicy.completes(translation:0,velocity:650,width:400))
         let travel = BrowseTravel()
         precondition(travel.visibility(from:0,to:120,compact:false,layoutChanged:false) == nil)
         travel.scrolling = true
@@ -377,6 +394,17 @@ struct PresentationTests {
         let files = [1,2].map { n in
             CloudFile(["id":"\(n)","name":"Show.S01E0\(n).mkv","size":1000],provider:.yun,listing:listing,art:[:])
         }
+        let flat = CloudListing(Array(files.reversed()))
+        precondition(flat.items.map(\.name) == ["Show.S01E01.mkv","Show.S01E02.mkv"])
+        precondition(flat.groups.count == 1 && flat.groups[0].stackSummary == nil)
+        let matchingEpisodes = try await flat.matching("s01e02")
+        precondition(matchingEpisodes.items.map(\.id) == ["2"])
+        let remainingEpisodes = await flat.removing(matchingEpisodes.items[0].key)
+        precondition(remainingEpisodes.items.map(\.id) == ["1"])
+        precondition(remainingEpisodes.id != flat.id && flat.items.count == 2)
+        precondition(second.matches("Official") && second.matches("Example.2026"))
+        precondition(second.name.wrappingFilename == "Example.\u{200b}2026")
+        precondition(second.name == "Example.2026")
         let series = CloudGroup.collect(files)
         precondition(series.count == 1 && series[0].files.count == 2)
         precondition(series[0].bytes == ByteCountFormatter.string(fromByteCount:2000,countStyle:.file))
@@ -407,6 +435,21 @@ struct PresentationTests {
         precondition(stack[0].sorted[1].deleteBody?.str("id") == "2")
         precondition(stack[0].sorted[0].imageKey == "tv/42")
         precondition(CloudGroup.collect([s2,s1],filter:"Season 2").first?.files.count == 2)
+        let seasons = CloudListing([s10,s2,s1])
+        precondition(seasons.groups.count == 1 && seasons.groups[0].stackSummary == "3 seasons")
+        let filteredSeasons = try await seasons.matching("Season 2")
+        precondition(filteredSeasons.items.map(\.id) == ["2"] && filteredSeasons.groups[0].stackSummary == nil)
+        let afterRemoval = await seasons.removing(s2.key)
+        precondition(afterRemoval.groups[0].stackSummary == "2 seasons")
+        precondition(afterRemoval.items.map(\.id) == ["1","10"])
+        let lastSeason = await afterRemoval.removing(s10.key)
+        precondition(lastSeason.groups[0].stackSummary == nil && lastSeason.items[0] === s1)
+        let package = cloud("Example.S01-S03.1080p",id:"bundle")
+        precondition(CloudListing([package]).groups[0].stackSummary == nil)
+        let episodeStack = CloudListing([cloud("Show.S01E01-E04",id:"a"),
+                                         cloud("Show.S01E03",id:"b"),cloud("Show.S02E01",id:"c")])
+        precondition(episodeStack.groups[0].stackSummary == "2 seasons · 5 episodes")
+        precondition(episodeStack.groups[0].sections.map(\.episodeCount) == [4,1])
         let episode = cloud("Example.2x03.mkv",id:"203")
         precondition(episode.episode == "S02E03")
         precondition(CloudGroup.collect([episode,s2,s1])[0].sections.map { $0.rows.count } == [1,2])
@@ -422,7 +465,10 @@ struct PresentationTests {
         precondition(CloudRelease("示例【第十一季第三集】.1080p").part?.label == "S11E03")
         let film = cloud("Example.S01",id:"film",media:"movie",tmdb:"42")
         let remakeShow = cloud("Example.S01",id:"other",media:"tv",tmdb:"43")
-        precondition(CloudGroup.collect([film,s1,remakeShow,s2]).count == 4)
+        let remakes = CloudListing([film,s1,remakeShow,s2])
+        precondition(remakes.groups.count == 4 && remakes.groups.allSatisfy { $0.stackSummary == nil })
+        let afterRemakeRemoval = await remakes.removing(remakeShow.key)
+        precondition(afterRemakeRemoval.groups.count == 3)
         let old = try! JSONDecoder().decode(CloudArt.self,from:Data(#"{"title":"Old","poster":"/image.jpg","saved":0}"#.utf8))
         precondition(old.imageKey == nil && old.mediaID == nil)
         print("Cloud seasons, episode groups, cache migration and identity isolation passed.")

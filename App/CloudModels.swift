@@ -360,6 +360,13 @@ actor CloudArtCache {
         episode = cached?.mediaType == "movie" ? nil : parsed.part?.label
     }
 
+    func matches(_ filter:String) -> Bool {
+        displayName.localizedCaseInsensitiveContains(filter) ||
+        name.localizedCaseInsensitiveContains(filter) ||
+        release.title.localizedCaseInsensitiveContains(filter) ||
+        episode?.localizedCaseInsensitiveContains(filter) == true
+    }
+
     var deleteBody: Object? {
         guard !session.isEmpty, !id.isEmpty, id != "0", !parent.isEmpty, parent != "0", parent != id else { return nil }
         return ["confirmed":true,"id":id,"parentCid":parent,"cloudSession":session]
@@ -378,6 +385,8 @@ struct CloudGroup: Identifiable {
     let sections: [Section]
     let summary: String
     let fileIDs: [ObjectIdentifier]
+    let stackSummary: String?
+    let sorted: [CloudFile]
 
     private init(id:String,files:[CloudFile]) {
         self.id = id
@@ -385,7 +394,22 @@ struct CloudGroup: Identifiable {
         first = files[0]
         fileIDs = files.map { ObjectIdentifier($0) }
         sections = Self.makeSections(files)
+        sorted = sections.flatMap(\.rows)
         summary = Self.makeSummary(files,sections:sections)
+        // A provider bundle is one indivisible item, even if it spans seasons.
+        if files.count > 1, sections.count > 1,
+           sections.allSatisfy({ $0.seasonLabel != nil }) {
+            let seasons = "\(sections.count) seasons"
+            stackSummary = sections.allSatisfy { $0.episodeCount != nil } ? seasons + " · " + summary : seasons
+        } else {
+            stackSummary = nil
+        }
+    }
+
+    fileprivate func keeping(_ include:(CloudFile) -> Bool) -> CloudGroup? {
+        let kept = files.filter(include)
+        if kept.count == files.count { return self }
+        return kept.isEmpty ? nil : CloudGroup(id:id,files:kept)
     }
 
     var bytes:String { bytesForDisplay(expanded:true) }
@@ -409,7 +433,6 @@ struct CloudGroup: Identifiable {
         if pending { return expanded ? "Calculating size…" : "Expand for total size" }
         return ByteCountFormatter.string(fromByteCount:total,countStyle:.file)
     }
-    var sorted:[CloudFile] { sections.flatMap(\.rows) }
 
     struct Section: Identifiable {
         let id:Int
@@ -498,11 +521,36 @@ struct CloudGroup: Identifiable {
     }
 
     func matches(_ filter:String) -> Bool {
-        files.contains { row in
-            row.displayName.localizedCaseInsensitiveContains(filter) ||
-            row.name.localizedCaseInsensitiveContains(filter) ||
-            row.release.title.localizedCaseInsensitiveContains(filter) ||
-            row.episode?.localizedCaseInsensitiveContains(filter) == true
+        files.contains { $0.matches(filter) }
+    }
+}
+
+// Keep the original series identities when filtering or deleting. Removing a
+// matching title must never cause two different shows to be merged.
+struct CloudListing {
+    let id = UUID()
+    let groups: [CloudGroup]
+    let items: [CloudFile]
+
+    init(_ files:[CloudFile] = []) {
+        self.init(groups:CloudGroup.collect(files))
+    }
+
+    private init(groups:[CloudGroup]) {
+        self.groups = groups
+        items = groups.flatMap(\.sorted)
+    }
+
+    // Filtering reads only immutable names, never the live size/artwork fields.
+    func matching(_ term:String) async throws -> CloudListing {
+        let matches = try groups.compactMap { group in
+            try Task.checkCancellation()
+            return group.keeping { $0.matches(term) }
         }
+        return CloudListing(groups:matches)
+    }
+
+    func removing(_ key:String) async -> CloudListing {
+        CloudListing(groups:groups.compactMap { group in group.keeping { $0.key != key } })
     }
 }

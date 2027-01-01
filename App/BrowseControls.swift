@@ -149,33 +149,92 @@ struct TBotWordmark: Shape {
     }
 }
 
-// Keep an edge-back gesture on systems that disable interactive pop when the
-// navigation bar is hidden. Native navigation gestures get first refusal.
-struct CloudBackSwipe: UIGestureRecognizerRepresentable {
+// Keep the recognizer stationary. Only the page moves, so reversing direction
+// follows the same window coordinates and never changes the list's layout.
+struct CloudPage<Content:View>: View {
+    let width: CGFloat
+    let dismiss: () -> Void
+    let content: Content
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var progress: CGFloat = 0
+    @State private var closing = false
+
+    init(width:CGFloat,dismiss:@escaping () -> Void,@ViewBuilder content:() -> Content) {
+        self.width = width
+        self.dismiss = dismiss
+        self.content = content()
+    }
+
+    var body: some View {
+        let rtl = direction == .rightToLeft
+        ZStack {
+            Color.black.opacity(0.14 * (1 - progress)).ignoresSafeArea()
+            content
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .background(Color(uiColor:.systemBackground).ignoresSafeArea())
+                .offset(x:progress * width * (rtl ? -1 : 1))
+        }
+        .contentShape(Rectangle())
+        .gesture(CloudBackSwipe(rightToLeft:rtl,width:width) { next in
+            guard !closing else { return }
+            progress = next
+        } finished: { complete in
+            guard !closing else { return }
+            closing = complete
+            let distance = complete ? 1 - progress : progress
+            let duration = reduced ? 0.10 : 0.14 + 0.16 * Double(distance)
+            withAnimation(.smooth(duration:duration),completionCriteria:.removed) {
+                progress = complete ? 1 : 0
+            } completion: {
+                guard complete else { return }
+                // The slide has finished. Unmount without another exit transition.
+                var transaction = Transaction(animation:nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { dismiss() }
+            }
+        })
+        .allowsHitTesting(!closing)
+    }
+}
+
+private struct CloudBackSwipe: UIGestureRecognizerRepresentable {
     let rightToLeft: Bool
-    let goBack: () -> Void
+    let width: CGFloat
+    let changed: (CGFloat) -> Void
+    let finished: (Bool) -> Void
+
+    // A list pan can begin before the edge recognizer, especially when a
+    // thumb moves slightly vertically at first.
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other:UIGestureRecognizer) -> Bool {
+            guard let scroll = other.view as? UIScrollView else { return false }
+            return other === scroll.panGestureRecognizer
+        }
+    }
+
     func makeCoordinator(converter:CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+
     func makeUIGestureRecognizer(context:Context) -> UIScreenEdgePanGestureRecognizer {
         let edge = UIScreenEdgePanGestureRecognizer()
         edge.edges = rightToLeft ? .right : .left
+        edge.maximumNumberOfTouches = 1
         edge.delegate = context.coordinator
         return edge
     }
+
     func handleUIGestureRecognizerAction(_ pan:UIScreenEdgePanGestureRecognizer,context:Context) {
-        guard pan.state == .ended else { return }
         let sign: CGFloat = rightToLeft ? -1 : 1
-        var delta = pan.translation(in:nil)
-        delta.x *= sign
-        if DetailSwipePolicy.completes(delta,velocity:pan.velocity(in:nil).x * sign,width:pan.view?.bounds.width ?? 390) {
-            goBack()
-        }
-    }
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRequireFailureOf other:UIGestureRecognizer) -> Bool {
-            other is UIScreenEdgePanGestureRecognizer && other.isEnabled
-        }
-        func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith other:UIGestureRecognizer) -> Bool {
-            other.view is UIScrollView
+        let distance = pan.translation(in:nil).x * sign
+        switch pan.state {
+        case .began, .changed:
+            changed(CloudSwipePolicy.progress(translation:distance,width:width))
+        case .ended:
+            finished(CloudSwipePolicy.completes(translation:distance,velocity:pan.velocity(in:nil).x * sign,width:width))
+        case .cancelled, .failed:
+            finished(false)
+        default: break
         }
     }
 }

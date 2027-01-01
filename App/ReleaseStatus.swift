@@ -149,23 +149,31 @@ struct Availability {
 struct ReleaseBadge: View {
     @Environment(Library.self) private var library
     let title: Title
-    var subtle = false
+    enum Placement { case details, home, search, likes }
+    var placement: Placement = .details
+
     var body: some View {
         let check = library.checks.record(title)
-        let label = check.label
         Group {
-            if subtle && (check.status == "digital" || check.status == "recorded") {
-                Text(label).font(.caption2).foregroundStyle(.secondary)
+            if placement == .details {
+                badge(check)
             } else {
-                HStack(spacing:4) {
-                    Image(systemName:check.symbol).foregroundStyle(check.tint)
-                    Text(label).lineLimit(2).minimumScaleFactor(0.85)
+                // Keep checks attached to the caption even when the status row is absent.
+                VStack(alignment:.leading,spacing:placement == .search ? 4 : 2) {
+                    Text(title.caption)
+                        .font(placement == .search ? .subheadline : .caption)
+                        .foregroundStyle(.secondary)
+                    if placement == .likes {
+                        badge(check)
+                    } else {
+                        let style = BrowseReleaseStyle(status:check.status)
+                        if style != .hidden {
+                            badge(check,warning:style == .warning)
+                        }
+                    }
                 }
             }
         }
-        .accessibilityElement(children:.ignore)
-        .font(.caption.weight(.semibold))
-        .accessibilityLabel("Release status, \(label)")
         .onAppear { library.checks.visibility(title.key,true) }
         .onDisappear { library.checks.visibility(title.key,false) }
         .onChange(of:title.key) { old,new in
@@ -173,6 +181,28 @@ struct ReleaseBadge: View {
             library.checks.visibility(new,true)
         }
         .task(id:"\(title.key):\(library.checks.version)") { await library.checks.watch(title) }
+    }
+
+    private func badge(_ check:Availability,warning:Bool = false) -> some View {
+        let label = check.label
+        return Group {
+            if placement == .likes && (check.status == "digital" || check.status == "recorded") {
+                Text(label).font(.caption2).foregroundStyle(.secondary)
+            } else {
+                HStack(spacing:4) {
+                    Image(systemName:check.symbol).foregroundStyle(warning ? Color.orange : check.tint)
+                    if warning {
+                        Text(label).foregroundStyle(.orange)
+                    } else {
+                        Text(label)
+                    }
+                }
+                .lineLimit(2).minimumScaleFactor(0.85)
+            }
+        }
+        .accessibilityElement(children:.ignore)
+        .font(.caption.weight(.semibold))
+        .accessibilityLabel("Release status, \(label)")
     }
 }
 

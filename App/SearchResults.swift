@@ -2,6 +2,20 @@ import Foundation
 import CoreFoundation
 import Observation
 
+// Browsing only needs a release row for exceptions. Checking is transient
+// and should not move the next poster row as each batch finishes.
+enum BrowseReleaseStyle {
+    case hidden, warning, secondary
+
+    init(status:String) {
+        switch status {
+        case "digital", "recorded", "checking": self = .hidden
+        case "listed", "upcoming", "unconfirmed": self = .warning
+        default: self = .secondary
+        }
+    }
+}
+
 enum SourceNavigation {
     static func allows(_ url: URL, host: String, mainFrame: Bool) -> Bool {
         // Turnstile may create inline frames. Never allow them as top-level destinations.
@@ -102,10 +116,14 @@ struct Release: Identifiable, Equatable {
         formattedSize.replacingOccurrences(of:" ",with:"\u{00a0}")
     }
 
-    // Allow long release names to wrap at punctuation without changing the copied or saved name.
-    var wrappingName: String {
+    var wrappingName: String { name.wrappingFilename }
+}
+
+extension String {
+    // Break at punctuation only for display. Share, search and save the original string.
+    var wrappingFilename: String {
         var text = ""
-        for character in name {
+        for character in self {
             text.append(character)
             if character == "." || character == "_" || character == "-" { text.append("\u{200b}") }
         }

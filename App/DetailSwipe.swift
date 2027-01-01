@@ -27,6 +27,19 @@ enum DetailSwipePolicy {
     }
 }
 
+enum CloudSwipePolicy {
+    static func progress(translation:CGFloat,width:CGFloat) -> CGFloat {
+        guard width > 0 else { return 0 }
+        return min(1,max(0,translation / width))
+    }
+
+    static func completes(translation:CGFloat,velocity:CGFloat,width:CGFloat) -> Bool {
+        guard width > 0, translation > 0, velocity > -200 else { return false }
+        return progress(translation:translation,width:width) >= 0.42 ||
+            (translation >= 22 && velocity >= 480)
+    }
+}
+
 #if canImport(UIKit)
 import SwiftUI
 import UIKit
