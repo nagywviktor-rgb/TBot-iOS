@@ -83,6 +83,9 @@ struct Close: View {
 
 struct Home: View {
     @Environment(Library.self) private var library
+    @State private var feedbackID = UUID()
+    @State private var feedbackNotice:FeedbackNotice?
+    @State private var fading = Set<String>()
     @State private var settings = false
     @State private var cloudAfterSettings = false
     @State private var query = ""
@@ -126,15 +129,16 @@ struct Home: View {
 
     var body: some View {
         GeometryReader { proxy in
-            navigation(reduction:HeaderDepth.reduction(proxy.safeAreaInsets.top))
-                .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,forCloud:false) }
+            let edges = BrowseEdges(top:proxy.safeAreaInsets.top,bottom:proxy.safeAreaInsets.bottom)
+            navigation(edges:edges)
+                .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,edges:edges,forCloud:false) }
                 .allowsHitTesting(detail == nil)
                 .accessibilityHidden(detail != nil)
                 .overlay {
                     if let detail {
                         Detail(title:detail.title,origin:detail.origin,safeArea:proxy.safeAreaInsets,
                                headerGlass:homeCompact || phase != .home ? nil : headerGlass,
-                               glassTop:glassTop,
+                               glassTop:homeCompact ? nil : glassTop,
                                visible:!showingCloud && sources == nil,
                                dismiss:{ self.detail = nil },showSources:{ library.learn(.sources,from:$0); sources = $0 },showCloud:openCloud)
                             .id(detail.title.id)
@@ -146,8 +150,8 @@ struct Home: View {
                 .overlay {
                     if showingCloud {
                         CloudPage(width:proxy.size.width,dismiss:{ showingCloud = false }) {
-                            Cloud(provider:$provider,controls:cloud,editing:cloudEditing,goBack:closeCloud,headerReduction:HeaderDepth.reduction(proxy.safeAreaInsets.top))
-                                .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,forCloud:true) }
+                            Cloud(provider:$provider,controls:cloud,editing:cloudEditing,goBack:closeCloud,edges:edges)
+                                .safeAreaInset(edge:.bottom,spacing:0) { bottomBar(proxy,edges:edges,forCloud:true) }
                         }
                         .transition(reduceMotion ? .opacity : .move(edge:.trailing))
                     }
@@ -170,17 +174,82 @@ struct Home: View {
     private let actionBarHeight: CGFloat = 54
     private var barMotion: Animation? { reduceMotion ? nil : Motion.artwork }
 
-    private func bottomBar(_ proxy:GeometryProxy,forCloud:Bool) -> some View {
+    private func bottomBar(_ proxy:GeometryProxy,edges:BrowseEdges,forCloud:Bool) -> some View {
         let margin = min(28,proxy.size.width * 0.064)
         return actionBar(width:proxy.size.width - 2 * margin,forCloud:forCloud)
             .padding(.horizontal,margin)
             .padding(.top,8)
-            .padding(.bottom,proxy.safeAreaInsets.bottom > 70 ? 8 : 26 - proxy.safeAreaInsets.bottom)
+            .padding(.bottom,edges.keyboard ? 8 : 26 - edges.bottom)
             .background {
                 ControlGuard().padding(.top,-2)
-                    .padding(.bottom,-max(0,proxy.safeAreaInsets.bottom > 70 ? 0 : proxy.safeAreaInsets.bottom - 26))
+                    .padding(.bottom,-max(0,edges.bottomExtension - 26))
                     .ignoresSafeArea(.container,edges:[.bottom,.horizontal])
             }
+            .background(alignment:.bottom) {
+                BrowseEdgeGlass(edge:.bottom,edges:edges,compact:forCloud ? cloud.compact : homeCompact)
+            }
+            .overlay(alignment:.top) {
+                if !forCloud, let notice = feedbackNotice {
+                    Label {
+                        Text(notice.message).font(.subheadline.weight(.semibold))
+                    } icon: {
+                        Image(systemName:notice.saved ? "hand.thumbsup.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(notice.saved ? Color.blue : Color.orange)
+                    }
+                    .fixedSize(horizontal:false,vertical:true)
+                    .padding(.vertical,12).padding(.horizontal,18)
+                    .glassEffect(.regular,in:.capsule)
+                    .padding(.horizontal,16)
+                    .alignmentGuide(.top) { $0[.bottom] + 4 }
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with:.offset(y:8)))
+                    .task(id:notice.id) {
+                        UIAccessibility.post(notification:.announcement,argument:notice.message)
+                        do { try await Task.sleep(for:.milliseconds(notice.saved ? 1600 : 3000)) }
+                        catch { return }
+                        guard feedbackNotice?.id == notice.id else { return }
+                        withAnimation(Motion.fade) { feedbackNotice = nil }
+                    }
+                }
+            }
+    }
+
+    private struct FeedbackNotice {
+        let id:UUID
+        let saved:Bool
+        var message:String { saved ? "We’ll show more like this" : "Couldn’t save preference" }
+    }
+
+    private func feedback(_ action:TasteAction,for title:Title) {
+        let id = UUID()
+        feedbackID = id
+        feedbackNotice = nil
+        library.learn(action,from:title) { saved in
+            Task { @MainActor in
+                // Allow the system menu preview to return to its poster.
+                try? await Task.sleep(for:.milliseconds(230))
+                if saved && action == .hide {
+                    fadeHiddenTitle(title.key)
+                } else if feedbackID == id && !showingCloud && detail == nil {
+                    withAnimation(Motion.fade) { feedbackNotice = FeedbackNotice(id:id,saved:saved) }
+                }
+            }
+        }
+    }
+
+    private func fadeHiddenTitle(_ key:String) {
+        guard phase == .home, !likedOnly, !showingCloud else {
+            library.dismissHidden(key)
+            return
+        }
+        withAnimation(Motion.fade,completionCriteria:.removed) {
+            _ = fading.insert(key)
+        } completion: {
+            withAnimation(reduceMotion ? nil : Motion.disclosure) {
+                library.dismissHidden(key)
+            }
+            fading.remove(key)
+        }
     }
 
     private func beginSearch(forCloud:Bool) {
@@ -292,11 +361,11 @@ struct Home: View {
         }
     }
 
-    private func navigation(reduction:CGFloat) -> some View {
+    private func navigation(edges:BrowseEdges) -> some View {
         NavigationStack {
             ZStack {
                 // Leave Home mounted at its scroll position, out of sight and out of reach.
-                grid.contentMargins(.top,reduction,for:.scrollContent).opacity(phase == .home ? 1 : 0)
+                grid.opacity(phase == .home ? 1 : 0)
                     .scaleEffect(phase == .home || reduceMotion ? 1 : 0.98)
                     .allowsHitTesting(phase == .home)
                     .accessibilityHidden(phase != .home)
@@ -304,14 +373,14 @@ struct Home: View {
                 case .home:
                     EmptyView()
                 case .blank:
-                    recentSearches.contentMargins(.top,22 + reduction,for:.scrollContent).transition(.opacity)
+                    recentSearches.contentMargins(.top,22,for:.scrollContent).transition(.opacity)
                 case .loading:
                     if spinner == suggestionRequest {
                         SearchSkeleton()
                             .transition(.opacity)
                     }
                 case .results:
-                    results.contentMargins(.top,24 + reduction,for:.scrollContent).transition(.opacity.combined(with:.offset(y:reduceMotion ? 0 : 8)))
+                    results.contentMargins(.top,24,for:.scrollContent).transition(.opacity.combined(with:.offset(y:reduceMotion ? 0 : 8)))
                 }
             }
             .animation(reduceMotion ? nil : Motion.fade,value:phase)
@@ -319,9 +388,9 @@ struct Home: View {
             .background(Color(uiColor:.systemBackground))
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden,for:.navigationBar)
-            .scrollEdgeEffectStyle(.soft,for:.top)
-            .safeAreaBar(edge:.top,spacing:0) {
-                BrowseHeader(compact:homeCompact,reduction:reduction) {
+            .scrollEdgeEffectHidden(true,for:.vertical)
+            .safeAreaInset(edge:.top,spacing:0) {
+                BrowseHeader(compact:homeCompact,edges:edges) {
                     Button {
                         editing = false
                         searchPresented = false
@@ -472,6 +541,9 @@ struct Home: View {
                         ReleaseBadge(title:t,placement:placement)
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
+                .opacity(placement == .home && fading.contains(t.key) ? 0 : 1)
+                .allowsHitTesting(placement != .home || !fading.contains(t.key))
+                .transition(.opacity)
                 .onScrollVisibilityChange(threshold:0.5) { visible in
                     if visible && placement == .home && !likedOnly && phase == .home && !showingCloud && detail == nil {
                         library.saw(t)
@@ -578,14 +650,18 @@ struct Home: View {
         return label
     }
     private func titleButton<Content:View>(_ t:Title,@ViewBuilder content:@escaping (PosterOrigin) -> Content) -> some View {
-        PosterCell { origin in
+        let selected = library.taste.savedMore.contains(t.key)
+        return PosterCell { origin in
             Button { open(t,from:origin) } label: {
                 content(origin).contentShape(Rectangle()).accessibilityElement(children:.combine)
             }
             .buttonStyle(PosterPress())
             .contextMenu {
-                Button("Show More Like This",systemImage:"hand.thumbsup") { library.learn(.more,from:t) }
-                Button("Not Interested",systemImage:"hand.thumbsdown") { library.learn(.hide,from:t) }
+                Button("Show More Like This",systemImage:selected ? "hand.thumbsup.fill" : "hand.thumbsup") {
+                    feedback(.more,for:t)
+                }
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                Button("Show Less Like This",systemImage:"hand.thumbsdown") { feedback(.hide,for:t) }
             }
         }
     }

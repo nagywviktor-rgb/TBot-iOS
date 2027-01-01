@@ -9,6 +9,10 @@ on:
         options:
           - macos-26-intel
           - macos-26
+      live_catalogue:
+        description: Also run the opt-in public catalogue probe after packaging
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -31,6 +35,7 @@ jobs:
         id: toolchain
         run: |
           set -euo pipefail
+          sysctl -n machdep.cpu.brand_string
           rustc -Vv
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
@@ -113,3 +118,6 @@ jobs:
           path: TBot.ipa
           if-no-files-found: error
           retention-days: 1
+      - name: Check public catalogues
+        if: inputs.live_catalogue
+        run: cargo test --manifest-path Engine/Cargo.toml --workspace --locked --offline public_catalogue_probe -- --ignored

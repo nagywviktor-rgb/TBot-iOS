@@ -96,7 +96,7 @@ struct TasteProfile: Codable {
             item.activity *= exp(-max(0,now.timeIntervalSince(item.active)) / (35 * Self.day))
             item.active = now
             switch action {
-            case .like: item.liked = true; item.feedback = max(0,item.feedback)
+            case .like: item.liked = true
             case .unlike: item.liked = false
             case .more: item.feedback = 1
             case .hide: item.feedback = -1
@@ -116,6 +116,10 @@ struct TasteProfile: Codable {
             }
         }
         return true
+    }
+
+    var moreKeys:Set<String> {
+        Set(entries.compactMap { key,item in item.feedback > 0 ? key : nil })
     }
 
     mutating func enrich(_ title:Title, related:[Title], now:Date = Date()) {

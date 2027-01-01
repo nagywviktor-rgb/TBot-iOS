@@ -43,6 +43,11 @@ struct PresentationTests {
         precondition(!CloudSwipePolicy.completes(translation:260,velocity:-300,width:400))
         precondition(CloudSwipePolicy.completes(translation:40,velocity:650,width:400))
         precondition(!CloudSwipePolicy.completes(translation:0,velocity:650,width:400))
+        let portrait = BrowseEdges(top:59,bottom:34)
+        let typing = BrowseEdges(top:59,bottom:335)
+        precondition(portrait.depth == 124 && portrait.bottomExtension == 34)
+        precondition(typing.depth == portrait.depth && typing.bottomExtension == 0)
+        precondition(BrowseEdges(top:0,bottom:21).depth >= BrowseEdges.bar + 26)
         let travel = BrowseTravel()
         precondition(travel.visibility(from:0,to:120,compact:false,layoutChanged:false) == nil)
         travel.scrolling = true

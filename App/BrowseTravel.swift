@@ -1,5 +1,16 @@
 import Foundation
 
+// Both fades use the same depth. Keep the feather outside the controls and
+// anchor the lower fade to the keyboard when it replaces the home indicator.
+struct BrowseEdges {
+    static let bar:CGFloat = 56
+    let top:CGFloat
+    let bottom:CGFloat
+    var depth:CGFloat { max(100,(Self.bar + top) * 0.8 + 32) }
+    var keyboard:Bool { bottom > 70 }
+    var bottomExtension:CGFloat { keyboard ? 0 : bottom }
+}
+
 // Gesture bookkeeping is deliberately not observable. Scrolling updates the view
 // only when a visibility threshold is crossed.
 final class BrowseTravel {

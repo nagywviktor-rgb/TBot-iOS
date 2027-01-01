@@ -137,11 +137,21 @@ enum Catalog {
         taste.record(.seen,title)
     }
 
-    func learn(_ action:TasteAction,from title:Title) {
-        guard title.id != "query" else { return }
-        taste.record(action,title)
-        if action == .hide { feed.removeAll { $0.key == title.key } }
+    func learn(_ action:TasteAction,from title:Title,onStored:((Bool) -> Void)? = nil) {
+        guard title.id != "query" else { onStored?(false); return }
+        taste.record(action,title,onStored:onStored)
+        if action == .hide {
+            // Keep the current grid still while the selected poster fades.
+            rankingTask?.cancel()
+            return
+        }
         if action == .more || action == .like || action == .saved { expandPool(prefer:title.key) }
+        adjustUnseen()
+    }
+
+    func dismissHidden(_ key:String) {
+        guard taste.profile.entries[key]?.hidden == true else { return }
+        feed.removeAll { $0.key == key }
         adjustUnseen()
     }
 
@@ -350,7 +360,7 @@ enum Catalog {
                 let rows = await Task.detached { profile.rank(titles) }.value
                 guard loadID == id, !Task.isCancelled else { return }
                 visited = []
-                feed = rows
+                feed = rows.filter { taste.profile.entries[$0.key]?.suppressed != true }
                 nextPage = nil
                 pageNeedsRetry = false
             }

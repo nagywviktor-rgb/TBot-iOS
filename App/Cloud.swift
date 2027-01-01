@@ -223,7 +223,7 @@ struct Cloud: View {
     @Bindable var controls: CloudControls
     let editing: Bool
     let goBack: () -> Void
-    let headerReduction:CGFloat
+    let edges:BrowseEdges
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var listing = CloudListing()
     private var items: [CloudFile] { listing.items }
@@ -299,11 +299,11 @@ struct Cloud: View {
             filtered = (listing.id,term,matches)
         }
         .scrollDismissesKeyboard(.immediately)
-        .contentMargins(.top,8 + headerReduction,for:.scrollContent)
+        .contentMargins(.top,8,for:.scrollContent)
         .contentMargins(.bottom, 74, for:.scrollContent)
-        .scrollEdgeEffectStyle(.soft,for:.top)
-        .safeAreaBar(edge:.top,spacing:0) {
-            BrowseHeader(compact:controls.compact,reduction:headerReduction) {
+        .scrollEdgeEffectHidden(true,for:.vertical)
+        .safeAreaInset(edge:.top,spacing:0) {
+            BrowseHeader(compact:controls.compact,edges:edges) {
                 Button("Back",systemImage:"chevron.backward",action:goBack)
             } heading: { Text("Cloud") } trailing: {
                 Button { Task { await load(provider) } } label: {

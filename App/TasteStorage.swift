@@ -68,6 +68,7 @@ private enum TasteFiles {
     @ObservationIgnored private let writes = DispatchQueue(label:"app.tbot.taste",qos:.utility)
     private var folder:TasteFiles.Folder?
     private(set) var localError = ""
+    private(set) var savedMore = Set<String>()
     private(set) var backupError = ""
     private(set) var backingUp = false
     private(set) var lastBackup = UserDefaults.standard.object(forKey:"tasteBackupDate") as? Date
@@ -85,7 +86,10 @@ private enum TasteFiles {
                 return try TasteFiles.read(file)
             }.value
             loaded = true
-            if let stored { profile = stored }
+            if let stored {
+                profile = stored
+                savedMore = stored.moreKeys
+            }
             else {
                 stop()
                 for title in likes { profile.record(.like,title) }
@@ -96,9 +100,9 @@ private enum TasteFiles {
         }
     }
 
-    func record(_ action:TasteAction,_ title:Title) {
-        guard loaded, profile.record(action,title) else { return }
-        changed(immediate:action != .seen && action != .cloud)
+    func record(_ action:TasteAction,_ title:Title, onStored:((Bool) -> Void)? = nil) {
+        guard loaded, profile.record(action,title) else { onStored?(false); return }
+        changed(immediate:action != .seen && action != .cloud,onStored:onStored)
     }
 
     func enrich(_ title:Title, related:[Title]) {
@@ -107,8 +111,8 @@ private enum TasteFiles {
         changed(immediate:false)
     }
 
-    private func changed(immediate:Bool) {
-        if immediate { persist() }
+    private func changed(immediate:Bool, onStored:((Bool) -> Void)? = nil) {
+        if immediate { persist(onStored:onStored) }
         else if pending == nil {
             pending = Task {
                 do { try await Task.sleep(for:.seconds(3)) } catch { return }
@@ -122,16 +126,24 @@ private enum TasteFiles {
         }
     }
 
-    private func persist() {
+    private func persist(onStored:((Bool) -> Void)? = nil) {
         pending?.cancel()
         pending = nil
         writes.async { [profile] in
             do {
                 let data = try JSONEncoder().encode(profile)
                 try data.write(to:TasteFiles.local(),options:[.atomic,.completeFileProtectionUntilFirstUserAuthentication])
-                Task { @MainActor in self.localError = "" }
+                let more = profile.moreKeys
+                DispatchQueue.main.async {
+                    self.localError = ""
+                    if self.savedMore != more { self.savedMore = more }
+                    onStored?(true)
+                }
             } catch {
-                Task { @MainActor in self.localError = "Couldn’t save your taste profile on this device." }
+                DispatchQueue.main.async {
+                    self.localError = "Couldn’t save your taste profile on this device."
+                    onStored?(false)
+                }
             }
         }
     }

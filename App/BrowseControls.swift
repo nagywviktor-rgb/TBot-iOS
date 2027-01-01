@@ -49,10 +49,45 @@ struct ControlGuard: View {
     }
 }
 
-enum HeaderDepth {
-    static let bar:CGFloat = 56
-    static func reduction(_ safeTop:CGFloat) -> CGFloat {
-        min(bar - 1,(bar + safeTop) * 0.20)
+// The mask and tint reverse together. Keep the material behind the controls
+// so that it only diffuses scrolling content.
+struct BrowseEdgeGlass: View {
+    let edge:VerticalEdge
+    let edges:BrowseEdges
+    let compact:Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+
+    var body: some View {
+        let start:UnitPoint = edge == .top ? .top : .bottom
+        let end:UnitPoint = edge == .top ? .bottom : .top
+        let canvas = Color(uiColor:.systemBackground)
+        ZStack {
+            if opaque {
+                canvas
+            } else {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(stops:[
+                    .init(color:canvas.opacity(0.87),location:0),
+                    .init(color:canvas.opacity(0.64),location:0.56),
+                    .init(color:canvas.opacity(0.14),location:1)
+                ],startPoint:start,endPoint:end)
+            }
+        }
+        .mask(LinearGradient(stops:[
+            .init(color:.black,location:0.38),
+            .init(color:.black.opacity(0.87),location:0.54),
+            .init(color:.black.opacity(0.60),location:0.70),
+            .init(color:.black.opacity(0.13),location:0.87),
+            .init(color:.clear,location:1)
+        ],startPoint:start,endPoint:end))
+        .frame(height:edges.depth)
+        .offset(y:edge == .top ? -edges.top : edges.bottomExtension)
+        .ignoresSafeArea(.container,edges:.horizontal)
+        .opacity(compact ? 0 : 1)
+        .animation(reduced ? nil : Motion.browse(compact:compact),value:compact)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
@@ -60,7 +95,7 @@ enum HeaderDepth {
 // contents move, so neither navigation nor a reversal changes the scroll origin.
 struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
     let compact: Bool
-    let reduction: CGFloat
+    let edges: BrowseEdges
     @ViewBuilder let leading: () -> Leading
     @ViewBuilder let heading: () -> Heading
     @ViewBuilder let trailing: () -> Trailing
@@ -83,28 +118,20 @@ struct BrowseHeader<Leading:View,Heading:View,Trailing:View>: View {
             .tint(.primary)
         }
         .padding(.horizontal,18)
-        .frame(maxWidth:.infinity,minHeight:HeaderDepth.bar)
+        .frame(maxWidth:.infinity,minHeight:BrowseEdges.bar)
         .background { ControlGuard().padding(.bottom,-8).ignoresSafeArea(edges:[.top,.horizontal]) }
-        // The scroll view supplies the blur. Only measure the area covered by
-        // the bar for the poster transition, without drawing a second material.
-        .background {
-            if let onGlassFrame {
-                Color.clear
-                    .onGeometryChange(for:CGRect.self) { $0.frame(in:.global) } action: { frame in
-                        onGlassFrame(CGRect(origin:frame.origin,size:CGSize(width:frame.width,height:max(0,frame.height - reduction))))
-                    }
-                    .ignoresSafeArea(edges:.top)
-                    .allowsHitTesting(false)
-            }
-        }
         .opacity(compact ? 0 : 1)
         .offset(y:compact && !reduced ? -14 : 0)
         .animation(reduced ? nil : Motion.browse(compact:compact),value:compact)
         .allowsHitTesting(!compact)
         .accessibilityHidden(compact)
-        // Shorten the native scroll-edge region only. Content margins below
-        // return this exact space to the list and the controls keep their size.
-        .padding(.bottom,-reduction)
+        .background(alignment:.top) {
+            BrowseEdgeGlass(edge:.top,edges:edges,compact:compact)
+        }
+        .onGeometryChange(for:CGRect.self) { proxy in
+            let bar = proxy.frame(in:.global)
+            return CGRect(x:bar.minX,y:bar.minY - edges.top,width:bar.width,height:edges.depth)
+        } action: { onGlassFrame?($0) }
     }
 }
 
