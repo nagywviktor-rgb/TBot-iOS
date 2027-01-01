@@ -321,7 +321,7 @@ struct Home: View {
                     .accessibilityLabel(likedOnly ? "Home" : "Likes")
                 } heading: {
                     if phase == .home && !likedOnly {
-                        TBotWordmark().fill(.primary).frame(width:65,height:20).accessibilityLabel("TBot")
+                        TBotWordmark().fill(.primary).frame(width:65,height:20).accessibilityLabel("tbot")
                     } else { Text(screenTitle) }
                 } trailing: {
                     Button { editing = false; settings = true } label: {
@@ -356,7 +356,7 @@ struct Home: View {
     }
     private var screenTitle: String {
         switch phase {
-        case .home: return likedOnly ? "Likes" : "TBot"
+        case .home: return likedOnly ? "Likes" : "tbot"
         case .blank, .loading, .results: return "Search"
         }
     }

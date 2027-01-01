@@ -12,7 +12,10 @@ struct SceneRefresh: UIViewRepresentable {
     @Environment(\.scenePhase) private var phase
 
     final class RefreshView: UIView {
-        lazy var updates = UIUpdateLink(view:self)
+        // UIKit requires a phase action before *any* write to
+        // requiresContinuousUpdates, even false on the first layout.
+        // SwiftUI drives the animation, so the callback has no drawing to do.
+        lazy var updates = UIUpdateLink(view:self,actionHandler:{ _,_ in })
     }
 
     func makeUIView(context:Context) -> RefreshView {
@@ -25,8 +28,12 @@ struct SceneRefresh: UIViewRepresentable {
 
     func updateUIView(_ view:RefreshView,context:Context) {
         // Stay passive at rest. UIKit chooses the actual cadence for this display.
-        view.updates.requiresContinuousUpdates = phase == .active && !pacing.transitions.isEmpty
-        view.updates.isEnabled = phase == .active
+        let active = phase == .active
+        let continuous = active && !pacing.transitions.isEmpty
+        if view.updates.requiresContinuousUpdates != continuous {
+            view.updates.requiresContinuousUpdates = continuous
+        }
+        view.updates.isEnabled = active
     }
 
     static func dismantleUIView(_ view:RefreshView,coordinator:Void) {

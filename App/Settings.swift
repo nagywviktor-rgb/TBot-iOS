@@ -61,7 +61,7 @@ struct SettingsScreen: View {
                             LabeledContent("Version",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "–")
                             LabeledContent("Build",value:Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "–")
                             Text("Catalog data from TMDB and Cinemeta. Source searches run on this device.").foregroundStyle(.secondary)
-                        }.navigationTitle("About TBot")
+                        }.navigationTitle("About tbot")
                     } label: { Label("About",systemImage:"info.circle") }
                 }
             }
@@ -223,7 +223,7 @@ struct MiniAccountForm: View {
                 TextField("Password",text:$password).textContentType(setup ? .password : nil)
             } footer: {
                 if setup {
-                    Text("Use your current Mini4K account. TBot saves these details in Keychain on this iPhone and uses them when a search needs a new session. You may still need to verify in the browser.")
+                    Text("Use your current Mini4K account. tbot saves these details in Keychain on this iPhone and uses them when a search needs a new session. You may still need to verify in the browser.")
                 } else {
                     Text("Account used to access Mini4K releases. Saved privately on this iPhone for automatic sign-in.")
                 }
