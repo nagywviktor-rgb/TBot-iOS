@@ -26,7 +26,12 @@ const BASE: &str = "https://mini4k.io";
 const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
 const CHANGED: &str = "Mini4K login details changed. Search again to use the updated account.";
 
-const SIGN_IN: &str = "Sign in to Mini4K in Settings, then search again.";
+const SIGN_IN: &str = "Mini4K requires sign-in for this release.";
+pub(crate) const LOGIN_REQUIRED: &str = "TBOT_MINI4K_LOGIN";
+
+fn login_required() -> CrawlError {
+    CrawlError::new(SIGN_IN).code(LOGIN_REQUIRED)
+}
 
 struct Session {
     cookie_header: String,
@@ -252,10 +257,11 @@ async fn get_session(engine: &Shared, log: &Log) -> CrawlResult<Arc<Session>> {
             if inner.recent_login_failure() {
                 return Err(CrawlError::new(
                     "Mini4K sign-in is temporarily paused after a failed attempt.",
-                ));
+                )
+                .code(LOGIN_REQUIRED));
             }
             inner.renewal_missed = Some(Instant::now());
-            return Err(CrawlError::new(SIGN_IN));
+            return Err(login_required());
         }
         let (cookie_header, message) = match manual_cookie_header(&engine) {
             Ok(Some((header, source))) => (header, format!("Mini4k: Got cookies from {source}")),
@@ -297,7 +303,7 @@ fn recover_session(
         return Ok(None);
     }
     inner.renewal_missed = Some(Instant::now());
-    Err(CrawlError::new(SIGN_IN))
+    Err(login_required())
 }
 
 pub fn response_is_login_page(final_url: &str, requested_url: &str) -> bool {
@@ -351,7 +357,6 @@ struct Fetch<'a> {
     headers: Vec<(String, String)>,
     timeout: u64,
     binary: bool,
-    search: bool,
 }
 
 impl<'a> Fetch<'a> {
@@ -362,7 +367,6 @@ impl<'a> Fetch<'a> {
             headers: Vec::new(),
             timeout: 15_000,
             binary: false,
-            search: false,
         }
     }
 }
@@ -397,14 +401,14 @@ async fn fetch_with_cookie_retry(
         headers: custom_headers,
         timeout,
         binary,
-        search,
     } = options;
 
     let cookie_host = url_host_allowed_for_cookie(url);
-    let mut session = match (cookie_host, search) {
-        (false, _) => None,
-        (true, true) => Some(search_session(engine, log).await?),
-        (true, false) => Some(get_session(engine, log).await?),
+    // A cached result can be opened while a foreground renewal is still running.
+    let mut session = if cookie_host {
+        Some(search_session(engine, log).await?)
+    } else {
+        None
     };
     let mut can_retry = true;
     let state = state(engine);
@@ -445,12 +449,11 @@ async fn fetch_with_cookie_retry(
             Ok(res) => {
                 if session.is_some() && looks_like_cloudflare_challenge(&res.text()) {
                     return Err(
-                        CrawlError::new("Mini4K required a browser security check.")
-                            .status(403),
+                        CrawlError::new("Mini4K required a browser security check.").status(403)
                     );
                 }
                 if session.is_some() && response_is_login_page(&res.url, url) {
-                    CrawlError::new("Session expired and login retry limit reached for Mini4k")
+                    login_required()
                 } else {
                     return Ok((res, session));
                 }
@@ -547,7 +550,7 @@ fn parse_torrent_page(html: &str) -> TorrentPage {
     let direct_hash = extract_magnet_hashes_from_html(html).into_iter().next();
 
     let anonymous = doc
-        .select(&selector("body.role-anonymous"))
+        .select(&selector("body.role-anonymous, form#user-login-form"))
         .next()
         .is_some()
         || doc
@@ -582,6 +585,9 @@ enum Step {
 
 async fn resolve_browser_payload(payload: &str, log: &Log) -> CrawlResult<Option<String>> {
     let (html, torrent_b64) = match serde_json::from_str::<Value>(payload) {
+        Ok(Value::Object(map)) if map.get("loginRequired") == Some(&Value::Bool(true)) => {
+            return Err(login_required());
+        }
         Ok(Value::Object(map)) if map.contains_key("html") => (
             map.get("html")
                 .and_then(Value::as_str)
@@ -604,7 +610,7 @@ async fn resolve_browser_payload(payload: &str, log: &Log) -> CrawlResult<Option
         return Ok(Some(magnet_from_hash(&hash, &page.release_title)));
     }
     if page.anonymous {
-        return Err(CrawlError::new(SIGN_IN));
+        return Err(login_required());
     }
     if let Some(encoded) = torrent_b64 {
         let bytes = base64::engine::general_purpose::STANDARD
@@ -614,7 +620,7 @@ async fn resolve_browser_payload(payload: &str, log: &Log) -> CrawlResult<Option
             return Err(CrawlError::new("Mini4k torrent download was empty"));
         }
         if is_mini4k_login_html(&bytes) {
-            return Err(CrawlError::new(SIGN_IN));
+            return Err(login_required());
         }
         let (info_hash, _) = super::runtime::blocking(move || torrent_metadata(&bytes)).await?;
         return Ok(Some(magnet_from_hash(&info_hash, &page.release_title)));
@@ -631,12 +637,8 @@ async fn resolve_browser_payload(payload: &str, log: &Log) -> CrawlResult<Option
     Ok(None)
 }
 
-async fn resolve_via_browser(tor_url: &str, log: &Log) -> CrawlResult<Option<Step>> {
-    log("Mini4k: Resolving release via browser session.");
-    let payload = crate::web::render_page(tor_url, 30_000, "mini4k").await?;
-    Ok(resolve_browser_payload(&payload, log)
-        .await?
-        .map(Step::Done))
+fn needs_browser(err: &CrawlError) -> bool {
+    err.code_is(LOGIN_REQUIRED) || is_cloudflare_error(err) || matches!(err.status, Some(401 | 403))
 }
 
 async fn resolve_step(
@@ -650,23 +652,11 @@ async fn resolve_step(
         if recover_session(engine, session.as_ref(), can_retry)?.is_some() {
             Ok(Some(Step::Retry))
         } else {
-            Err(CrawlError::new(
-                "Mini4k session expired and login retry limit reached",
-            ))
+            Err(login_required())
         }
     };
 
-    let (tor_res, tor_session) = match fetch_with_cookie_retry(engine, Fetch::new(tor_url, log)).await
-    {
-        Ok(ok) => ok,
-        Err(err)
-            if (is_cloudflare_error(&err) || err.status == Some(403))
-                && crate::web::uses_session("Mini4k") =>
-        {
-            return resolve_via_browser(tor_url, log).await;
-        }
-        Err(err) => return Err(err),
-    };
+    let (tor_res, tor_session) = fetch_with_cookie_retry(engine, Fetch::new(tor_url, log)).await?;
     let page = parse_torrent_page(&tor_res.text());
 
     if let Some(hash) = page.direct_hash {
@@ -721,16 +711,7 @@ async fn resolve_step(
     ];
     fetch.timeout = 30_000;
     fetch.binary = true;
-    let (torrent_res, torrent_session) = match fetch_with_cookie_retry(engine, fetch).await {
-        Ok(ok) => ok,
-        Err(err)
-            if (is_cloudflare_error(&err) || err.status == Some(403))
-                && crate::web::uses_session("Mini4k") =>
-        {
-            return resolve_via_browser(tor_url, log).await;
-        }
-        Err(err) => return Err(err),
-    };
+    let (torrent_res, torrent_session) = fetch_with_cookie_retry(engine, fetch).await?;
     let buffer = &torrent_res.body[..];
     if buffer.is_empty() {
         return Err(CrawlError::new("Mini4k torrent download was empty"));
@@ -748,7 +729,7 @@ async fn resolve_step(
 }
 
 pub async fn resolve_magnet(engine: &Shared, tor_url: &str) -> CrawlResult<String> {
-    tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(60),
         resolve_magnet_inner(engine, tor_url),
     )
@@ -757,7 +738,37 @@ pub async fn resolve_magnet(engine: &Shared, tor_url: &str) -> CrawlResult<Strin
         Err(CrawlError::new(
             "Mini4K release timed out. Try again later.",
         ))
-    })
+    });
+    // The persisted HTTP cookie can be older than WebKit's live session.
+    // Try that session once. WebKit owns the separate human-verification timer.
+    let Err(err) = result else { return result };
+    if needs_browser(&err)
+        && crate::web::uses_session("Mini4k")
+        && !state(engine).inner.lock().cleared
+    {
+        throw_if_cancelled()?;
+        let payload = match crate::web::render_page(tor_url, 30_000, "mini4k").await {
+            Err(err) if err.status == Some(401) => return Err(login_required()),
+            other => other?,
+        };
+        return resolve_browser_payload(&payload, &noop_log())
+            .await?
+            .ok_or_else(|| {
+                CrawlError::new("Mini4K did not provide a download link for this release.")
+            });
+    }
+    if is_cloudflare_error(&err) {
+        return Err(CrawlError::new(
+            "Mini4K requires a security check. Try again.",
+        ));
+    }
+    match err.status {
+        Some(401) => Err(login_required()),
+        Some(403) => Err(CrawlError::new(
+            "Mini4K denied access to this release (HTTP 403).",
+        )),
+        _ => Err(err),
+    }
 }
 
 async fn resolve_magnet_inner(engine: &Shared, tor_url: &str) -> CrawlResult<String> {
@@ -773,21 +784,7 @@ async fn resolve_magnet_inner(engine: &Shared, tor_url: &str) -> CrawlResult<Str
                     "Mini4k did not provide a download link for this release.",
                 ))
             }
-            Err(err) => {
-                let err = if is_cloudflare_error(&err) {
-                    CrawlError::new(
-                        "Mini4K requires a security check. Open Mini4K in Source Status or try again.",
-                    )
-                } else {
-                    match err.status {
-                        Some(status @ (401 | 403)) => CrawlError::new(format!(
-                            "Mini4K denied access to this release (HTTP {status})."
-                        )),
-                        _ => err,
-                    }
-                };
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
     }
 }
@@ -830,7 +827,6 @@ async fn fetch_subject_links(
     let search_url = format!("{BASE}/search?text={}", encode_uri_component(kw));
     let mut fetch = Fetch::new(&search_url, log);
     fetch.timeout = 12_000;
-    fetch.search = true;
     let (res, session) = fetch_with_cookie_retry(engine, fetch).await?;
     let html = res.text();
     super::runtime::blocking(move || {
@@ -1317,7 +1313,6 @@ async fn fetch_one_subject(engine: &Shared, link: &str, log: &Log) -> CrawlResul
     };
     let mut fetch = Fetch::new(&sub_url, log);
     fetch.timeout = 12_000;
-    fetch.search = true;
     match fetch_with_cookie_retry(engine, fetch).await {
         Ok((res, _)) => {
             let parsed =
@@ -1610,6 +1605,32 @@ mod session_tests {
         assert!(st.inner.lock().session.is_none());
         assert!(!cookie_file(&engine).exists() && !ua_file(&engine).exists());
         crate::engine::fixture::close(engine.clone()).await;
+    }
+
+    #[tokio::test]
+    async fn browser_login_is_distinct_from_verification_and_missing_links() {
+        let log = noop_log();
+        for payload in [
+            r#"{"loginRequired":true}"#,
+            r#"<body class="role-anonymous"></body>"#,
+            r#"<html><form id="user-login-form"></form></html>"#,
+            r#"<a href="/user/login?destination=/torrents/42">Download torrent</a>"#,
+        ] {
+            let error = resolve_browser_payload(payload, &log).await.unwrap_err();
+            assert!(error.code_is(LOGIN_REQUIRED));
+            assert!(needs_browser(&error));
+        }
+        let challenge = resolve_browser_payload("<title>Just a moment...</title>", &log)
+            .await
+            .unwrap_err();
+        assert!(!challenge.code_is(LOGIN_REQUIRED));
+        assert!(resolve_browser_payload("<body>No download</body>", &log)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(needs_browser(&CrawlError::new("Forbidden").status(403)));
+        assert!(!needs_browser(&CrawlError::new(CHANGED)));
+        assert!(!needs_browser(&CrawlError::cancelled()));
     }
 
     #[tokio::test]

@@ -54,7 +54,8 @@ private actor MiniVault {
     static let loginURL = URL(string:"https://mini4k.io/user/login")!
     private static var nextCheck = Date.distantPast
     private static var checking = false
-    private static var renewal: Task<Void,Never>?
+    private static var renewal: Task<Bool,Never>?
+    private static var nextRecovery = Date.distantPast
     nonisolated private static let optedOut = "mini4k.noLegacyImport"
 
     // Runs before the engine opens the account file. Never replace an existing
@@ -72,7 +73,7 @@ private actor MiniVault {
 
     private static func stopRenewal() async {
         renewal?.cancel()
-        await renewal?.value
+        _ = await renewal?.value
     }
 
     static func forget(clearSession:Bool = false) async throws {
@@ -84,6 +85,7 @@ private actor MiniVault {
         UserDefaults.standard.set(true,forKey:optedOut)
         UserDefaults.standard.removeObject(forKey:paused)
         nextCheck = .distantPast
+        nextRecovery = .distantPast
         guard clearSession else { return }
         let store = WKWebsiteDataStore.default()
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -147,21 +149,44 @@ private actor MiniVault {
         if account != nil { await replaceBrowserCookies(cookies) }
         UserDefaults.standard.removeObject(forKey:paused)
         nextCheck = Date().addingTimeInterval(900)
+        nextRecovery = Date().addingTimeInterval(60)
     }
 
     // A renewal only holds Mini4K. All other sources can start immediately.
-    static func prepare() async {
-        guard renewal == nil, Date() >= nextCheck, !checking, !needsAttention else { return }
-        nextCheck = Date().addingTimeInterval(300)
-        _ = try? await Engine.call("/mobile/mini4k/renew",post:["active":true])
-        renewal = Task {
+    @discardableResult
+    static func prepare(forRelease:Bool = false) async -> Task<Bool,Never>? {
+        if let renewal { return renewal }
+        guard !checking, !needsAttention, !Task.isCancelled,
+              Date() >= (forRelease ? nextRecovery : nextCheck) else { return nil }
+        if forRelease { nextRecovery = Date().addingTimeInterval(300) }
+        else { nextCheck = Date().addingTimeInterval(300) }
+        // Register the shared task before yielding so a concurrent result tap
+        // can't start a second login while the engine is being notified.
+        let started = Task { _ = try? await Engine.call("/mobile/mini4k/renew",post:["active":true]) }
+        let task = Task {
+            await started.value
+            var renewed = false
             if !checking, !Task.isCancelled, let account = await savedAccount(), !Task.isCancelled {
-                do { try await connect(account,replacing:false) }
+                do {
+                    try await connect(account,replacing:false)
+                    renewed = true
+                }
                 catch { /* Retain any confirmed session on a failed renewal. */ }
             }
             _ = try? await Engine.call("/mobile/mini4k/renew",post:["active":false])
             renewal = nil
+            return renewed
         }
+        renewal = task
+        await started.value
+        return task
+    }
+
+    // A user may have just completed a browser check that prevented the
+    // background sign-in. Only retry the link after a verified session update.
+    static func recoverForRelease() async -> Bool {
+        guard let task = await prepare(forRelease:true) else { return false }
+        return await task.value
     }
 
     static func enable(user:String,password:String) async throws {

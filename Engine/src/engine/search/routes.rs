@@ -529,6 +529,7 @@ impl From<CrawlError> for RouteError {
             status: match err.code.as_deref() {
                 Some("TBOT_CANCELLED") => 499,
                 Some("TBOT_MISSING_LINK") => 422,
+                Some(sources::mini4k::LOGIN_REQUIRED) => 401,
                 _ => 500,
             },
             message: err.message,
@@ -932,6 +933,16 @@ fn seedhub_pending_targets() {
             .target(&format!("pending:seedhub:3:{base}/x"))
             .is_err());
     }
+}
+
+#[test]
+fn mini4k_login_requires_a_distinct_recovery_action() {
+    let login = CrawlError::new("Account required").code(sources::mini4k::LOGIN_REQUIRED);
+    assert_eq!(RouteError::from(login).status, 401);
+    assert_ne!(
+        RouteError::from(CrawlError::new("Verification required")).status,
+        401
+    );
 }
 
 #[test]

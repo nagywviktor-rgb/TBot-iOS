@@ -113,6 +113,28 @@ struct Release: Identifiable, Equatable {
     }
 }
 
+// A disclosure inserts a sibling. The title cell never changes height as the
+// link progresses through preparation, verification and save controls.
+enum ReleaseListItem: Identifiable {
+    case title(Release)
+    case actions(String)
+
+    var id: String {
+        switch self {
+        case .title(let row): return row.id
+        case .actions(let id): return "actions:" + id
+        }
+    }
+
+    static func items(_ rows:ArraySlice<Release>, expanded:String?) -> [Self] {
+        var items = rows.map(Self.title)
+        if let expanded, let index = items.firstIndex(where:{ $0.id == expanded }) {
+            items.insert(.actions(expanded),at:index + 1)
+        }
+        return items
+    }
+}
+
 // Owned by the results sheet, independent of List cell reuse. A fresh identity
 // also distinguishes a quick close/reopen of the same pending link.
 @MainActor @Observable final class ReleaseActions {
@@ -120,7 +142,14 @@ struct Release: Identifiable, Equatable {
     func retryPreparation() {
         guard link.isEmpty, !message.isEmpty, destination == nil else { return }
         message = ""
+        needsMiniLogin = false
         id = UUID()
+    }
+    var isMiniLink: Bool { release.link.lowercased().hasPrefix("pending:mini4k:") }
+    private(set) var needsMiniLogin = false
+    func preparationFailed(_ reason:String, status:Int?) {
+        needsMiniLogin = status == 401 && isMiniLink
+        message = reason
     }
     let release: Release
     var link: String
@@ -398,7 +427,7 @@ struct SourceReport: Equatable {
             }
         } else if ["network","connection","dns","offline","proxy","could not connect","unreachable","could not be reached","site address"].contains(where:{ message.contains($0) }) {
             reason = "Couldn’t connect to the source."
-        } else if ["401","login","sign in","authentication","unauthorized"].contains(where:{ message.contains($0) }) {
+        } else if ["401","login","sign in","sign-in","authentication","unauthorized"].contains(where:{ message.contains($0) }) {
             reason = message.contains("mini4k") ? "Sign in to Mini4K below." : "Check this account in Settings."
         } else if ["layout","invalid bitsearch api","invalid response","non-json","non-html","unrecognized"].contains(where:{ message.contains($0) }) {
             reason = "The response format wasn’t recognized."

@@ -406,6 +406,88 @@ struct SeedVerificationView: UIViewRepresentable {
     func updateUIView(_ view:WKWebView,context:Context) {}
 }
 
+// Keep the original page mounted through redirects, including when the user
+// expands it. Only position the top-level document. The site handles all taps.
+struct LinkVerificationView: View {
+    let title: String
+    let page: WKWebView
+    @State private var expanded = false
+    @State private var positioned = false
+
+    var body: some View {
+        VStack(spacing:8) {
+            HStack {
+                Label(title,systemImage:"checkmark.shield").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button(expanded ? "Compact" : "Show Page") {
+                    expanded.toggle()
+                    if expanded {
+                        page.scrollView.setContentOffset(.zero,animated:false)
+                    }
+                }
+                .buttonStyle(.borderless).font(.subheadline)
+                .frame(minHeight:44)
+            }
+            SeedVerificationView(page:page)
+                .frame(maxWidth:.infinity).frame(height:expanded ? 440 : 180)
+                .clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
+            Text(positioned && !expanded
+                 ? "Complete the check to continue."
+                 : "Scroll if needed to complete the check.")
+                .font(.footnote).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal:false,vertical:true)
+        }
+        .task(id:expanded) {
+            guard !expanded else { return }
+            positioned = false
+            await positionCheck()
+        }
+    }
+
+    @MainActor private func positionCheck() async {
+        // The widget can arrive well after the challenge document commits.
+        // Stop once it has settled, or as soon as the user starts scrolling.
+        let script = #"""
+        const selectors = [
+            'iframe[src^="https://challenges.cloudflare.com/"]',
+            'iframe[id^="cf-chl-widget-"]', '.cf-turnstile', '#turnstile-wrapper',
+            'iframe[src*="/recaptcha/"]', 'iframe[src*="hcaptcha.com/"]',
+            '#challenge-stage'
+        ];
+        for (const selector of selectors) {
+            for (const element of document.querySelectorAll(selector)) {
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                if (rect.width < 80 || rect.height < 40 || rect.height > 240 ||
+                    style.visibility === 'hidden' || style.opacity === '0') continue;
+                element.scrollIntoView({block:'center', inline:'center', behavior:'instant'});
+                return selector;
+            }
+        }
+        return '';
+        """#
+        var previous = ""
+        for attempt in 0..<50 {
+            do { try await Task.sleep(for:.milliseconds(160)) } catch { return }
+            let scroll = page.scrollView
+            guard !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating, !scroll.isZooming else { return }
+            guard page.window != nil, let url = page.url,
+                  MiniSession.accepts(url) || SourceSite.seed.allows(url) else { continue }
+            let match = try? await page.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.defaultClient) as? String
+            guard !Task.isCancelled, !expanded else { return }
+            if let match, !match.isEmpty {
+                // A broad stage container can be present before its checkbox.
+                if match == previous && (match != "#challenge-stage" || attempt >= 12) {
+                    positioned = true
+                    return
+                }
+                previous = match
+            }
+        }
+    }
+}
+
 @MainActor @Observable final class SeedReader {
     let lime = LimeListing()
     @ObservationIgnored private var jobs = [UInt64:SeedPage]()
@@ -504,7 +586,7 @@ struct SeedVerificationView: UIViewRepresentable {
     private var diagnostic = SeedDiagnostic()
     private var isMini: Bool { mode == "mini4k" }
     private var seedSearch: Bool { site == .seed && (mode == "page" || mode == "tabs") }
-    private var interactiveCheck: Bool { seedSearch || isMini }
+    private var isLinkCheck: Bool { isMini || (site == .seed && mode == "link") }
     private var done = false
     private var responseStatus = 0
     private var challenge = false
@@ -622,7 +704,7 @@ struct SeedVerificationView: UIViewRepresentable {
              http.value(forHTTPHeaderField:"cf-ray") != nil)
         challenge = cfMitigated || cfBlock
         if seedSearch { diagnostic.record(http,challenge:challenge) }
-        if interactiveCheck && (cfMitigated || (isMini && cfBlock)) && http.mimeType == "text/html" {
+        if ((seedSearch && cfMitigated) || (isLinkCheck && challenge)) && http.mimeType == "text/html" {
             // Hold the response before the challenge document starts. The same
             // web view stays mounted across site redirects until the job ends.
             beginCheck()
@@ -690,7 +772,10 @@ struct SeedVerificationView: UIViewRepresentable {
     private func captureMini4k() async -> String? {
         let script = #"""
         const html = document.documentElement.outerHTML;
-        if (location.pathname.includes('/user/login') || document.querySelector('body.role-anonymous') ||
+        if (location.pathname.includes('/user/login') || document.querySelector('form#user-login-form')) {
+            return JSON.stringify({ loginRequired: true });
+        }
+        if (document.querySelector('body.role-anonymous') ||
             document.querySelector('a[href^="magnet:?" i]')) {
             return JSON.stringify({ html });
         }
@@ -706,6 +791,9 @@ struct SeedVerificationView: UIViewRepresentable {
             credentials: 'include',
             headers: { 'Accept': 'application/x-bittorrent,*/*' }
         });
+        if (resp.status === 401 || (resp.url && new URL(resp.url).pathname.includes('/user/login'))) {
+            return JSON.stringify({ loginRequired: true });
+        }
         if (!resp.ok) return JSON.stringify({ html });
         const buf = new Uint8Array(await resp.arrayBuffer());
         if (!buf.length || buf.length > 10 * 1024 * 1024) return JSON.stringify({ html });

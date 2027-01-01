@@ -122,6 +122,23 @@ struct PresentationTests {
             precondition(Release(["magnet_link":ready]).readyLink == ready)
         }
         // A recycled row or a late completion must not share a different expansion's state.
+        let mini = Release(["id":"42","magnet_link":"pending:mini4k:/torrents/42"])
+        let visible = [Release(["id":"41"]),mini,Release(["id":"43"])]
+        let closed = ReleaseListItem.items(visible[...],expanded:nil).map(\.id)
+        let opened = ReleaseListItem.items(visible[...],expanded:mini.id).map(\.id)
+        precondition(closed == ["41","42","43"] && opened == ["41","42","actions:42","43"])
+        precondition(ReleaseListItem.items(visible.prefix(1),expanded:mini.id).map(\.id) == ["41"])
+        let locked = ReleaseActions(mini)
+        locked.preparationFailed("Verification required",status:403)
+        precondition(!locked.needsMiniLogin)
+        locked.preparationFailed("Account required",status:401)
+        let loginAttempt = locked.id
+        precondition(locked.needsMiniLogin)
+        locked.retryPreparation()
+        precondition(!locked.needsMiniLogin && locked.message.isEmpty && locked.id != loginAttempt)
+        let seedActions = ReleaseActions(Release(["magnet_link":"pending:seedhub:3:example"]))
+        seedActions.preparationFailed("Account required",status:401)
+        precondition(!seedActions.needsMiniLogin)
         let firstOpen = ReleaseActions(release)
         let reopenedRow = ReleaseActions(release)
         precondition(firstOpen.id != reopenedRow.id && !firstOpen.beginSave(.yun))

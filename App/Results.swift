@@ -236,6 +236,7 @@ private struct ReleaseSection: View {
     let selected: ReleaseActions?
     let browser: SeedReader
     let select: (Release) -> Void
+    let signIn: (UUID) -> Void
     let save: (ReleaseActions,Provider) -> Void
     let hasNext: Bool
     let loading: Bool
@@ -243,24 +244,27 @@ private struct ReleaseSection: View {
 
     var body: some View {
         Section {
-            ForEach(rows.prefix(page.limit)) { row in
-                let expanded = selected?.release.id == row.id
-                VStack(spacing:14) {
+            ForEach(ReleaseListItem.items(rows.prefix(page.limit),expanded:selected?.release.id)) { item in
+                switch item {
+                case .title(let row):
+                    let expanded = selected?.release.id == row.id
                     ReleaseRow(release:row,destinations:destinations[row.id] ?? [],expanded:expanded) {
                         select(row)
                     }
                     .disabled(selected?.saving == true)
-                    if expanded, let selected {
-                        InlineReleaseActions(actions:selected,browser:browser,save:save)
-                            .id(selected.id)
-                            .transition(.opacity)
+                    .listRowInsets(EdgeInsets(top:14,leading:16,bottom:14,trailing:16))
+                    .listRowSeparator(expanded ? .hidden : .automatic,edges:.bottom)
+                case .actions(let id):
+                    if let selected, selected.release.id == id {
+                        InlineReleaseActions(actions:selected,browser:browser,signIn:signIn,save:save)
+                            .listRowInsets(EdgeInsets(top:0,leading:16,bottom:14,trailing:16))
+                            .listRowSeparator(.hidden,edges:.top)
                     }
                 }
-                .listRowInsets(EdgeInsets(top:14,leading:16,bottom:14,trailing:16))
-                .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
-                .listRowSeparatorTint(Color(uiColor:.separator))
             }
+            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+            .alignmentGuide(.listRowSeparatorTrailing) { $0.width }
+            .listRowSeparatorTint(Color(uiColor:.separator))
             if rows.count > page.limit || hasNext || page.limit > ReleasePage.step {
                 HStack {
                     if rows.count > page.limit || hasNext {
@@ -288,11 +292,13 @@ private struct ReleaseSection: View {
 
 private enum Recovery: Identifiable {
     case mini4k
+    case miniRelease(UUID)
     case website(SourceSite)
     case account(String,String)
     var id: String {
         switch self {
         case .mini4k: return MiniSession.source
+        case .miniRelease(let attempt): return attempt.uuidString
         case let .website(site): return site.id
         case let .account(source,_): return source
         }
@@ -368,6 +374,7 @@ struct Results: View {
     @State private var recovery: Recovery?
     @State private var hasMiniLogin = false
     @State private var pendingRetry: String?
+    @State private var pendingLinkRetry: UUID?
     @State private var limeFallback = false
     @State private var retrySource: String?
     private var running:Bool { searchID != nil }
@@ -397,6 +404,9 @@ struct Results: View {
                     .onChange(of:selected?.id) { _,_ in revealSelection(proxy) }
                     .onChange(of:selected?.link.isEmpty) { previous,empty in
                         if previous == true && empty == false { revealSelection(proxy) }
+                    }
+                    .onChange(of:selected?.message.isEmpty) { _,empty in
+                        if empty == false { revealSelection(proxy) }
                     }
                     .onChange(of:browser.activeResolutionCheck?.page != nil) { _,checking in
                         if checking { revealSelection(proxy) }
@@ -442,6 +452,8 @@ struct Results: View {
                 switch item {
                 case .mini4k:
                     MiniLogin(onSaved:{ pendingRetry = MiniSession.source })
+                case .miniRelease(let attempt):
+                    MiniLogin(onSaved:{ pendingLinkRetry = attempt })
                 case .website(let site):
                     VerificationSheet(site:site,term:title.name,lime:browser.lime) { pageAvailable in
                         limeFallback = !pageAvailable
@@ -514,7 +526,7 @@ struct Results: View {
 
     private func revealSelection(_ proxy:ScrollViewProxy) {
         guard let id = selected?.release.id else { return }
-        withAnimation(reduceMotion ? nil : Motion.disclosure) { proxy.scrollTo(id) }
+        withAnimation(reduceMotion ? nil : Motion.disclosure) { proxy.scrollTo(ReleaseListItem.actions(id).id) }
     }
 
     private func clearSelection() {
@@ -526,13 +538,16 @@ struct Results: View {
         guard !saving else { return }
         let collapse = selected?.release.id == release.id
         let animate = !reduceMotion
-        if animate { transitions += 1 }
-        withAnimation(animate ? Motion.disclosure : nil,completionCriteria:.removed) {
+        var transaction = Transaction(animation:animate ? Motion.disclosure : nil)
+        transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+        if animate {
+            transitions += 1
+            transaction.addAnimationCompletion(criteria:.removed) { transitions -= 1 }
+        }
+        withTransaction(transaction) {
             clearSelection()
             if !collapse { selected = ReleaseActions(release) }
             else if !awayFromTop { resumeUpdates() }
-        } completion: {
-            if animate { transitions -= 1 }
         }
     }
 
@@ -642,13 +657,15 @@ struct Results: View {
             if visibleGroups.limited { Text("Only part of the library was searched. Try a more specific title.").foregroundStyle(.secondary) }
             if !visibleGroups.recommended.isEmpty {
                 ReleaseSection(heading:"Recommended",rows:visibleGroups.recommended,destinations:destinations,
-                               page:$snapshot.recommendedPage,selected:selected,browser:browser,select:selectRelease,save:save,
+                               page:$snapshot.recommendedPage,selected:selected,browser:browser,select:selectRelease,
+                               signIn:{ recovery = .miniRelease($0) },save:save,
                                hasNext:visibleGroups.next[.recommended] != nil,
                                loading:paging != nil) { paging = .recommended }
             }
             if !visibleGroups.uncertain.isEmpty {
                 ReleaseSection(heading:"Less Certain",rows:visibleGroups.uncertain,destinations:destinations,
-                               page:$snapshot.uncertainPage,selected:selected,browser:browser,select:selectRelease,save:save,
+                               page:$snapshot.uncertainPage,selected:selected,browser:browser,select:selectRelease,
+                               signIn:{ recovery = .miniRelease($0) },save:save,
                                hasNext:visibleGroups.next[.uncertain] != nil,
                                loading:paging != nil) { paging = .uncertain }
             }
@@ -718,6 +735,10 @@ struct Results: View {
     }
 
     private func resumeRetry() {
+        if let pendingLinkRetry, let selected, selected.id == pendingLinkRetry, selected.needsMiniLogin {
+            selected.retryPreparation()
+        }
+        pendingLinkRetry = nil
         if let pendingRetry { retry(pendingRetry) }
         pendingRetry = nil
     }
@@ -844,7 +865,7 @@ private extension Results {
 }
 
 private extension ReleaseActions {
-    func resolve() async {
+    func resolve(allowRenewal:Bool = true) async {
         guard link.isEmpty, !Task.isCancelled else { return }
         do {
             let response = try await Engine.call("/api/torrents/\(release.id)/resolve-magnet",post:[:])
@@ -853,7 +874,14 @@ private extension ReleaseActions {
             guard !result.isEmpty, !result.hasPrefix("/"), !result.lowercased().hasPrefix("pending:") else { throw Failure("Couldn’t prepare the link.") }
             link = result
         } catch {
-            if !Task.isCancelled { message = error.localizedDescription }
+            guard !Task.isCancelled else { return }
+            let status = (error as? Failure)?.status
+            if allowRenewal, status == 401, isMiniLink,
+               await MiniSession.recoverForRelease() {
+                await resolve(allowRenewal:false)
+            } else if !Task.isCancelled {
+                preparationFailed(error.localizedDescription,status:status)
+            }
         }
     }
 
@@ -909,6 +937,7 @@ private extension ReleaseActions {
 private struct InlineReleaseActions: View {
     let actions: ReleaseActions
     let browser: SeedReader
+    let signIn: (UUID) -> Void
     let save: (ReleaseActions,Provider) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("saveCloudProvider") private var selectedProvider = Provider.yun
@@ -927,6 +956,11 @@ private struct InlineReleaseActions: View {
 
             if actions.link.isEmpty {
                 if actions.message.isEmpty { preparation }
+                else if actions.needsMiniLogin {
+                    Button("Sign In to Mini4K",systemImage:"person.crop.circle") { signIn(actions.id) }
+                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .accessibilityHint("Resumes this link after you confirm your session")
+                }
                 else {
                     Button("Retry",systemImage:"arrow.clockwise") { actions.retryPreparation() }
                         .buttonStyle(.bordered).controlSize(.large)
@@ -971,14 +1005,7 @@ private struct InlineReleaseActions: View {
 
     @ViewBuilder private var preparation: some View {
         if let check = browser.activeResolutionCheck {
-            Text("Verifying \(check.title)…").font(.subheadline.weight(.semibold))
-            Text("Complete the check if prompted. Link preparation will continue automatically.")
-                .font(.footnote).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal:false,vertical:true)
-            SeedVerificationView(page:check.page).id(ObjectIdentifier(check.page))
-                .frame(maxWidth:.infinity).frame(height:260)
-                .clipShape(RoundedRectangle(cornerRadius:14,style:.continuous))
+            LinkVerificationView(title:check.title,page:check.page).id(ObjectIdentifier(check.page))
         } else {
             HStack(spacing:10) {
                 ProgressView()
