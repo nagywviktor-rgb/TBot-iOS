@@ -19,6 +19,7 @@ import SwiftUI
                 }
             }
             .background { SceneRefresh() }
+            .background(AppSurface.canvas)
             .environment(pacing)
             .environment(library)
             .preferredColorScheme(appearance == "System" ? nil : (appearance == "Light" ? .light : .dark))
@@ -178,17 +179,7 @@ struct Home: View {
         let margin = min(28,proxy.size.width * 0.064)
         return actionBar(width:proxy.size.width - 2 * margin,forCloud:forCloud)
             .padding(.horizontal,margin)
-            .padding(.top,8)
-            .padding(.bottom,edges.keyboard ? 8 : 26 - edges.bottom)
-            .background {
-                ControlGuard().padding(.top,-2)
-                    .padding(.bottom,-max(0,edges.bottomExtension - 26))
-                    .ignoresSafeArea(.container,edges:[.bottom,.horizontal])
-            }
-            .background(alignment:.bottom) {
-                BrowseEdgeGlass(edge:.bottom,edges:edges,compact:forCloud ? cloud.compact : homeCompact)
-            }
-            .overlay(alignment:.top) {
+            .overlay(alignment:.bottom) {
                 if !forCloud, let notice = feedbackNotice {
                     Label {
                         Text(notice.message).font(.subheadline.weight(.semibold))
@@ -200,7 +191,9 @@ struct Home: View {
                     .padding(.vertical,12).padding(.horizontal,18)
                     .glassEffect(.regular,in:.capsule)
                     .padding(.horizontal,16)
-                    .alignmentGuide(.top) { $0[.bottom] + 4 }
+                    // Anchor to the bar before safe-area padding. The 8 pt slide
+                    // leaves at least 16 pt clear, even when the message wraps.
+                    .padding(.bottom,actionBarHeight + 24)
                     .allowsHitTesting(false)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with:.offset(y:8)))
                     .task(id:notice.id) {
@@ -211,6 +204,16 @@ struct Home: View {
                         withAnimation(Motion.fade) { feedbackNotice = nil }
                     }
                 }
+            }
+            .padding(.top,8)
+            .padding(.bottom,edges.keyboard ? 8 : 26 - edges.bottom)
+            .background {
+                ControlGuard().padding(.top,-2)
+                    .padding(.bottom,-max(0,edges.bottomExtension - 26))
+                    .ignoresSafeArea(.container,edges:[.bottom,.horizontal])
+            }
+            .background(alignment:.bottom) {
+                BrowseEdgeGlass(edge:.bottom,edges:edges,compact:forCloud ? cloud.compact : homeCompact)
             }
     }
 
@@ -385,7 +388,7 @@ struct Home: View {
             }
             .animation(reduceMotion ? nil : Motion.fade,value:phase)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
-            .background(Color(uiColor:.systemBackground))
+            .background(AppSurface.canvas)
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden,for:.navigationBar)
             .scrollEdgeEffectHidden(true,for:.vertical)
@@ -581,13 +584,26 @@ struct Home: View {
                         Button("Clear All") { library.clearRecentSearches() }
                     }.textCase(nil)
                 }
+                .listRowBackground(Color.clear)
             }
             .listStyle(.plain).scrollDismissesKeyboard(.immediately)
+            .scrollContentBackground(.hidden)
         }
     }
     private var results: some View {
         let filtered = matches.filter { titleFilter.accepts(series:$0.series) }
         return List {
+            searchRows(filtered).listRowBackground(Color.clear)
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        // Keep the final direct-search action clear of the floating controls.
+        .contentMargins(.bottom, actionBarHeight + 20, for:.scrollContent)
+        .scrollDismissesKeyboard(.immediately)
+    }
+
+    @ViewBuilder private func searchRows(_ filtered:[Title]) -> some View {
+        Group {
             if !matches.isEmpty {
                 let picker = Picker("Title type",selection:$titleFilter) {
                     ForEach(TitleFilter.allCases,id:\.self) { type in
@@ -637,10 +653,6 @@ struct Home: View {
                 }
             }
         }
-        .listStyle(.plain)
-        // Keep the final direct-search action clear of the floating controls.
-        .contentMargins(.bottom, actionBarHeight + 20, for:.scrollContent)
-        .scrollDismissesKeyboard(.immediately)
     }
     private func highlight(_ name:String) -> AttributedString {
         var label = AttributedString(name)

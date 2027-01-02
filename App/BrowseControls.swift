@@ -61,7 +61,7 @@ struct BrowseEdgeGlass: View {
     var body: some View {
         let start:UnitPoint = edge == .top ? .top : .bottom
         let end:UnitPoint = edge == .top ? .bottom : .top
-        let canvas = Color(uiColor:.systemBackground)
+        let canvas = AppSurface.canvas
         ZStack {
             if opaque {
                 canvas
@@ -146,7 +146,7 @@ struct ActionBarGlass: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        let canvas = Color(uiColor:.systemBackground)
+        let canvas = AppSurface.canvas
         ZStack {
             if reduceTransparency {
                 canvas
@@ -217,7 +217,7 @@ struct CloudPage<Content:View>: View {
             Color.black.opacity(0.14 * (1 - progress)).ignoresSafeArea()
             content
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
-                .background(Color(uiColor:.systemBackground).ignoresSafeArea())
+                .background(AppSurface.canvas.ignoresSafeArea())
                 .offset(x:progress * width * (rtl ? -1 : 1))
         }
         .contentShape(Rectangle())

@@ -208,7 +208,7 @@ private struct ReleaseRow: View {
 
                 Image(systemName:"chevron.right")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(expanded ? Color.accentColor : Color(uiColor:.tertiaryLabel))
+                    .foregroundStyle(Color.secondary)
                     .rotationEffect(.degrees(expanded ? 90 : 0))
             }
             .animation(reduced ? nil : Motion.success,value:destinations)
@@ -221,7 +221,7 @@ private struct ReleaseRow: View {
         .accessibilityHint(expanded ? "Hides save options" : "Shows save options")
         .contextMenu {
             if !expanded {
-                Button("Save to Cloud",systemImage:"icloud.and.arrow.down",action:toggle)
+                Button("Save",systemImage:"icloud.and.arrow.down",action:toggle)
             }
             Button("Copy Release Name",systemImage:"doc.on.doc") { UIPasteboard.general.string = release.name }
         }
@@ -481,7 +481,7 @@ struct Results: View {
                                       systemImage:"arrow.up")
                                     .font(.subheadline.bold())
                             }
-                            .buttonStyle(.glassProminent)
+                            .buttonStyle(PorcelainButtonStyle())
                             .disabled(saving)
                             .padding(.vertical,6)
                             .transition(.opacity)
@@ -739,7 +739,7 @@ struct Results: View {
             .padding(.horizontal,20)
             .padding(.vertical,28)
         }
-        .background(Color(uiColor:.systemGroupedBackground))
+        .background(AppSurface.canvas)
         // Keep verification mounted even when the user scrolls down.
         .safeAreaInset(edge:.top,spacing:0) {
             if running, let page = browser.activeCheck {
@@ -750,7 +750,7 @@ struct Results: View {
                     SeedVerificationView(page:page).id(ObjectIdentifier(page))
                         .frame(maxWidth:.infinity).frame(height:260)
                 }
-                .padding(.top,6).background(.background)
+                .padding(.top,6).background(AppSurface.canvas)
             }
         }
     }
@@ -1031,7 +1031,7 @@ private struct InlineReleaseActions: View {
                 }
                 else if actions.needsMiniLogin {
                     Button("Sign In to Mini4K",systemImage:"person.crop.circle") { signIn(actions.id) }
-                        .buttonStyle(.borderedProminent).controlSize(.large)
+                        .buttonStyle(PorcelainButtonStyle())
                         .accessibilityHint("Resumes this link after you confirm your session")
                 }
                 else {
@@ -1039,31 +1039,19 @@ private struct InlineReleaseActions: View {
                         .buttonStyle(.bordered).controlSize(.large)
                         .accessibilityHint("Prepare this link again")
                 }
-            } else {
-                if actions.isMagnet {
-                    Picker("Cloud",selection:$selectedProvider) {
-                        ForEach(Provider.allCases) { p in
-                            Text(p.name).tag(p)
-                        }
+            } else if actions.isMagnet {
+                // Two equal halves. Inset the secondary capsules without
+                // shrinking their tap targets or the primary half.
+                HStack(spacing:0) {
+                    HStack(spacing:0) {
+                        copyButton
+                        providerMenu
                     }
-                    .pickerStyle(.segmented)
-                    .disabled(actions.destination != nil)
+                    .frame(maxWidth:.infinity)
+                    saveButton
                 }
-
-                Button {
-                    UIPasteboard.general.string = actions.link
-                    copied = true
-                } label: {
-                    Label(copied ? "Link Copied" : "Copy Link",systemImage:copied ? "checkmark" : "doc.on.doc")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(copied ? Color.green : Color.accentColor)
-                        .frame(maxWidth:.infinity,minHeight:44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .animation(reduceMotion ? nil : Motion.symbol,value:copied)
-
-                if actions.isMagnet { saveButton }
+            } else {
+                copyButton
             }
         }
         .task(id:copied) {
@@ -1088,17 +1076,70 @@ private struct InlineReleaseActions: View {
         }
     }
 
+    private var copyButton: some View {
+        Button {
+            UIPasteboard.general.string = actions.link
+            copied = true
+        } label: {
+            HStack(spacing:6) {
+                Image(systemName:copied ? "checkmark.circle" : "doc.on.doc")
+                if !actions.isMagnet { Text(copied ? "Link Copied" : "Copy Link") }
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(copied ? Color.green : Color.primary)
+            .frame(maxWidth:.infinity,minHeight:36)
+            .background(actions.isMagnet ? Color(uiColor:.tertiarySystemFill) : Color.clear,in:Capsule())
+            .padding(.trailing,actions.isMagnet ? 8 : 0)
+            .frame(minHeight:44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(copied ? "Link Copied" : "Copy Link")
+        .animation(reduceMotion ? nil : Motion.symbol,value:copied)
+    }
+
+    private var providerMenu: some View {
+        Menu {
+            Picker("Cloud provider",selection:$selectedProvider) {
+                ForEach(Provider.allCases) { p in Text(p.name).tag(p) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing:4) {
+                Image(systemName:"icloud").font(.body)
+                Image(systemName:"chevron.up.chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            .frame(maxWidth:.infinity,minHeight:36)
+            .background(Color(uiColor:.tertiarySystemFill),in:Capsule())
+            .padding(.trailing,8)
+            .frame(minHeight:44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Cloud provider")
+        .accessibilityValue((actions.destination ?? selectedProvider).name)
+        .disabled(actions.destination != nil)
+    }
+
     private var saveLabel: String {
+        if actions.saved { return actions.duplicate ? "Saved" : "Sent" }
+        return actions.saving ? "Saving…" : "Save"
+    }
+
+    private var saveDescription: String {
         let name = (actions.destination ?? selectedProvider).name
         if actions.saved { return actions.duplicate ? "Already in \(name)" : "Sent to \(name)" }
-        return actions.saving ? "Saving…" : "Save to \(name)"
+        return actions.saving ? "Saving to \(name)" : "Save to \(name)"
     }
 
     private var saveButton: some View {
         Button { save(actions,selectedProvider) } label: {
             HStack(spacing:8) {
                 if actions.saving {
-                    ProgressView().tint(.white)
+                    ProgressView().tint(Color(uiColor:.systemBackground)).controlSize(.small)
                 } else {
                     Image(systemName:actions.saved ? "checkmark.circle.fill" : "icloud.and.arrow.down")
                         .contentTransition(.symbolEffect(.replace))
@@ -1107,14 +1148,11 @@ private struct InlineReleaseActions: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal:false,vertical:true)
             }
-            .font(.headline)
-            .foregroundStyle(.white)
-            .padding(.horizontal,14).padding(.vertical,10)
-            .frame(maxWidth:.infinity,minHeight:AppLayout.actionHeight)
-            .background(actions.saved ? Color.green : Color.accentColor,in:Capsule())
-            .contentShape(Capsule())
+            .font(.subheadline.weight(.medium))
+            .frame(maxWidth:.infinity)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PorcelainButtonStyle(compact:true,confirmed:actions.saved))
+        .accessibilityLabel(saveDescription)
         .disabled(actions.destination != nil)
         .animation(reduceMotion ? nil : Motion.success,value:actions.saved)
     }

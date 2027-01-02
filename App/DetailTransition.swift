@@ -257,7 +257,7 @@ struct DetailGlass: View {
                 }
                 canvas.mask(Self.tintMask(header:false))
             }
-            .frame(height:proxy.size.height * 0.58)
+            .frame(height:proxy.size.height * 0.42)
             .frame(maxHeight:.infinity,alignment:.bottom)
         }
         .allowsHitTesting(false)
@@ -265,8 +265,7 @@ struct DetailGlass: View {
     }
 }
 
-// Keep Home or Search calm while the card lifts off it, then bring in the backdrop wash
-// smoothly as the card covers the screen.
+// Fade the plain canvas behind the card as it lifts off Home or Search.
 struct DetailBackdropFade: ViewModifier, Animatable {
     var progress: CGFloat
     var dismissal: CGFloat
@@ -284,56 +283,6 @@ struct DetailBackdropFade: ViewModifier, Animatable {
         ZStack {
             Color.black.opacity(dim)
             content.opacity(alpha)
-        }
-    }
-}
-
-// Blur the same artwork used by the header so the color wash follows each title.
-struct DetailBackground: View {
-    let poster: Image?
-    let backdrop: Image?
-    let active: Bool
-    @Environment(\.scenePhase) private var scene
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var shifted = false
-    private var animated:Bool {
-        active && scene == .active && !reduceMotion && (poster != nil || backdrop != nil)
-    }
-
-    var body: some View {
-        Rectangle().fill(.background)
-            .overlay {
-                if poster != nil || backdrop != nil {
-                    GeometryReader { proxy in
-                        // The wash has no sharp detail. Rasterize just the artwork
-                        // at 1/6 scale before applying the full-screen drift.
-                        ZStack {
-                            Rectangle().fill(.background)
-                            poster?.resizable()
-                            if let backdrop { backdrop.resizable().transition(.opacity) }
-                        }
-                        .frame(width:proxy.size.width / 6,height:proxy.size.height / 6)
-                        .blur(radius:64.0 / 6,opaque:true)
-                        .drawingGroup(opaque:true)
-                        .scaleEffect(6 * 1.25)
-                        .frame(width:proxy.size.width,height:proxy.size.height)
-                        .offset(x:shifted ? 18 : 0,y:shifted ? -12 : 0)
-                    }
-                    .overlay(.black.opacity(0.32))
-                }
-            }
-            .clipped()
-            .accessibilityHidden(true)
-            .onChange(of:animated,initial:true) { _,playing in
-            // A single gentle drift settles to a still image. Interrupt the
-            // transaction immediately when a sheet, Cloud or the OS covers it.
-            var reset = Transaction(animation:nil)
-            reset.disablesAnimations = true
-            if playing {
-                withAnimation(.easeOut(duration:5)) { shifted = true }
-            } else {
-                withTransaction(reset) { shifted = false }
-            }
         }
     }
 }

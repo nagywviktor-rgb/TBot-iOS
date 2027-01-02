@@ -254,13 +254,15 @@ struct Cloud: View {
                     }
                 }
                 .font(.subheadline).buttonStyle(.borderless)
+                .listRowBackground(Color.clear)
             }
             if waiting {
-                CloudSkeleton().listRowSeparator(.hidden)
+                CloudSkeleton().listRowSeparator(.hidden).listRowBackground(Color.clear)
             } else {
                 ForEach(groups) { group in
                     cloudRows(group,searching:hasFilter)
                 }
+                .listRowBackground(Color.clear)
             }
         }
         .listStyle(.plain)
@@ -268,7 +270,7 @@ struct Cloud: View {
         .animation(reduced ? nil : Motion.fade,value:waiting)
         .id(provider)
         .modifier(BrowseControls(compact:$controls.compact,enabled:!editing && controls.filter.isEmpty && !items.isEmpty))
-        .background(Color(uiColor:.systemBackground))
+        .background(AppSurface.canvas)
         .overlay {
             if waiting { EmptyView() }
             else if !message.isEmpty && items.isEmpty {
@@ -276,7 +278,7 @@ struct Cloud: View {
                     Label("Cloud Unavailable",systemImage:"icloud.slash")
                 } description: { Text(message) } actions: {
                     Button("Try Again") { Task { await load(provider) } }
-                    if !controls.signedIn { Button("Sign In to \(provider.name)") { controls.login = provider }.buttonStyle(.glassProminent) }
+                    if !controls.signedIn { Button("Sign In to \(provider.name)") { controls.login = provider }.buttonStyle(PorcelainButtonStyle()) }
                 }
             } else if items.isEmpty {
                 ContentUnavailableView {
@@ -836,7 +838,7 @@ struct CloudLogin: View {
                         ProgressView("Requesting code…")
                     } else {
                         Label(message,systemImage:"exclamationmark.triangle").foregroundStyle(.secondary)
-                        Button("New Code") { attempt += 1 }.buttonStyle(.glassProminent)
+                        Button("New Code") { attempt += 1 }.buttonStyle(PorcelainButtonStyle())
                     }
                 }
                 .frame(maxWidth:.infinity).padding().multilineTextAlignment(.center)

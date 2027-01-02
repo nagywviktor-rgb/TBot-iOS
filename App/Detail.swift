@@ -59,11 +59,19 @@ private struct Synopsis: View {
                     if !expanded { previewHeight = height }
                 }
             if expanded || fullHeight > previewHeight + 0.5 {
-                Button(expanded ? "Less" : "More") {
+                Button {
                     withAnimation(reduced ? nil : Motion.disclosure) { expanded.toggle() }
+                } label: {
+                    HStack(spacing:5) {
+                        Text(expanded ? "Less" : "More")
+                        Image(systemName:expanded ? "chevron.up" : "chevron.down").font(.caption2.bold())
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary.opacity(0.86))
+                    .frame(minWidth:44,minHeight:44,alignment:.leading)
+                    .contentShape(Rectangle())
                 }
-                .font(.subheadline.weight(.semibold))
-                .frame(minWidth:44,minHeight:44,alignment:.leading)
+                .buttonStyle(.plain)
             }
         }
     }
@@ -82,6 +90,7 @@ struct Detail: View {
     @Environment(Library.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo:.caption) private var castWidth:CGFloat = 112
+    @ScaledMetric(relativeTo:.largeTitle) private var titleOverlap:CGFloat = 28
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var progress: CGFloat = 0
     @State private var dismissal: CGFloat = 0
@@ -90,7 +99,6 @@ struct Detail: View {
     @State private var dragAxis: DetailSwipeAxis = .horizontal
     @State private var closing = false
     @State private var fullyOpen = false
-    @State private var backdrop: Image?
     @State private var showStatus = false
     @State private var cast = [Object]()
     @State private var loading = true
@@ -109,20 +117,18 @@ struct Detail: View {
                               width:max(1,bounds.width - left - right),
                               height:max(1,bounds.height - top - bottom))
             ZStack(alignment:.topLeading) {
-                // Let the row settle before starting the separate backdrop drift.
-                DetailBackground(poster:origin.image,backdrop:backdrop,
-                                 active:visible && !showStatus && (!origin.fromList || fullyOpen))
+                AppSurface.canvas
                     .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal,fastClear:origin.fromList))
                     .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:true))
                     .contentShape(Rectangle())
                     .onTapGesture { close() }
                 page
                     .frame(width:card.width,height:card.height)
-                    .background(Color(uiColor:.systemBackground))
+                    .background(AppSurface.canvas)
                     .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
                                          reduceMotion:reduceMotion,progress:progress,dismissal:dismissal,
                                          headerGlass:headerGlass,glassTop:glassTop,
-                                         canvas:Color(uiColor:.systemBackground)))
+                                         canvas:AppSurface.canvas))
                     .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:false))
                     .offset(x:left,y:top)
             }
@@ -187,9 +193,12 @@ struct Detail: View {
         ScrollView {
             VStack(spacing:0) {
                 header
+                    .padding(.bottom,-titleOverlap)
                     .zIndex(0)
                 metadata
-                    .background(Color(uiColor:.systemBackground))
+                    .background {
+                        AppSurface.canvas.padding(.top,titleOverlap)
+                    }
                     .zIndex(1)
             }.padding(.bottom,20)
         }
@@ -218,12 +227,19 @@ struct Detail: View {
                     ? AnyLayout(VStackLayout(spacing:8)) : AnyLayout(HStackLayout(spacing:14))
                 layout {
                     if let score = title.rating, score > 0 {
-                        Label(score.formatted(.number.precision(.fractionLength(1))),systemImage:"star.fill")
-                            .font(.subheadline.bold()).foregroundStyle(.orange)
+                        let rating = score.formatted(.number.precision(.fractionLength(1)))
+                        Text(rating)
+                            .font(.subheadline.bold()).monospacedDigit().foregroundStyle(Color.primary.opacity(0.89))
+                            .accessibilityLabel("Rating \(rating) out of 10")
+                        if !typeSize.isAccessibilitySize {
+                            Divider().frame(height:12)
+                        }
                     }
                     Button { showStatus = true } label: {
                         HStack(spacing:6) { ReleaseBadge(title:title); Image(systemName:"chevron.down").font(.caption2.bold()) }
-                    }.buttonStyle(.glass).accessibilityHint("Show release details")
+                            .frame(minHeight:36)
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityHint("Show release details")
                 }
             }.padding(.horizontal,20)
             if !title.overview.isEmpty {
@@ -237,19 +253,15 @@ struct Detail: View {
         }
     }
 
-    private var header: some View {
+    private var headerArtwork: some View {
         Artwork(url:title.artwork.isEmpty ? nil : URL(string:title.artwork),pixels:1440,
                 animation:reduceMotion ? nil : PosterZoom.artworkFade) { phase in
             if let image = phase.image {
-                image.resizable().scaledToFit()
+                image.resizable().scaledToFill()
                     .scaleEffect(1.005) // Cover fractional pixels at the top and sides.
                     .transition(.opacity)
-                    .onAppear {
-                        guard !closing else { return }
-                        withAnimation(reduceMotion ? nil : PosterZoom.artworkFade) { backdrop = image }
-                    }
             } else {
-                Rectangle().fill(.quaternary).aspectRatio(16.0/9,contentMode:.fit)
+                Rectangle().fill(.quaternary)
                     .overlay {
                         if let poster = origin.image {
                             Color.clear
@@ -267,7 +279,14 @@ struct Detail: View {
                     .transition(.opacity)
             }
         }
-        .frame(maxWidth:.infinity)
+    }
+
+    private var header: some View {
+        // Reserve the same title position for loading, missing and loaded art.
+        // Only the image and its fade extend into the first line of the title.
+        Color.clear.aspectRatio(16.0/9,contentMode:.fit)
+        .padding(.bottom,titleOverlap)
+        .overlay { headerArtwork }
         .clipped()
         .visualEffect { [reduceMotion] content, geometry in
             // On overscroll at top, stretch upward from the bottom edge.
@@ -284,7 +303,7 @@ struct Detail: View {
                 .opacity(1 - dim)
         }
         // Keep the glass anchored to the title while the artwork moves behind it.
-        .overlay { DetailGlass(canvas:Color(uiColor:.systemBackground)) }
+        .overlay { DetailGlass(canvas:AppSurface.canvas) }
         .accessibilityHidden(true)
     }
 
@@ -293,13 +312,11 @@ struct Detail: View {
             HStack(spacing:12) {
                 Button { showSources(title) } label: {
                     Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
-                        .font(.headline).foregroundStyle(.white)
+                        .font(.headline)
                         .lineLimit(1).minimumScaleFactor(0.75)
-                        .frame(maxWidth:.infinity,minHeight:AppLayout.actionHeight)
-                        .background(.blue,in:Capsule())
-                        .contentShape(Capsule())
+                        .frame(maxWidth:.infinity,minHeight:AppLayout.actionHeight - 16)
                 }
-                .glassEffect(.regular.interactive(),in:.capsule)
+                .buttonStyle(PorcelainButtonStyle())
                 Button(action:showCloud) {
                     Image(systemName:"icloud").font(.title3).frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight).contentShape(Circle())
                 }
