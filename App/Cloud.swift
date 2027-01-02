@@ -699,7 +699,7 @@ private struct CloudSeriesHeader: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DisclosureRowStyle())
         .accessibilityValue(expanded ? "Expanded" : "Collapsed")
         .accessibilityHint(expanded ? "Collapse seasons" : "Show seasons")
         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }

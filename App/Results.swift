@@ -16,13 +16,6 @@ private extension SourceState {
     }
 }
 
-// Keep the disabled state for interaction and VoiceOver without dimming live progress.
-private struct SourceStatusButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.opacity(configuration.isPressed ? 0.65 : 1)
-    }
-}
-
 private struct SourceStatusHeader: View {
     enum Phase { case searching, completion, status }
 
@@ -215,7 +208,7 @@ private struct ReleaseRow: View {
             .foregroundStyle(Color.primary)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DisclosureRowStyle())
         .accessibilityLabel(accessibilityText)
         .accessibilityValue(expanded ? "Expanded" : "Collapsed")
         .accessibilityHint(expanded ? "Hides save options" : "Shows save options")
@@ -602,7 +595,7 @@ struct Results: View {
                     .padding(.top,16).padding(.bottom,18)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(SourceStatusButtonStyle())
+            .buttonStyle(DisclosureRowStyle())
             .disabled(phase != .status)
             .id("sourceStatus")
 
@@ -660,7 +653,7 @@ struct Results: View {
                 }
                 .frame(minHeight:44).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DisclosureRowStyle())
             .accessibilityLabel("\(source), \(state.rawValue)")
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
         } else {

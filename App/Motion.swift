@@ -73,6 +73,14 @@ enum Motion {
     }
 }
 
+// The chevron and reveal provide feedback. Dimming the entire label on
+// touch-down makes the row flash as the disclosure starts moving.
+struct DisclosureRowStyle: ButtonStyle {
+    func makeBody(configuration:Configuration) -> some View {
+        configuration.label
+    }
+}
+
 struct PosterPress: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduced
 
