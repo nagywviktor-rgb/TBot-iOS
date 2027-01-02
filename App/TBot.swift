@@ -599,7 +599,7 @@ struct Home: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         // Keep the final direct-search action clear of the floating controls.
-        .contentMargins(.bottom, actionBarHeight + 20, for:.scrollContent)
+        .contentMargins(.bottom, ActionBarLayout.height + 20, for:.scrollContent)
         .scrollDismissesKeyboard(.immediately)
     }
 
