@@ -121,23 +121,24 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
         }
         items.push(item);
     }
+    // Both the empty state and the final-page count must come from the
+    // document, not strings embedded in a script or an unused template.
+    let mut body = String::new();
+    for node in doc.root_element().descendants() {
+        let Some(value) = node.value().as_text() else { continue };
+        if !node.ancestors().filter_map(ElementRef::wrap).any(|e| {
+            matches!(e.value().name(), "head" | "script" | "style" | "template")
+        }) {
+            body.push(' ');
+            body.push_str(value);
+        }
+    }
+    let text = clean(&body);
     if items.is_empty() {
-        let text = doc
-            .root_element()
-            .descendants()
-            .filter_map(|node| {
-                let value = node.value().as_text()?;
-                (!node.ancestors().filter_map(ElementRef::wrap).any(|e| {
-                    matches!(e.value().name(), "head" | "script" | "style" | "template")
-                }))
-                .then_some(value.to_string())
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
         if !crate::re!(
             r"(?i)no (?:matching )?(?:torrents|results)(?: were)? found|nothing found|(?-u:\b)0 torrents(?-u:\b)"
         )
-        .is_match(&clean(&text))
+        .is_match(&text)
         {
             if super::runtime::is_challenge(html) {
                 return Err(
@@ -400,7 +401,9 @@ mod listing_tests {
         let full = parse_sync(&format!("{}{sizes}", rows.repeat(25)), url).unwrap();
         assert_eq!(full.expansions.len(), 1);
         assert!(parse_sync(&format!("{script}<p>0 torrents</p>"), url)
-            .unwrap().items.is_empty());
+            .unwrap()
+            .items
+            .is_empty());
         let check = "<title>Just a moment</title><script>const msg = '0 torrents';</script>";
         assert!(matches!(parse_sync(check, url), Err(e) if e.code_is("TBOT_SOURCE_BLOCKED")));
     }
