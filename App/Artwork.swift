@@ -67,12 +67,14 @@ struct Artwork<Content:View>: View {
     let url: URL?
     let pixels: Int
     var animation: Animation? = nil
+    var backdrop: DetailBackdropLayout? = nil
     @ViewBuilder var content: (AsyncImagePhase) -> Content
     private struct Identity:Hashable {
         let url:URL?
         let pixels:Int
+        let backdrop:DetailBackdropLayout?
     }
-    private var identity:Identity { Identity(url:url,pixels:pixels) }
+    private var identity:Identity { Identity(url:url,pixels:pixels,backdrop:backdrop) }
     @State private var loaded:Identity?
     @State private var phase = AsyncImagePhase.empty
 
@@ -82,11 +84,18 @@ struct Artwork<Content:View>: View {
                 let current = identity
                 guard let url, url.scheme != nil, loaded != current || phase.image == nil else { return }
                 do {
-                    let image = try await ArtworkLoader.shared.image(at:url,pixels:pixels)
+                    let image = try await ArtworkLoader.shared.image(at:url,pixels:current.pixels)
+                    let display: Image
+                    if let layout = current.backdrop, let cg = image.cgImage,
+                       let prepared = await DetailBackdrop.shared.prepare(cg,layout:layout) {
+                        display = Image(decorative:prepared,scale:2)
+                    } else {
+                        display = Image(uiImage:image)
+                    }
                     try Task.checkCancellation()
                     withAnimation(animation) {
                         loaded = current
-                        phase = .success(Image(uiImage:image))
+                        phase = .success(display)
                     }
                 } catch {
                     guard !Task.isCancelled else { return }

@@ -75,6 +75,7 @@ struct PosterZoom: ViewModifier, Animatable {
     var headerGlass: CGRect? = nil
     var glassTop: CGFloat? = nil
     var canvas: Color = .black
+    var headerEnd: CGFloat? = nil
     var animatableData: AnimatablePair<CGFloat,CGFloat> {
         get { AnimatablePair(progress,dismissal) }
         set { progress = newValue.first; dismissal = newValue.second }
@@ -106,9 +107,13 @@ struct PosterZoom: ViewModifier, Animatable {
         openPosition * (1 - dismissal)
     }
 
+    // Retain the moving mask until the final approach. At rest let the
+    // screen itself define the corners and cover every pixel of its edges.
+    private var movingInset: CGFloat { 1 - ramp(position,0.84,1) }
+
     func body(content:Content) -> some View {
         if reduceMotion || source.isEmpty || destination.isEmpty {
-            content.clippedSurface(.rect(cornerRadius:34)).shadow(radius:16,y:8)
+            content.clipped()
                 .opacity(progress * (1 - dismissal))
         } else if origin.fromList {
             listBody(content)
@@ -132,7 +137,7 @@ struct PosterZoom: ViewModifier, Animatable {
         let visible = CGSize(width:destination.width,
                              height:targetHeight + (destination.height - targetHeight) * p)
         let startRadius: CGFloat = closing ? 20 : 16
-        let radius = (startRadius + (34 - startRadius) * p) / scale
+        let radius = (startRadius + (34 - startRadius) * p) * movingInset / scale
         let outline = CardOutline(size:visible,radius:radius)
         let dy = (source.midY - destination.midY) * (1 - p)
         let dx = closing ? 0 : (source.midX - destination.midX) * (1 - p)
@@ -146,11 +151,11 @@ struct PosterZoom: ViewModifier, Animatable {
         return content
             .compositingGroup()
             .opacity(reveal)
-            .clipShape(outline.inset(by:1))
+            .clipShape(outline.inset(by:movingInset))
             .background {
                 // Cast the shadow from a simple shape, independent of the
                 // changing artwork, glass and cast underneath the moving mask.
-                outline.inset(by:1.5).fill(canvas)
+                outline.inset(by:1.5 * movingInset).fill(canvas)
                     .shadow(color:.black.opacity(0.38 * ramp(p,0,0.7)),radius:18,y:9)
             }
             .opacity(cardAlpha)
@@ -168,7 +173,7 @@ struct PosterZoom: ViewModifier, Animatable {
         let height = source.height / initial
         let visible = CGSize(width:width + (destination.width - width) * crop,
                              height:height + (destination.height - height) * crop)
-        let radius = (origin.radius + (34 - origin.radius) * p) / scale
+        let radius = (origin.radius + (34 - origin.radius) * p) * movingInset / scale
         let outline = CardOutline(size:visible,radius:radius)
         let dy = (source.midY - destination.midY) * (1 - p)
         // On open, smoothly melt the poster into the solid canvas while expanding,
@@ -219,7 +224,8 @@ struct PosterZoom: ViewModifier, Animatable {
                         .accessibilityHidden(true)
                 }
             }
-            .clippedSurface(outline)
+            .compositingGroup()
+            .clipShape(outline.inset(by:movingInset))
             .shadow(color:.black.opacity(0.44 * ramp(p,0,0.7)),radius:18,y:9)
             .scaleEffect(scale)
             .offset(x:(source.midX - destination.midX) * (1 - p),y:dy)
@@ -231,9 +237,9 @@ struct PosterZoom: ViewModifier, Animatable {
         // the canvas; apply gentle header alignment only when returning on close.
         let lift = dismissal > 0 ? ramp(p,0.25,0.69) : 0
         let reveal = dismissal > 0 ? ramp(p,0.39,0.69) : 0
-        let headerHeight = min(destination.height,destination.width * 9 / 16)
-        let headerEnd = headerHeight / destination.height
-        let liftLimit = 1.11 + (headerEnd - 1.11) * reveal
+        let headerHeight = min(destination.height,headerEnd ?? (destination.width * 9 / 16))
+        let headerFraction = headerHeight / destination.height
+        let liftLimit = 1.11 + (headerFraction - 1.11) * reveal
         let bottom = min((destination.height + visible.height) / 2,destination.height * liftLimit)
         let shift = min(size.height * 0.338 * lift,(destination.height + visible.height) / 2 - bottom)
         let fill = max(visible.width / size.width,(visible.height - 2 * shift) / size.height)
@@ -256,6 +262,7 @@ struct PosterZoom: ViewModifier, Animatable {
 // The native material comes into focus before the canvas becomes opaque.
 struct DetailGlass: View {
     let canvas: Color
+    let depth: CGFloat
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     static func ease(_ x:CGFloat) -> CGFloat {
@@ -285,7 +292,7 @@ struct DetailGlass: View {
                 }
                 canvas.mask(Self.tintMask(header:false))
             }
-            .frame(height:proxy.size.height * 0.42)
+            .frame(height:min(depth,proxy.size.height))
             .frame(maxHeight:.infinity,alignment:.bottom)
         }
         .allowsHitTesting(false)

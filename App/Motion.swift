@@ -55,7 +55,7 @@ struct TransitionRefresh: View {
 
 enum AppLayout {
     static let margin: CGFloat = 16
-    static let actionHeight: CGFloat = 48
+    static let actionHeight = ActionBarLayout.control
     static let posterRadius: CGFloat = 16
     static let cardRadius: CGFloat = 22
 }

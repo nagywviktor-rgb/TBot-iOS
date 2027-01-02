@@ -97,7 +97,7 @@ jobs:
       - name: Test presentation logic with offline fixtures
         run: |
           MACOSX_DEPLOYMENT_TARGET=14.0 xcrun --sdk macosx swiftc -swift-version 5 -parse-as-library \
-            App/Title.swift App/Taste.swift App/AsyncWork.swift App/BrowseTravel.swift App/SearchResults.swift App/CloudModels.swift App/MiniAccount.swift App/DetailSwipe.swift App/DetailTransition.swift \
+            App/Title.swift App/Taste.swift App/AsyncWork.swift App/BrowseTravel.swift App/SearchResults.swift App/CloudModels.swift App/MiniAccount.swift App/DetailSwipe.swift App/DetailTransition.swift App/DetailBackdrop.swift \
             Tests/TasteTests.swift Tests/PresentationTests.swift Tests/DetailRendering.swift -o "$RUNNER_TEMP/presentation-tests"
           "$RUNNER_TEMP/presentation-tests"
       - uses: actions/cache/restore@v4

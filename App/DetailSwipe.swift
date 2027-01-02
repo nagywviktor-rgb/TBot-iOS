@@ -48,7 +48,7 @@ enum CloudSwipePolicy {
 import SwiftUI
 import UIKit
 
-// Track the stationary container, including the gutter outside the moving card.
+// Track the stationary container while the Details page moves.
 // Supports both horizontal right-swipe and pull-down-from-top dismissal.
 struct DetailSwipe: UIGestureRecognizerRepresentable {
     let width: CGFloat

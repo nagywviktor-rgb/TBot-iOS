@@ -174,13 +174,12 @@ struct Home: View {
     }
 
     // Both bars stay with their own screen during an interactive return.
-    private let actionBarHeight: CGFloat = 54
     private var barMotion: Animation? { reduceMotion ? nil : Motion.artwork }
 
     private func bottomBar(_ proxy:GeometryProxy,edges:BrowseEdges,forCloud:Bool) -> some View {
-        let margin = min(28,proxy.size.width * 0.064)
-        return actionBar(width:proxy.size.width - 2 * margin,forCloud:forCloud)
-            .padding(.horizontal,margin)
+        let layout = ActionBarLayout(screenWidth:proxy.size.width)
+        return actionBar(layout:layout,forCloud:forCloud)
+            .padding(.horizontal,layout.margin)
             .overlay(alignment:.bottom) {
                 if !forCloud, let notice = feedbackNotice {
                     Label {
@@ -195,7 +194,7 @@ struct Home: View {
                     .padding(.horizontal,16)
                     // Anchor to the bar before safe-area padding. The 8 pt slide
                     // leaves at least 16 pt clear, even when the message wraps.
-                    .padding(.bottom,actionBarHeight + 24)
+                    .padding(.bottom,ActionBarLayout.height + 24)
                     .allowsHitTesting(false)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with:.offset(y:8)))
                     .task(id:notice.id) {
@@ -208,10 +207,10 @@ struct Home: View {
                 }
             }
             .padding(.top,8)
-            .padding(.bottom,edges.keyboard ? 8 : 26 - edges.bottom)
+            .padding(.bottom,edges.keyboard ? 8 : ActionBarLayout.bottom - edges.bottom)
             .background {
                 ControlGuard().padding(.top,-2)
-                    .padding(.bottom,-max(0,edges.bottomExtension - 26))
+                    .padding(.bottom,-max(0,edges.bottomExtension - ActionBarLayout.bottom))
                     .ignoresSafeArea(.container,edges:[.bottom,.horizontal])
             }
             .background(alignment:.bottom) {
@@ -276,20 +275,20 @@ struct Home: View {
         homeCompact = false
     }
 
-    private func actionBar(width:CGFloat,forCloud:Bool) -> some View {
+    private func actionBar(layout:ActionBarLayout,forCloud:Bool) -> some View {
         let compact = forCloud ? cloud.compact : homeCompact
         let smallPicker = forCloud && (cloud.compact || cloudEditing || !cloud.filter.isEmpty)
-        let providerWidth = smallPicker ? 72 : max(72,min(184,width * 0.45))
-        let fieldWidth = max(48,width - (forCloud ? providerWidth : 48) - 12)
+        let providerWidth = smallPicker ? 72 : max(72,min(184,layout.width * 0.45))
+        let fieldWidth = layout.fieldWidth(trailing:forCloud ? providerWidth : AppLayout.actionHeight)
         return GlassEffectContainer(spacing:8) {
             HStack(spacing:0) {
                 searchControl(width:fieldWidth,forCloud:forCloud,compact:compact)
-                Spacer(minLength:12)
+                Spacer(minLength:ActionBarLayout.gap)
                 cloudButton(width:providerWidth,forCloud:forCloud)
             }
             .animation(reduceMotion ? nil : Motion.browse(compact:compact),value:compact)
             .animation(barMotion,value:smallPicker)
-            .frame(width:width,height:actionBarHeight)
+            .frame(width:layout.width,height:ActionBarLayout.height)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
     }
@@ -335,7 +334,7 @@ struct Home: View {
             .accessibilityLabel(Text(prompt))
             .accessibilityHidden(!compact)
         }
-        .frame(width:compact ? 48 : width,height:AppLayout.actionHeight,alignment:.leading)
+        .frame(width:compact ? AppLayout.actionHeight : width,height:AppLayout.actionHeight,alignment:.leading)
         .clipShape(Capsule())
         .glassEffect(.regular.interactive(),in:.capsule)
     }
@@ -358,7 +357,7 @@ struct Home: View {
             }
         }
         .buttonStyle(.plain)
-        .frame(width:forCloud ? width : 48,height:AppLayout.actionHeight)
+        .frame(width:forCloud ? width : AppLayout.actionHeight,height:AppLayout.actionHeight)
         .clipShape(Capsule())
         .glassEffect(.regular.interactive(),in:.capsule)
         .onGeometryChange(for:CGFloat.self) { $0.frame(in:.global).minY } action: { edge in

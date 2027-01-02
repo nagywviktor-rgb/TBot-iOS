@@ -4,6 +4,7 @@ import SwiftUI
 // even at the fractional edges of a moving mask. Compare the whole frame.
 @MainActor func checkDetailRendering() {
     checkDisclosureRendering()
+    checkFullScreenBackdrop()
     let origin = PosterOrigin()
     let paint = Color(.sRGB,white:0.3,opacity:1)
     let poster = ImageRenderer(content: paint.frame(width:64,height:96)).cgImage!
@@ -45,6 +46,65 @@ import SwiftUI
     }
     checkPosterHandoff()
     print("Detail swipe, card edges, crossfade and header checks passed.")
+}
+
+private func checkFullScreenBackdrop() {
+    let layout = DetailBackdropLayout(width:440,safeTop:62)
+    precondition(layout.top == 51 && layout.titleY == 333.5)
+    precondition(layout.height == 397.5 && layout.fade == 84)
+    let bar = ActionBarLayout(screenWidth:440)
+    let y = 956 - ActionBarLayout.bottom - (ActionBarLayout.height + ActionBarLayout.control) / 2
+    precondition(bar.margin == 28 && bar.fieldWidth() == 324 && y == 879)
+    precondition(bar.margin + bar.fieldWidth() + ActionBarLayout.gap == 364)
+    precondition(ActionBarLayout.control == 48)
+    for width: CGFloat in [320,375,390,402,430,440] {
+        let row = ActionBarLayout(screenWidth:width)
+        let used = row.fieldWidth() + ActionBarLayout.gap + ActionBarLayout.control + 2 * row.margin
+        precondition(abs(used - width) < 0.001)
+    }
+
+    // Render a wider-than-visible photo to exercise the centered crop.
+    // The first 12 source rows are the six points directly below the Island.
+    let space = CGColorSpace(name:CGColorSpace.sRGB)!
+    let format = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    func bitmap(_ width:Int, _ height:Int) -> CGContext {
+        CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:width*4,
+                  space:space,bitmapInfo:format)!
+    }
+    func render(split:Bool,lower:CGFloat) -> [UInt8] {
+        let input = bitmap(1200,693)
+        input.setFillColor(red:0,green:lower,blue:0,alpha:1)
+        input.fill(CGRect(x:0,y:0,width:1200,height:693))
+        input.setFillColor(red:1,green:1,blue:1,alpha:1)
+        input.fill(CGRect(x:0,y:681,width:1200,height:12))
+        if split {
+            input.setFillColor(red:0,green:0,blue:1,alpha:1)
+            input.fill(CGRect(x:160,y:681,width:440,height:12))
+            input.setFillColor(red:1,green:0,blue:0,alpha:1)
+            input.fill(CGRect(x:600,y:681,width:440,height:12))
+        }
+        let image = DetailBackdrop.render(input.makeImage()!,layout:layout)!
+        precondition(image.width == 880 && image.height == 795)
+        let output = bitmap(880,795)
+        output.draw(image,in:CGRect(x:0,y:0,width:880,height:795))
+        return withExtendedLifetime(output) {
+            Array(UnsafeBufferPointer(start:output.data!.assumingMemoryBound(to:UInt8.self),
+                                      count:output.bytesPerRow * output.height))
+        }
+    }
+    let white = render(split:false,lower:0)
+    let end = 102 * 880 * 4
+    precondition(white.prefix(end).allSatisfy { $0 == 255 }, "Black below must not gray the white extension")
+    let split = render(split:true,lower:0)
+    let changed = render(split:true,lower:1)
+    precondition(split.prefix(end) == changed.prefix(end), "Only the top six points should affect the blend")
+    for y in 0..<102 {
+        let left = (y*880+120)*4, right = (y*880+760)*4
+        precondition(split[left] == 0 && split[left+2] == 255)
+        precondition(split[right] == 255 && split[right+2] == 0)
+    }
+    precondition(split[(end-3520)..<end].elementsEqual(split[end..<(end+3520)]))
+    precondition(split[end+12*3520+1] == 0 && changed[end+12*3520+1] == 255)
 }
 
 // Compare the whole mask to a top-aligned reference at intermediate frames.

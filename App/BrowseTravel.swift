@@ -1,5 +1,26 @@
 import Foundation
 
+// Home is inside the safe area. Details fills the display, so its bottom
+// padding is measured directly from the physical edge.
+struct ActionBarLayout {
+    static let height: CGFloat = 54
+    static let control: CGFloat = 48
+    static let gap: CGFloat = 12
+    static let bottom: CGFloat = 26
+
+    let margin: CGFloat
+    let width: CGFloat
+
+    init(screenWidth: CGFloat) {
+        margin = min(28,screenWidth * 0.064)
+        width = max(0,screenWidth - 2 * margin)
+    }
+
+    func fieldWidth(trailing: CGFloat = Self.control) -> CGFloat {
+        max(Self.control,width - trailing - Self.gap)
+    }
+}
+
 // Both fades use the same depth. Keep the feather outside the controls and
 // anchor the lower fade to the keyboard when it replaces the home indicator.
 struct BrowseEdges {

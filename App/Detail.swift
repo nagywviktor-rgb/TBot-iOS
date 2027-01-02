@@ -29,7 +29,8 @@ private struct DetailDragLayer: ViewModifier {
         if background {
             content.opacity(bgOpacity)
         } else {
-            content.scaleEffect(scale).offset(offset)
+            content.clipShape(.rect(cornerRadius:min(34,(1 - scale) * width)))
+                .scaleEffect(scale).offset(offset)
         }
     }
 }
@@ -91,7 +92,7 @@ struct Detail: View {
     @Environment(Library.self) private var library
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo:.caption) private var castWidth:CGFloat = 112
-    @ScaledMetric(relativeTo:.largeTitle) private var titleOverlap:CGFloat = 28
+    @ScaledMetric(relativeTo:.largeTitle) private var titleOverlap:CGFloat = 64
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var progress: CGFloat = 0
     @State private var dismissal: CGFloat = 0
@@ -109,33 +110,24 @@ struct Detail: View {
     var body: some View {
         GeometryReader { screen in
             let bounds = screen.frame(in:.global)
-            let side = max(12,bounds.width * 0.03)
-            let left = max(side,safeArea.leading)
-            let right = max(side,safeArea.trailing)
-            let top = max(16,safeArea.top + 6)
-            let bottom = max(12,side)
-            let card = CGRect(x:bounds.minX + left,y:bounds.minY + top,
-                              width:max(1,bounds.width - left - right),
-                              height:max(1,bounds.height - top - bottom))
+            let artwork = DetailBackdropLayout(width:bounds.width,safeTop:safeArea.top,
+                                               overlap:titleOverlap)
             ZStack(alignment:.topLeading) {
                 AppSurface.canvas
                     .modifier(DetailBackdropFade(progress:progress,dismissal:dismissal,fastClear:origin.fromList))
-                    .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:true))
-                    .contentShape(Rectangle())
-                    .onTapGesture { close() }
-                page
-                    .frame(width:card.width,height:card.height)
+                    .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:bounds.width,height:bounds.height,background:true))
+                page(artwork)
+                    .frame(width:bounds.width,height:bounds.height)
                     .background(AppSurface.canvas)
-                    .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:card,
+                    .modifier(PosterZoom(origin:origin,source:startFrame ?? origin.rect,destination:bounds,
                                          reduceMotion:reduceMotion,progress:progress,dismissal:dismissal,
                                          headerGlass:headerGlass,glassTop:glassTop,
-                                         canvas:AppSurface.canvas))
-                    .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:card.width,height:card.height,background:false))
-                    .offset(x:left,y:top)
+                                         canvas:AppSurface.canvas,headerEnd:artwork.titleY))
+                    .modifier(DetailDragLayer(drag:$drag,axis:dragAxis,width:bounds.width,height:bounds.height,background:false))
             }
             .frame(width:bounds.width,height:bounds.height,alignment:.topLeading)
             .contentShape(Rectangle())
-            .gesture(DetailSwipe(width:card.width,height:card.height) { axis, delta in
+            .gesture(DetailSwipe(width:bounds.width,height:bounds.height) { axis, delta in
                 guard !closing, !reduceMotion else { return }
                 dragAxis = axis
                 switch axis {
@@ -190,10 +182,10 @@ struct Detail: View {
         }
     }
 
-    private var page: some View {
+    private func page(_ artwork: DetailBackdropLayout) -> some View {
         ScrollView {
             VStack(spacing:0) {
-                header
+                header(artwork)
                     .padding(.bottom,-titleOverlap)
                     .zIndex(0)
                 metadata
@@ -203,9 +195,9 @@ struct Detail: View {
                     .zIndex(1)
             }.padding(.bottom,20)
         }
-        .scrollClipDisabled() // The outer card owns the only crop, including during zoom.
+        .scrollClipDisabled()
         .scrollIndicators(.hidden)
-        .safeAreaInset(edge:.bottom,spacing:0) { actions }
+        .safeAreaInset(edge:.bottom,spacing:0) { actions(ActionBarLayout(screenWidth:artwork.width)) }
         .overlay(alignment:.top) {
             HStack {
                 Button("Back",systemImage:"chevron.left") { close() }
@@ -213,7 +205,8 @@ struct Detail: View {
                 Like(title:title)
             }
             .labelStyle(.iconOnly).buttonStyle(.glass).buttonBorderShape(.circle)
-            .controlSize(.large).padding(12)
+            .controlSize(.large)
+            .padding(.horizontal,18).padding(.top,safeArea.top + 7).padding(.bottom,12)
             .background { ControlGuard() }
         }
     }
@@ -222,6 +215,7 @@ struct Detail: View {
         VStack(spacing:15) {
             VStack(spacing:7) {
                 Text(title.name).font(.largeTitle.bold()).multilineTextAlignment(.center).textSelection(.enabled)
+                    .shadow(color:AppSurface.canvas,radius:5,y:1)
                 Text([title.caption,title.genre,title.duration].filter { !$0.isEmpty }.joined(separator:" · "))
                     .multilineTextAlignment(.center).font(.footnote.weight(.medium)).foregroundStyle(.secondary)
                 let layout = typeSize.isAccessibilitySize
@@ -254,13 +248,11 @@ struct Detail: View {
         }
     }
 
-    private var headerArtwork: some View {
+    private func headerArtwork(_ layout: DetailBackdropLayout) -> some View {
         Artwork(url:title.artwork.isEmpty ? nil : URL(string:title.artwork),pixels:1440,
-                animation:reduceMotion ? nil : PosterZoom.artworkFade) { phase in
+                animation:reduceMotion ? nil : PosterZoom.artworkFade,backdrop:layout) { phase in
             if let image = phase.image {
-                image.resizable().scaledToFill()
-                    .scaleEffect(1.005) // Cover fractional pixels at the top and sides.
-                    .transition(.opacity)
+                image.resizable().transition(.opacity)
             } else {
                 Rectangle().fill(.quaternary)
                     .overlay {
@@ -269,7 +261,7 @@ struct Detail: View {
                                 .overlay { poster.resizable().scaledToFill().blur(radius:24) }
                                 .overlay {
                                     if phase.error != nil || title.artwork.isEmpty {
-                                        poster.resizable().scaledToFit()
+                                        poster.resizable().scaledToFit().padding(.top,layout.top)
                                     }
                                 }
                         } else {
@@ -282,12 +274,9 @@ struct Detail: View {
         }
     }
 
-    private var header: some View {
-        // Reserve the same title position for loading, missing and loaded art.
-        // Only the image and its fade extend into the first line of the title.
-        Color.clear.aspectRatio(16.0/9,contentMode:.fit)
-        .padding(.bottom,titleOverlap)
-        .overlay { headerArtwork }
+    private func header(_ layout: DetailBackdropLayout) -> some View {
+        Color.clear.frame(height:layout.height)
+        .overlay { headerArtwork(layout) }
         .clipped()
         .visualEffect { [reduceMotion] content, geometry in
             // On overscroll at top, stretch upward from the bottom edge.
@@ -304,13 +293,13 @@ struct Detail: View {
                 .opacity(1 - dim)
         }
         // Keep the glass anchored to the title while the artwork moves behind it.
-        .overlay { DetailGlass(canvas:AppSurface.canvas) }
+        .overlay { DetailGlass(canvas:AppSurface.canvas,depth:layout.fade) }
         .accessibilityHidden(true)
     }
 
-    private var actions: some View {
+    private func actions(_ layout: ActionBarLayout) -> some View {
         GlassEffectContainer(spacing:8) {
-            HStack(spacing:12) {
+            HStack(spacing:ActionBarLayout.gap) {
                 Button { showSources(title) } label: {
                     Label(library.sourceAction(for:title),systemImage:"magnifyingglass")
                         .font(.headline)
@@ -318,17 +307,19 @@ struct Detail: View {
                         .frame(maxWidth:.infinity,minHeight:AppLayout.actionHeight - 16)
                 }
                 .buttonStyle(PorcelainButtonStyle())
+                .frame(width:layout.fieldWidth(),height:AppLayout.actionHeight)
                 Button(action:showCloud) {
                     Image(systemName:"icloud").font(.title3).frame(width:AppLayout.actionHeight,height:AppLayout.actionHeight).contentShape(Circle())
                 }
                 .glassEffect(.regular.interactive(),in:.circle)
                 .accessibilityLabel("Cloud")
             }
+            .frame(width:layout.width,height:ActionBarLayout.height)
             .buttonStyle(.plain)
             .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
-        .padding(.horizontal,AppLayout.margin).padding(.top,8)
-        .padding(.bottom,safeArea.bottom > 70 ? 22 : max(12,safeArea.bottom - 12))
+        .padding(.horizontal,layout.margin).padding(.top,8)
+        .padding(.bottom,ActionBarLayout.bottom)
         .background {
             ActionBarGlass().padding(.top,-40)
             ControlGuard()
