@@ -1,5 +1,33 @@
 import SwiftUI
 
+// Keep the full layout intact. The same transaction moving the next row
+// reveals the corresponding portion of this one, anchored at its top edge.
+struct DisclosureMask: Shape {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+    func path(in rect:CGRect) -> Path {
+        Path(CGRect(x:rect.minX,y:rect.minY,width:rect.width,
+                    height:rect.height * min(1,max(0,progress))))
+    }
+}
+
+private struct DisclosureReveal: ViewModifier {
+    let progress: CGFloat
+    func body(content:Content) -> some View {
+        content.clipShape(DisclosureMask(progress:progress))
+            .allowsHitTesting(progress == 1)
+    }
+}
+
+extension AnyTransition {
+    static var revealFromTop: AnyTransition {
+        .modifier(active:DisclosureReveal(progress:0),identity:DisclosureReveal(progress:1))
+    }
+}
+
 extension View {
     // Apply antialiasing once to the finished image. Clipping the backing and
     // artwork independently lets the backing color leak through curved edges.

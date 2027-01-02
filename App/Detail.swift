@@ -51,6 +51,7 @@ private struct Synopsis: View {
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
             paragraph(expanded ? nil : 4)
+                .clipped()
                 .background {
                     paragraph(nil).hidden()
                         .onGeometryChange(for:CGFloat.self) { $0.size.height } action: { fullHeight = $0 }

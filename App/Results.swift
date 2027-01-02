@@ -228,35 +228,6 @@ private struct ReleaseRow: View {
     }
 }
 
-// Measure the controls at full height throughout the animation. Only the
-// space revealed below the title changes, so text and buttons never squash.
-private struct ReleaseRevealLayout: Layout {
-    let progress: CGFloat
-
-    func sizeThatFits(proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) -> CGSize {
-        guard let child = subviews.first else { return .zero }
-        let size = child.sizeThatFits(ProposedViewSize(width:proposal.width,height:nil))
-        return CGSize(width:size.width,height:size.height * progress)
-    }
-
-    func placeSubviews(in bounds:CGRect,proposal:ProposedViewSize,subviews:Subviews,cache:inout ()) {
-        subviews.first?.place(at:bounds.origin,anchor:.topLeading,
-                              proposal:ProposedViewSize(width:bounds.width,height:nil))
-    }
-}
-
-private struct ReleaseReveal: ViewModifier, Animatable {
-    var animatableData: CGFloat
-
-    func body(content:Content) -> some View {
-        let progress = min(1,max(0,animatableData))
-        ReleaseRevealLayout(progress:progress) { content }
-            .clipped()
-            .opacity(Double(progress))
-            .allowsHitTesting(progress > 0.95)
-    }
-}
-
 private struct ReleaseSection: View {
     let heading: String
     let rows: [Release]
@@ -290,6 +261,7 @@ private struct ReleaseSection: View {
                             result(item)
                         }
                     }
+                    .clipped()
                 }
                 pagingButtons
             }
@@ -314,8 +286,7 @@ private struct ReleaseSection: View {
                 InlineReleaseActions(actions:selected,browser:browser,signIn:signIn,save:save,searchAgain:searchAgain)
                     .padding(.bottom,14)
                     .id(item.id)
-                    .transition(reduced ? AnyTransition.identity :
-                        .modifier(active:ReleaseReveal(animatableData:0),identity:ReleaseReveal(animatableData:1)))
+                    .transition(reduced ? .identity : .revealFromTop)
             }
         }
     }
@@ -502,7 +473,7 @@ struct Results: View {
                 case .miniRelease(let attempt):
                     MiniLogin(onSaved:{ pendingLinkRetry = attempt })
                 case .website(let site):
-                    VerificationSheet(site:site,term:title.name,lime:browser.lime) { pageAvailable in
+                    VerificationSheet(site:site,term:title.name,listing:browser.listing) { pageAvailable in
                         limeFallback = !pageAvailable
                         pendingRetry = site.rawValue
                         recovery = nil
@@ -639,13 +610,25 @@ struct Results: View {
                 Text("Couldn’t read the open page. Retrying LimeTorrents over the network…")
                     .font(.footnote).foregroundStyle(.secondary).padding(.bottom,10)
             }
-            ForEach(snapshot.statusRows(for:key.sources,expandedSources:expandedSources),id:\.self) { row in
-                if !row.isDetail { Divider() }
-                sourceRow(row)
+            if snapshot.expanded {
+                // Reveal the list as a single surface. Only an individual
+                // disclosure gets its own transition inside an open list.
+                VStack(spacing:0) {
+                    ForEach(snapshot.statusRows(for:key.sources,expandedSources:expandedSources),id:\.self) { row in
+                        if row.isDetail {
+                            sourceRow(row).transition(reduceMotion ? .identity : .revealFromTop)
+                        } else {
+                            Divider()
+                            sourceRow(row)
+                        }
+                    }
+                }
+                .transition(reduceMotion ? .identity : .revealFromTop)
             }
         }
         .padding(.horizontal,16)
         .background(Color(uiColor:.secondarySystemGroupedBackground),in:RoundedRectangle(cornerRadius:26))
+        .clipShape(RoundedRectangle(cornerRadius:26))
     }
 
     @ViewBuilder private func sourceRow(_ row:SourceStatusRow) -> some View {
@@ -742,12 +725,12 @@ struct Results: View {
         .background(AppSurface.canvas)
         // Keep verification mounted even when the user scrolls down.
         .safeAreaInset(edge:.top,spacing:0) {
-            if running, let page = browser.activeCheck {
+            if running, let check = browser.activeCheck {
                 VStack(spacing:6) {
-                    Text("Verifying SeedHub…").font(.subheadline.weight(.semibold))
+                    Text("Verifying \(check.title)…").font(.subheadline.weight(.semibold))
                     Text("Complete the check within 90 seconds. Search will resume automatically.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    SeedVerificationView(page:page).id(ObjectIdentifier(page))
+                    SeedVerificationView(page:check.page).id(ObjectIdentifier(check.page))
                         .frame(maxWidth:.infinity).frame(height:260)
                 }
                 .padding(.top,6).background(AppSurface.canvas)

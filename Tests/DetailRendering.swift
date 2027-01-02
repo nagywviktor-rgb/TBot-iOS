@@ -3,6 +3,7 @@ import SwiftUI
 // An opaque image should give identical pixels over either backing color,
 // even at the fractional edges of a moving mask. Compare the whole frame.
 @MainActor func checkDetailRendering() {
+    checkDisclosureRendering()
     let origin = PosterOrigin()
     let paint = Color(.sRGB,white:0.3,opacity:1)
     let poster = ImageRenderer(content: paint.frame(width:64,height:96)).cgImage!
@@ -44,6 +45,33 @@ import SwiftUI
     }
     checkPosterHandoff()
     print("Detail swipe, card edges, crossfade and header checks passed.")
+}
+
+// Compare the whole mask to a top-aligned reference at intermediate frames.
+// Even one row of pixels below the reveal would be drawn over the next item.
+@MainActor private func checkDisclosureRendering() {
+    func alpha(_ image:CGImage) -> [UInt8] {
+        let context = CGContext(data:nil,width:image.width,height:image.height,bitsPerComponent:8,
+                                bytesPerRow:image.width * 4,space:CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.draw(image,in:CGRect(x:0,y:0,width:image.width,height:image.height))
+        return withExtendedLifetime(context) {
+            let bytes = context.data!.assumingMemoryBound(to:UInt8.self)
+            return stride(from:3,to:context.bytesPerRow * image.height,by:4).map { bytes[$0] }
+        }
+    }
+    for height:CGFloat in [56,144,480] {
+        for fraction:CGFloat in [0,0.125,0.5,0.875,1,0.75,0.25,0] {
+            let row = Color.white.frame(width:64,height:height)
+                .clipShape(DisclosureMask(progress:fraction))
+            let reference = Color.white.frame(width:64,height:height * fraction)
+                .frame(width:64,height:height,alignment:.top)
+            let actual = alpha(ImageRenderer(content:row).cgImage!)
+            let expected = alpha(ImageRenderer(content:reference).cgImage!)
+            precondition(actual == expected && expected.filter { $0 > 0 }.count == Int(64 * height * fraction))
+        }
+    }
+    print("Disclosure clipping checks passed.")
 }
 
 // A dark thumbnail starts partly behind the header. Check the entire glass

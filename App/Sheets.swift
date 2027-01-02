@@ -44,7 +44,7 @@ enum SheetSurface {
 extension View {
     private func opaqueSheetSurface() -> some View {
         scrollContentBackground(.hidden)
-            .background(SheetSurface.background,ignoresSafeAreaEdges:.all)
+            .background { SheetSurface.background.ignoresSafeArea(.all) }
             .presentationBackground(SheetSurface.background)
     }
 

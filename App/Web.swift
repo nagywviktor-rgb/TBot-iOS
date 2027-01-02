@@ -139,11 +139,11 @@ private struct SeedDiagnostic {
     }
 }
 
-// When the user sees results and taps Retry, hand that listing to the next
-// matching request. Keep only the table and pagination in memory, never cookies.
-@MainActor final class LimeListing {
+// Hand a successful listing to the next matching request. Keep only the
+// table and pagination in memory, never cookies.
+@MainActor final class BrowserListing {
     weak var view: WKWebView?
-    private var listing: (path:String, html:String, expires:ContinuousClock.Instant)?
+    private var listing: (url:URL, html:String, expires:ContinuousClock.Instant)?
 
     func capture(for target:URL) async -> String? {
         guard let view, let url = view.url, SourceSite.lime.allows(url), url.path == target.path,
@@ -168,12 +168,13 @@ private struct SeedDiagnostic {
     }
 
     func stage(_ html:String?, for target:URL) {
-        listing = html.map { (target.path,$0,ContinuousClock().now.advanced(by:.seconds(20))) }
+        listing = html.map { (target,$0,ContinuousClock().now.advanced(by:.seconds(20))) }
     }
     func take(for url:URL) -> String? {
         guard let listing else { return nil }
         guard listing.expires > ContinuousClock().now else { self.listing = nil; return nil }
-        guard listing.path == url.path else { return nil }
+        guard listing.url.host == url.host, listing.url.path == url.path,
+              listing.url.query == url.query else { return nil }
         self.listing = nil
         return listing.html
     }
@@ -181,16 +182,21 @@ private struct SeedDiagnostic {
 
 private struct VerificationPage: UIViewRepresentable {
     let site: SourceSite
-    let lime: LimeListing
+    let listing: BrowserListing
     let term: String
     let home: Bool
     @Binding var failed: Bool
     @Binding var diagnostic: SeedDiagnostic
-    let onSeedReady: () -> Void
+    let onReady: () -> Void
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
         let parent: VerificationPage
         private var readyPath: String?
+        var reader: Task<Void,Never>?
         init(_ parent:VerificationPage) { self.parent = parent }
+        func webView(_ webView:WKWebView, didStartProvisionalNavigation navigation:WKNavigation!) {
+            reader?.cancel()
+            readyPath = nil
+        }
         func webView(_ webView:WKWebView, decidePolicyFor action:WKNavigationAction,
                      decisionHandler:@escaping (WKNavigationActionPolicy) -> Void) {
             let allowed = parent.site.allows(action)
@@ -212,8 +218,8 @@ private struct VerificationPage: UIViewRepresentable {
                 let http = response.response as? HTTPURLResponse
                 let check = http?.value(forHTTPHeaderField:"cf-mitigated")?.lowercased() == "challenge"
                 readyPath = nil
-                if parent.site == .seed, let http {
-                    parent.diagnostic.record(http, challenge:check)
+                if let http, parent.site == .seed || (parent.site == .torrentela && !parent.home) {
+                    if parent.site == .seed { parent.diagnostic.record(http, challenge:check) }
                     if !check, http.statusCode == 200, http.mimeType == "text/html",
                               let url = http.url, url.path == (parent.home ? "/" : parent.site.searchURL(parent.term).path) {
                         readyPath = url.path
@@ -228,7 +234,34 @@ private struct VerificationPage: UIViewRepresentable {
             guard let readyPath, let url = webView.url, parent.site.allows(url),
                   url.path == readyPath else { return }
             self.readyPath = nil
-            parent.onSeedReady()
+            if parent.site == .seed { parent.onReady(); return }
+            // Torrentela can finish loading without prompting the user.
+            // Resume only with the requested listing, never a landing page.
+            let target = parent.site.searchURL(parent.term)
+            guard parent.site == .torrentela, url.query == target.query else { return }
+            reader = Task { [weak self, weak webView] in
+                let script = #"""
+                if (document.readyState === 'loading' || !document.body) return '';
+                const tables = Array.from(document.querySelectorAll('table')).filter(table =>
+                    Array.from(table.querySelectorAll('tr td a[href]')).some(a =>
+                        a.origin === location.origin && /^\/torrent\/\d+\/[^/]+\.html$/.test(a.pathname)));
+                if (!tables.length) return /no (?:matching )?(?:torrents|results)(?: were)? found|nothing found|\b0 torrents\b/i.test(document.body.innerText) ? '0 torrents' : '';
+                const pages = document.querySelectorAll('a[href*="/all/torrents/"], .pagination, select[name]');
+                const html = [...tables, ...pages].map(node => node.outerHTML).join('');
+                return html.length <= 4194304 ? html : '';
+                """#
+                for _ in 0..<60 {
+                    guard !Task.isCancelled, let webView, webView.url == url else { return }
+                    let result = try? await webView.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.defaultClient) as? String
+                    guard !Task.isCancelled, webView.url == url else { return }
+                    if let result, !result.isEmpty, result.utf8.count <= 4 * 1024 * 1024 {
+                        self?.parent.listing.stage(result,for:target)
+                        self?.parent.onReady()
+                        return
+                    }
+                    do { try await Task.sleep(for:.milliseconds(200)) } catch { return }
+                }
+            }
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             parent.diagnostic.error = "The browser process stopped."
@@ -252,7 +285,7 @@ private struct VerificationPage: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context:Context) -> WKWebView {
         let view = SeedWebView(frame:.zero,configuration:site.configuration())
-        if site == .lime { lime.view = view }
+        if site == .lime { listing.view = view }
         view.navigationDelegate = context.coordinator
         let target = home ? URL(string:"https://\(site.host)/")! : site.searchURL(term)
         let request = URLRequest(url:target,cachePolicy:.reloadIgnoringLocalCacheData)
@@ -267,7 +300,8 @@ private struct VerificationPage: UIViewRepresentable {
     }
     func updateUIView(_ view:WKWebView,context:Context) {}
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
-        if coordinator.parent.lime.view === view { coordinator.parent.lime.view = nil }
+        coordinator.reader?.cancel()
+        if coordinator.parent.listing.view === view { coordinator.parent.listing.view = nil }
         view.navigationDelegate = nil
         (view as? SeedWebView)?.cancelPresentation()
         view.stopLoading()
@@ -277,7 +311,7 @@ private struct VerificationPage: UIViewRepresentable {
 struct VerificationSheet: View {
     let site: SourceSite
     let term: String
-    let lime: LimeListing
+    let listing: BrowserListing
     let retry: (_ pageAvailable:Bool) -> Void
     @State private var failed = false
     @State private var loadID = UUID()
@@ -304,7 +338,7 @@ struct VerificationSheet: View {
     private func finishCapture(_ id:UUID, _ html:String?) {
         guard !Task.isCancelled, captureID == id, loadID == id else { return }
         captureID = nil
-        lime.stage(html,for:site.searchURL(term))
+        listing.stage(html,for:site.searchURL(term))
         retry(html != nil)
     }
 
@@ -342,6 +376,8 @@ struct VerificationSheet: View {
                     VStack(spacing:6) {
                         if site == .seed {
                             Text("Search will resume automatically when SeedHub finishes verification.")
+                        } else if site == .torrentela && !home {
+                            Text("Search will resume when the results load.")
                         } else {
                             Text("Complete any verification on this site, then tap Retry.")
                         }
@@ -355,7 +391,7 @@ struct VerificationSheet: View {
                             }
                         }
                     }.font(.subheadline).padding()
-                    VerificationPage(site:site,lime:lime,term:term,home:home,failed:$failed,diagnostic:$diagnostic) { [loadID] in
+                    VerificationPage(site:site,listing:listing,term:term,home:home,failed:$failed,diagnostic:$diagnostic) { [loadID] in
                         if loadID == self.loadID && !stalled && !failed { resumeSearch() }
                     }.id(loadID)
                         .task(id:loadID) { [loadID] in
@@ -387,7 +423,7 @@ struct VerificationSheet: View {
         }
         .task(id:captureID) { [captureID] in
             guard let captureID else { return }
-            let html = await lime.capture(for:site.searchURL(term))
+            let html = await listing.capture(for:site.searchURL(term))
             finishCapture(captureID,html)
         }
         .task(id:captureID) { [captureID] in
@@ -473,7 +509,7 @@ struct LinkVerificationView: View {
             let scroll = page.scrollView
             guard !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating, !scroll.isZooming else { return }
             guard page.window != nil, let url = page.url,
-                  MiniSession.accepts(url) || SourceSite.seed.allows(url) else { continue }
+                  MiniSession.accepts(url) || SourceSite.seed.allows(url) || SourceSite.torrentela.allows(url) else { continue }
             let match = try? await page.callAsyncJavaScript(script,arguments:[:],in:nil,contentWorld:.defaultClient) as? String
             guard !Task.isCancelled, !expanded else { return }
             if let match, !match.isEmpty {
@@ -489,13 +525,15 @@ struct LinkVerificationView: View {
 }
 
 @MainActor @Observable final class SeedReader {
-    let lime = LimeListing()
+    let listing = BrowserListing()
     @ObservationIgnored private var jobs = [UInt64:SeedPage]()
     // Keep the first presented check in place even if another job reaches verification.
     private var checks: [(id:UInt64, title:String, resolution:Bool, page:WKWebView)] = []
     private(set) var seedIssue: String?
     func beginSeedSearch() { seedIssue = nil }
-    var activeCheck: WKWebView? { checks.first(where:{ !$0.resolution })?.page }
+    var activeCheck: (title:String, page:WKWebView)? {
+        checks.first(where:{ !$0.resolution }).map { ($0.title,$0.page) }
+    }
     var activeResolutionCheck: (title:String, page:WKWebView)? {
         checks.first(where:{ $0.resolution }).map { ($0.title,$0.page) }
     }
@@ -539,12 +577,12 @@ struct LinkVerificationView: View {
                         tbot_web_fail(id,403)
                         continue
                     }
-                    if site == .lime, let html = lime.take(for:url) {
+                    if site == .lime || site == .torrentela, let html = listing.take(for:url) {
                         tbot_web_finish(id,html)
                         continue
                     }
-                    let title = isMini ? "Mini4K" : "SeedHub"
-                    let resolution = isMini || kind == "link"
+                    let title = site?.rawValue ?? "Mini4K"
+                    let resolution = isMini || kind == "link" || (site == .torrentela && url.path.hasPrefix("/torrent/"))
                     let page = SeedPage(id:id,mode:kind,site:site,showCheck:{ [weak self] view in
                         guard let self, !checks.contains(where:{ $0.id == id }) else { return }
                         checks.append((id,title,resolution,view))
@@ -553,7 +591,7 @@ struct LinkVerificationView: View {
                     }, hideCheck:{ [weak self] in
                         self?.checks.removeAll { $0.id == id }
                     }) { [weak self] in
-                        if site == .seed || isMini { self?.checks.removeAll { $0.id == id } }
+                        self?.checks.removeAll { $0.id == id }
                         self?.jobs[id] = nil
                         tbot_web_wake()
                     }
@@ -702,9 +740,10 @@ struct LinkVerificationView: View {
         let cfBlock = http.statusCode == 403 && http.mimeType == "text/html" &&
             (http.value(forHTTPHeaderField:"Server")?.lowercased().contains("cloudflare") == true ||
              http.value(forHTTPHeaderField:"cf-ray") != nil)
-        challenge = cfMitigated || cfBlock
+        // A Cloudflare-served refusal alone doesn't imply a user check.
+        challenge = cfMitigated || (site != .torrentela && cfBlock)
         if seedSearch { diagnostic.record(http,challenge:challenge) }
-        if ((seedSearch && cfMitigated) || (isLinkCheck && challenge)) && http.mimeType == "text/html" {
+        if (((seedSearch || site == .torrentela) && cfMitigated) || (isLinkCheck && challenge)) && http.mimeType == "text/html" {
             // Hold the response before the challenge document starts. The same
             // web view stays mounted across site redirects until the job ends.
             beginCheck()

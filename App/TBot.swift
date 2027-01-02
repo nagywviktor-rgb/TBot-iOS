@@ -19,7 +19,9 @@ import SwiftUI
                 }
             }
             .background { SceneRefresh() }
-            .background(AppSurface.canvas)
+            // Only the canvas extends beneath the keyboard. Keep the controls
+            // anchored to the keyboard's safe area.
+            .background { AppSurface.canvas.ignoresSafeArea(.all) }
             .environment(pacing)
             .environment(library)
             .preferredColorScheme(appearance == "System" ? nil : (appearance == "Light" ? .light : .dark))
@@ -388,7 +390,7 @@ struct Home: View {
             }
             .animation(reduceMotion ? nil : Motion.fade,value:phase)
             .frame(maxWidth:.infinity,maxHeight:.infinity)
-            .background(AppSurface.canvas)
+            .background { AppSurface.canvas.ignoresSafeArea(.all) }
             .navigationTitle(screenTitle).navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden,for:.navigationBar)
             .scrollEdgeEffectHidden(true,for:.vertical)

@@ -257,7 +257,7 @@ impl HtmlGet {
         .await?;
         cancellation(self.signal.as_ref())?;
         let html = response.text();
-        if is_challenge(&html) {
+        if !url.starts_with(&format!("{BASE}/all/torrents/")) && is_challenge(&html) {
             return Err(CrawlError::new("blocked by an anti-bot challenge"));
         }
         if response.status >= 400 {
@@ -301,7 +301,9 @@ impl HtmlGet {
             })
             .await?;
             cancellation(self.signal.as_ref())?;
-            if super::runtime::is_challenge(&html) {
+            // The listing parser can distinguish real rows from incidental
+            // challenge strings in scripts. Detail pages have no listing.
+            if !url.starts_with(&format!("{BASE}/all/torrents/")) && is_challenge(&html) {
                 return Err(
                     CrawlError::new("Site verification challenge").code("TBOT_SOURCE_BLOCKED")
                 );

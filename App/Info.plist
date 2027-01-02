@@ -8,8 +8,8 @@
 <key>CFBundleExecutable</key><string>TBot</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleShortVersionString</key><string>1.1.35</string>
-<key>CFBundleVersion</key><string>51</string>
+<key>CFBundleShortVersionString</key><string>1.1.36</string>
+<key>CFBundleVersion</key><string>53</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
 <key>MinimumOSVersion</key><string>26.0</string>

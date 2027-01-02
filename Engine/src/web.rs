@@ -305,6 +305,7 @@ mod tests {
                 loop {
                     if let Some(json) = next() {
                         let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+                        assert_eq!(data["url"], "https://torrentela.com/all/torrents/sample.html");
                         return data["id"].as_u64().unwrap();
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;

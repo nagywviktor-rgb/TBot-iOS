@@ -270,7 +270,7 @@ struct Cloud: View {
         .animation(reduced ? nil : Motion.fade,value:waiting)
         .id(provider)
         .modifier(BrowseControls(compact:$controls.compact,enabled:!editing && controls.filter.isEmpty && !items.isEmpty))
-        .background(AppSurface.canvas)
+        .background { AppSurface.canvas.ignoresSafeArea(.all) }
         .overlay {
             if waiting { EmptyView() }
             else if !message.isEmpty && items.isEmpty {
@@ -362,7 +362,11 @@ struct Cloud: View {
         if let summary = group.stackSummary {
             let expanded = searching ? !collapsedMatches.contains(group.id) : expandedSeries.contains(group.id)
             CloudSeriesHeader(group:group,summary:summary,expanded:expanded) {
-                withAnimation(reduced ? nil : Motion.disclosure) {
+                // List owns these swipeable cells. Insert/remove the group
+                // atomically so outgoing cells can't fade over their neighbors.
+                var transaction = Transaction(animation:nil)
+                transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+                withTransaction(transaction) {
                     if searching {
                         if expanded { collapsedMatches.insert(group.id) }
                         else { collapsedMatches.remove(group.id) }
@@ -372,6 +376,7 @@ struct Cloud: View {
                     }
                 }
             }
+            .animation(reduced ? nil : Motion.disclosure,value:expanded)
             .listRowInsets(EdgeInsets(top:14,leading:18,bottom:14,trailing:18))
             if expanded {
                 ForEach(group.sections) { section in

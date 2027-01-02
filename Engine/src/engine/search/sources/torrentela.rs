@@ -121,14 +121,31 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
         }
         items.push(item);
     }
-    let text = clean(&doc.root_element().text().collect::<String>());
-    if items.is_empty()
-        && !crate::re!(
-            r"(?i)no (?:torrents|results)(?: were)? found|nothing found|(?-u:\b)0 torrents(?-u:\b)"
+    if items.is_empty() {
+        let text = doc
+            .root_element()
+            .descendants()
+            .filter_map(|node| {
+                let value = node.value().as_text()?;
+                (!node.ancestors().filter_map(ElementRef::wrap).any(|e| {
+                    matches!(e.value().name(), "head" | "script" | "style" | "template")
+                }))
+                .then_some(value.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !crate::re!(
+            r"(?i)no (?:matching )?(?:torrents|results)(?: were)? found|nothing found|(?-u:\b)0 torrents(?-u:\b)"
         )
-        .is_match(&text)
-    {
-        return Err(CrawlError::new("unrecognized Torrentela search layout"));
+        .is_match(&clean(&text))
+        {
+            if super::runtime::is_challenge(html) {
+                return Err(
+                    CrawlError::new("Site verification challenge").code("TBOT_SOURCE_BLOCKED")
+                );
+            }
+            return Err(CrawlError::new("unrecognized Torrentela search layout"));
+        }
     }
     let strip_page = |path: &str| {
         crate::re!(r"/[0-9]+\.html$")
@@ -217,7 +234,7 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
             large_page_confirmed = true;
         }
         capacity = Some(selected);
-        if largest == 0 || largest <= selected {
+        if largest <= selected || (next.is_empty() && items.len() < selected as usize) {
             continue;
         }
         let mut more = current.clone();
@@ -300,6 +317,13 @@ pub(super) async fn first_page(
         encode_uri_component(&crate::re!(r"\s+").replace_all(query, "-").to_lowercase())
     );
 
+    // WebKit should load the same page as Open Website. Follow the site's
+    // pagination and advertised larger sizes only when more rows are possible.
+    if crate::web::uses_session(SOURCE) {
+        let html = get.get(&url).await?;
+        let page = parse_torrentela_page(&html, &url).await?;
+        return Ok((url, page));
+    }
     let preferred = format!("{url}?i=250");
     let attempt = match get.get(&preferred).await {
         Ok(html) => parse_torrentela_page(&html, &preferred).await,
@@ -363,6 +387,23 @@ pub async fn resolve_magnet(
 #[cfg(test)]
 mod listing_tests {
     use super::*;
+
+    #[test]
+    fn ordinary_results_outweigh_script_markers_but_challenges_still_fail() {
+        let url = "https://torrentela.com/all/torrents/class-of-1984.html";
+        let script = "<script>const msg = 'verify you are human';</script>";
+        let rows = r#"<table><tr><td><a href="/torrent/123/example.html">Class of 1984</a></td></tr></table>"#;
+        let sizes = r#"<label>Per page<select name="i"><option value="25" selected>25</option><option value="250">250</option></select></label>"#;
+        let page = parse_sync(&format!("{script}{rows}{sizes}"), url).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.expansions.is_empty());
+        let full = parse_sync(&format!("{}{sizes}", rows.repeat(25)), url).unwrap();
+        assert_eq!(full.expansions.len(), 1);
+        assert!(parse_sync(&format!("{script}<p>0 torrents</p>"), url)
+            .unwrap().items.is_empty());
+        let check = "<title>Just a moment</title><script>const msg = '0 torrents';</script>";
+        assert!(matches!(parse_sync(check, url), Err(e) if e.code_is("TBOT_SOURCE_BLOCKED")));
+    }
 
     #[test]
     fn distinguish_listing_empty_and_blocked() {
