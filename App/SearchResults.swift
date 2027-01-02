@@ -324,7 +324,7 @@ struct ReleasePage {
 }
 
 enum SourceState: String {
-    case complete = "Completed", empty = "No results", failed = "Failed", partial = "Partial"
+    case complete = "Completed", empty = "No results", failed = "Failed"
     case timedOut = "Timed out", limited = "Rate limited", skipped = "Skipped"
     case stopped = "Stopped", searching = "Searching", queued = "Waiting", retrying = "Retrying"
 
@@ -333,33 +333,37 @@ enum SourceState: String {
         let coverage = source["coverage"] as? Object ?? [:]
         let errors = source.rows("errors").filter { $0["retrying"] as? Bool != true }
         let kind = source.str("lastErrorKind")
-        let found = (Int(source.str("found")) ?? 0) > 0
         if coverage["skipped"] as? Bool == true { self = .skipped; return }
-        if status == "failed" || status == "error" {
-            if found { self = .partial; return }
-            if kind == "rate_limited" { self = .limited; return }
-            if kind == "not_configured" { self = .skipped; return }
-        }
         switch status {
         case "waiting","queued","pending": self = .queued
         case "searching","running": self = .searching
         case "retrying": self = .retrying
         case "cancelled","canceled","stopped": self = .stopped
         case "timeout","timed_out","timedout","timed out": self = .timedOut
-        case "failed","error": self = source["timedOut"] as? Bool == true ? .timedOut : .failed
         case "skipped": self = .skipped
         case "cooldown","rate_limited": self = .limited
-        case "partial","incomplete": self = .partial
         default:
+            // A provider's listing limit is informational. A failed page or title
+            // query still matters even when another query returned usable rows.
+            let reason = coverage.str("reason")
+            let capped = reason.range(of: #"^(Torrentela|BT4G) shows up to [0-9]+ results per search, (most-seeded|biggest) first\.$"#,
+                                      options:.regularExpression) != nil
+            let incomplete = ["partial","incomplete"].contains(status)
+                || source["partial"] as? Bool == true || coverage["partial"] as? Bool == true
+            let failedPages = !coverage.rows("failedPages").isEmpty
+                || (Int(coverage.str("pagesFailed")) ?? 0) > 0 || (Int(coverage.str("failedRequests")) ?? 0) > 0
+                || (Int(coverage.str("pagesRequested")) ?? 0) > (Int(coverage.str("pagesFetched")) ?? Int.max)
             if source["timedOut"] as? Bool == true || errors.contains(where:{ $0["timedOut"] as? Bool == true }) {
                 self = .timedOut
             } else if kind == "rate_limited" {
                 self = .limited
-            } else if source["partial"] as? Bool == true || coverage["partial"] as? Bool == true {
-                self = .partial
-            } else if !errors.isEmpty || kind == "failed" {
-                self = found ? .partial : .failed
-            } else if ["completed","finished","done","success"].contains(status) {
+            } else if kind == "not_configured" {
+                self = .skipped
+            } else if ["failed","error"].contains(status) || !errors.isEmpty || kind == "failed"
+                        || (kind != "retryable" && !source.str("error").isEmpty)
+                        || failedPages || (incomplete && !capped) {
+                self = .failed
+            } else if capped || ["completed","finished","done","success"].contains(status) {
                 self = source.str("found") == "0" ? .empty : .complete
             } else {
                 self = .queued
@@ -379,7 +383,8 @@ struct SourceReport: Equatable {
     init(_ source:Object) {
         let coverage = source["coverage"] as? Object ?? [:]
         let terminal = source.rows("errors").last { $0["retrying"] as? Bool != true }
-        let message = [terminal?.str("message") ?? "",source.str("error"),source.str("skippedReason"),
+        let error = source.str("lastErrorKind") == "retryable" ? "" : source.str("error")
+        let message = [terminal?.str("message") ?? "",error,source.str("skippedReason"),
                        coverage.str("reason"),coverage.rows("failedPages").first?.str("message") ?? ""]
             .joined(separator:" ").lowercased()
         let initial = SourceState(source)
@@ -390,31 +395,31 @@ struct SourceReport: Equatable {
         // One task can report an error while another is still checking this source.
         let active = (source["activeTasks"] as? NSNumber)?.intValue ?? 0
         finished = active == 0 && ![.queued,.searching,.retrying].contains(initial)
-        guard storageFailure || [.failed,.skipped,.partial,.limited,.timedOut].contains(initial) else {
+        guard storageFailure || [.failed,.skipped,.limited,.timedOut].contains(initial) else {
             state = initial
             detail = ""
             return
         }
         // Use fixed descriptions only. A provider response may contain account data or URLs.
         let found = (Int(source.str("found")) ?? 0) > 0
-        var result = found ? SourceState.partial : initial
+        var result = initial
         let reason:String
         if storageFailure {
             let count = Int(source.str("storageFailed")) ?? 0
             reason = count == 1 ? "One result couldn’t be stored. Check free space and retry."
                 : "Some results couldn’t be stored. Check free space and retry."
-            result = found ? .partial : .failed
+            result = .failed
         } else if initial == .limited || message.contains("429") || message.contains("rate limit") {
             reason = "Too many requests. Try again later."
-            if !found { result = .limited }
+            result = .limited
         } else if message.contains("neither its api nor its website answered in time") {
             reason = "BitSearch’s API and website both timed out. Try again later."
-            if !found { result = .timedOut }
+            result = .timedOut
         } else if message.contains("bitsearch unavailable") {
             reason = "BitSearch’s API and website are unavailable. Try again later."
         } else if initial == .timedOut || ["timeout","timed out","deadline exceeded","etimedout"].contains(where:{ message.contains($0) }) {
             reason = "The source didn’t respond in time."
-            if !found { result = .timedOut }
+            result = .timedOut
         } else if message.contains("invalid alist address") {
             reason = "Enter the AList server address starting with https:// or http://."
         } else if message.contains("alist search index") {
@@ -456,10 +461,16 @@ struct SourceReport: Equatable {
             reason = "The source page didn’t load."
         } else if initial == .skipped {
             reason = source.str("lastErrorKind") == "no_keyword" ? "No suitable search term." : "This search didn’t run."
-        } else if message.contains("shows up to") {
-            reason = "This source caps results per search."
-        } else if initial == .partial {
+        } else if message.contains("request limit reached") {
+            reason = "The search reached its request limit before all pages loaded."
+        } else if message.contains("some release details") {
+            reason = "Some release details couldn’t be loaded."
+        } else if message.contains("malformed") || message.contains("unrecognized release") {
+            reason = "Some releases couldn’t be read."
+        } else if message.contains("search page unavailable") || !coverage.rows("failedPages").isEmpty {
             reason = "Some pages couldn’t be searched."
+        } else if found {
+            reason = "The search failed before it finished. Results already loaded were kept."
         } else {
             reason = "The request failed. Try Search Again."
         }

@@ -68,6 +68,23 @@ static SELECTS: Lazy<Selector> = Lazy::new(|| selector("select[name]"));
 static OPTIONS: Lazy<Selector> = Lazy::new(|| selector("option[value]"));
 static SELECTED: Lazy<Selector> = Lazy::new(|| selector("option[selected]"));
 
+// The same page can be advertised as /2.html, ?page=2 or a previous-page
+// link with a fragment. A numeric title (e.g. 1984.html) is still page one.
+fn page_address(url: &url::Url) -> (String, usize) {
+    let path = url.path();
+    let numbered = crate::re!(r"^(/all/torrents/[^/]+)/([0-9]+)\.html$").captures(path);
+    let mut number = numbered.as_ref().and_then(|m| m[2].parse().ok());
+    let root = numbered.map(|m| format!("{}.html", &m[1])).unwrap_or_else(|| path.into());
+    if let Some((_, page)) = url.query_pairs().find(|(k, _)| k == "page") {
+        number = page.parse().ok();
+    }
+    (root, number.unwrap_or(1))
+}
+
+pub(super) fn page_number(url: &str) -> usize {
+    url::Url::parse(url).map(|u| page_address(&u).1).unwrap_or(1)
+}
+
 fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
     let doc = Html::parse_document(html);
     let current =
@@ -148,26 +165,16 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
             return Err(CrawlError::new("unrecognized Torrentela search layout"));
         }
     }
-    let strip_page = |path: &str| {
-        crate::re!(r"/[0-9]+\.html$")
-            .replace(path, ".html")
-            .into_owned()
-    };
-    let root_path = strip_page(current.path());
-    let next = linked_pages(&doc, url, |next_url, _| {
-        let matching_path = strip_page(next_url.path()) == root_path;
-        let page = next_url
-            .query_pairs()
-            .find(|(k, _)| k == "page")
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default();
-        matching_path
-            && same_search(next_url, &current, &["page", "i"])
-            && (crate::re!(r"/[0-9]+\.html$").is_match(next_url.path())
-                || crate::re!(r"^[0-9]+$").is_match(&page))
+    let (root_path, number) = page_address(&current);
+    let mut next = linked_pages(&doc, url, |next_url, _| {
+        let (root, target) = page_address(next_url);
+        root == root_path && target > number
+            && same_search(next_url, &current, &["page", "i", "limit", "per_page", "results"])
     });
+    next.sort_by_key(|link| page_number(link));
+    next.dedup_by_key(|link| page_number(link));
 
-    let mut expansions = Vec::new();
+    let mut larger_url = None;
     let mut capacity: Option<i64> = None;
     let mut large_page_confirmed = false;
     for select in doc.select(&SELECTS) {
@@ -199,7 +206,7 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
                 }
             }
         }
-        if !crate::re!(r"(?i)results|per.?page|limit").is_match(&format!("{name} {label}")) {
+        if name != "i" && !crate::re!(r"(?i)results|per.?page|limit").is_match(&format!("{name} {label}")) {
             continue;
         }
         let js_number = |s: &str| crate::engine::search::util::number(Some(&json!(s)));
@@ -209,7 +216,7 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
             .filter(|v| v.fract() == 0.0 && *v > 0.0 && *v <= 9007199254740991.0)
             .map(|v| v as i64)
             .collect();
-        let largest = values.iter().copied().max().unwrap_or(0).max(0);
+        let largest = values.iter().copied().filter(|&n| n <= 250).max().unwrap_or(0);
         let selected_attr = select
             .select(&SELECTED)
             .next()
@@ -220,7 +227,7 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
             .find(|(k, _)| *k == name)
             .map(|(_, v)| v.into_owned())
             .filter(|v| !v.is_empty());
-        let selected = match from_query.or(selected_attr.clone().filter(|v| !v.is_empty())) {
+        let selected = match selected_attr.clone().filter(|v| !v.is_empty()).or(from_query) {
             Some(v) => js_number(&v),
             None => values.first().map(|v| *v as f64).unwrap_or(f64::NAN),
         };
@@ -235,7 +242,7 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
             large_page_confirmed = true;
         }
         capacity = Some(selected);
-        if largest <= selected || (next.is_empty() && items.len() < selected as usize) {
+        if number != 1 || largest <= selected || (next.is_empty() && items.len() < selected as usize) {
             continue;
         }
         let mut more = current.clone();
@@ -260,16 +267,12 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
             updated.push((name.clone(), largest.to_string()));
         }
         more.query_pairs_mut().clear().extend_pairs(updated);
-        expansions.push(indexers::Expansion {
-            url: more.to_string(),
-            capacity: selected,
-            source_count: items.len(),
-        });
+        larger_url = Some(more.to_string());
+        break;
     }
     let listing_limit = match capacity {
         Some(capacity)
             if next.is_empty()
-                && expansions.is_empty()
                 && capacity != 0
                 && items.len() as i64 >= capacity =>
         {
@@ -284,7 +287,7 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
     // the smallest advertised page size. Never infer a full page from the URL.
     large_page_confirmed |= items.is_empty()
         || (next.is_empty()
-            && expansions.is_empty()
+            && larger_url.is_none()
             && (capacity.is_some_and(|n| items.len() < n as usize)
                 || crate::re!(r"(?i)\b(?:of|total[: ]+)\s*([\d,]+)\s*(?:results|torrents)?\b")
                     .captures(&text)
@@ -293,9 +296,10 @@ fn parse_sync(html: &str, url: &str) -> CrawlResult<Page> {
     Ok(Page {
         items,
         next,
-        expansions,
+        larger_url,
         listing_limit,
         large_page_confirmed,
+        load_error: None,
     })
 }
 
@@ -364,8 +368,7 @@ pub(super) async fn first_page(
         (Err(err), Some(mut prior)) => {
             cancellation(opts.signal.as_ref())?;
             opts.budget.stop(&err);
-            prior.listing_limit =
-                Some("Page 1 saved. The alternate listing was unavailable.".into());
+            prior.load_error = Some(format!("search page unavailable ({})", err.message));
             return Ok((preferred, prior));
         }
         (Err(err), None) => return Err(err),
@@ -397,15 +400,36 @@ mod listing_tests {
         let sizes = r#"<label>Per page<select name="i"><option value="25" selected>25</option><option value="250">250</option></select></label>"#;
         let page = parse_sync(&format!("{script}{rows}{sizes}"), url).unwrap();
         assert_eq!(page.items.len(), 1);
-        assert!(page.expansions.is_empty());
+        assert!(page.larger_url.is_none());
         let full = parse_sync(&format!("{}{sizes}", rows.repeat(25)), url).unwrap();
-        assert_eq!(full.expansions.len(), 1);
+        assert_eq!(full.larger_url, Some(format!("{url}?i=250")));
         assert!(parse_sync(&format!("{script}<p>0 torrents</p>"), url)
             .unwrap()
             .items
             .is_empty());
         let check = "<title>Just a moment</title><script>const msg = '0 torrents';</script>";
         assert!(matches!(parse_sync(check, url), Err(e) if e.code_is("TBOT_SOURCE_BLOCKED")));
+    }
+
+    #[test]
+    fn respects_advertised_sizes_and_only_follows_new_pages_of_this_search() {
+        let url = "https://torrentela.com/all/torrents/1984.html";
+        let html = r#"<table><tr><td><a href="/torrent/1/a.html">Test</a></td></tr></table>
+            <select name="i"><option selected value="1">1</option>
+            <option value="250">250</option><option value="500">500</option></select>
+            <a href="/all/torrents/1984/2.html">2</a><a href="?page=2#again">2</a>
+            <a href="/all/torrents/1984/1.html">1</a><a href="?page=3">3</a>
+            <a href="https://other.invalid/all/torrents/1984/4.html">4</a>
+            <a href="?lang=es&page=5">5</a><a href="/all/torrents/other/6.html">6</a>"#;
+        let first = parse_sync(html, url).unwrap();
+        assert_eq!(first.larger_url, Some(format!("{url}?i=250")));
+        assert_eq!(first.next.len(), 2);
+        let second = parse_sync(html, &first.next[0]).unwrap();
+        assert_eq!(second.next.len(), 1);
+        assert_eq!(page_number(&second.next[0]), 3);
+        assert!(second.larger_url.is_none());
+        let ignored = parse_sync(html.split("</select>").next().unwrap(), &format!("{url}?i=250")).unwrap();
+        assert!(ignored.listing_limit.is_some());
     }
 
     #[test]

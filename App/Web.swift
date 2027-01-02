@@ -6,7 +6,6 @@ enum SourceSite: String, CaseIterable, Identifiable {
     case seed = "SeedHub", lime = "LimeTorrents", torrentela = "Torrentela"
     var id: String { rawValue }
     func searchURL(_ term:String) -> URL {
-        let slug = term.split(whereSeparator:{ $0.isWhitespace }).joined(separator:"-")
         let letters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn:"-_"))
         let path:String
         switch self {
@@ -15,7 +14,10 @@ enum SourceSite: String, CaseIterable, Identifiable {
             // Match the engine's search term for titles with a subtitle.
             let query = term.split(whereSeparator:{ $0.isWhitespace || $0 == ":" }).joined(separator:"-")
             path = "/search/all/" + (query.addingPercentEncoding(withAllowedCharacters:letters) ?? "") + "/size/1/"
-        case .torrentela: path = "/all/torrents/" + (slug.lowercased().addingPercentEncoding(withAllowedCharacters:letters) ?? "") + ".html"
+        case .torrentela:
+            let slug = term.replacingOccurrences(of:#"\s*\((19|20)[0-9]{2}\)\s*$"#,with:"",options:.regularExpression)
+                .split(whereSeparator:{ $0.isWhitespace || $0 == ":" }).joined(separator:"-")
+            path = "/all/torrents/" + (slug.lowercased().addingPercentEncoding(withAllowedCharacters:letters) ?? "") + ".html"
         }
         return URL(string:"https://\(host)" + path) ?? URL(string:"https://\(host)/")!
     }

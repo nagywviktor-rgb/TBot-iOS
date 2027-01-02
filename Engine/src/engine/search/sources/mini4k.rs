@@ -1100,9 +1100,6 @@ pub async fn search(
 fn planned_subjects(mut links: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     links.retain(|link| seen.insert(link.clone()));
-    if links.len() > 10 {
-        note_partial("Checked the first 10 matching Mini4K titles.");
-    }
     links.truncate(10);
     links
 }

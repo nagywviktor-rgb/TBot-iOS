@@ -7,7 +7,7 @@ private extension SourceState {
         case .empty: return ("minus.circle",.secondary)
         case .complete: return ("checkmark.circle.fill",.green)
         case .failed,.timedOut: return ("xmark.circle.fill",.red)
-        case .partial,.limited: return ("exclamationmark.triangle.fill",.orange)
+        case .limited: return ("exclamationmark.triangle.fill",.orange)
         case .skipped: return ("forward.end",.secondary)
         case .searching,.retrying: return ("arrow.triangle.2.circlepath",.blue)
         case .queued: return ("clock",.secondary)
@@ -661,7 +661,7 @@ struct Results: View {
                 if retrying {
                     Text("Checking this source again…")
                 } else if report?.storageFailure != true, source == SourceSite.seed.rawValue,
-                          [.failed,.partial,.timedOut].contains(state), let reason = browser.seedIssue {
+                          [.failed,.timedOut].contains(state), let reason = browser.seedIssue {
                     Text(reason)
                 } else if let detail = report?.detail, !detail.isEmpty {
                     Text(detail)
@@ -673,7 +673,7 @@ struct Results: View {
                     Text("This source didn’t finish.")
                 }
                 if !retrying && report?.storageFailure != true { SessionHint(source:source) }
-                if !running && [.failed,.partial,.timedOut,.skipped,.stopped,.limited].contains(state) {
+                if !running && [.failed,.timedOut,.skipped,.stopped,.limited].contains(state) {
                     recoveryButtons(source)
                 }
             }

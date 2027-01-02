@@ -798,7 +798,7 @@ async fn run(
             format!("SeedHub failed to load {other_failed} of {attempted} result pages, so some releases may be missing.")
         };
         report(
-            json!({ "partial": total_failed>0||listing_capped, "listingLimit":listing_capped,"eligible":eligible, "pagesRequested": attempted, "pagesFetched": attempted.saturating_sub(total_failed),
+            json!({ "partial": total_failed>0, "listingLimit":listing_capped,"eligible":eligible, "pagesRequested": attempted, "pagesFetched": attempted.saturating_sub(total_failed),
             "reason": reason }),
         );
     }

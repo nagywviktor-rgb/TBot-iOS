@@ -847,7 +847,7 @@ async fn fetch_inner(
                     continue;
                 }
                 if seen.len() >= MAX_TITLES {
-                    c.partial("Title limit reached. Some releases may be missing.");
+                    c.set_stat("listingLimit", json!(MAX_TITLES));
                     break;
                 }
                 seen.insert(movie.id);

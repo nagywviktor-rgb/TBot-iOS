@@ -171,7 +171,7 @@ pub(super) async fn search(
     }
     if let Some(report) = report {
         report(
-            json!({"pagesFetched": successes.len(), "pagesRequested": 2, "partial": skipped || more || !errors.is_empty(), "siteLimit": more,
+            json!({"pagesFetched": successes.len(), "pagesRequested": 2, "partial": skipped || !errors.is_empty(), "siteLimit": more,
             "reason": if skipped { "BitSearch skipped unrecognized release rows." } else if more || !errors.is_empty() { "API unavailable; public website fallback has limited coverage." } else { "API unavailable; public website fallback." }, "fallback": "website"}),
         );
     }

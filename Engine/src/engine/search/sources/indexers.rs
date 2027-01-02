@@ -361,16 +361,10 @@ pub(crate) fn maintenance_notice(
 pub struct Page {
     pub items: Vec<Row>,
     pub next: Vec<String>,
-    pub expansions: Vec<Expansion>,
+    pub larger_url: Option<String>,
     pub listing_limit: Option<String>,
     pub large_page_confirmed: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct Expansion {
-    pub url: String,
-    pub capacity: i64,
-    pub source_count: usize,
+    pub load_error: Option<String>,
 }
 
 fn http_status_error(response: &Resp, message: impl Into<String>) -> CrawlError {
@@ -444,9 +438,58 @@ impl CrawlState {
     }
 }
 
-struct QueuedPage {
-    url: String,
-    expansion: Option<Expansion>,
+// Keep one pagination track. Request a larger first page once, retaining the
+// original links until we know the server actually delivered more results.
+#[derive(Default)]
+struct ListingPlan {
+    queued: std::collections::BTreeMap<usize, String>,
+    visited: HashSet<usize>,
+    larger: Option<String>,
+}
+
+impl ListingPlan {
+    fn add_links(&mut self, page: &Page) {
+        for link in &page.next {
+            let number = torrentela::page_number(link);
+            if number > 1 && !self.visited.contains(&number) {
+                self.queued.entry(number).or_insert_with(|| link.clone());
+            }
+        }
+    }
+
+    fn start(url: &str, first: &Page) -> Self {
+        let mut plan = Self::default();
+        plan.add_links(first);
+        plan.larger = first.larger_url.clone().filter(|link| link != url);
+        plan
+    }
+
+    fn adopt_larger(&mut self, page: &Page, original: &HashSet<String>) -> bool {
+        let expanded = listing_keys(page);
+        if expanded.len() <= original.len() || !expanded.is_superset(original) {
+            return false;
+        }
+        // Some sites drop pagination when the page size changes. Preserve
+        // previously discovered links unless a new page sequence replaces them.
+        if !page.next.is_empty() || (page.large_page_confirmed && page.listing_limit.is_none()) {
+            self.queued.clear();
+        }
+        true
+    }
+
+    fn batch(&mut self) -> Vec<String> {
+        let mut urls = Vec::new();
+        while urls.len() < 3 {
+            let Some((number, link)) = self.queued.pop_first() else { break };
+            self.visited.insert(number);
+            urls.push(link);
+        }
+        urls
+    }
+}
+
+fn listing_keys(page: &Page) -> HashSet<String> {
+    page.items.iter().filter_map(|item| item.get("href")?.as_str().map(str::to_owned)).collect()
 }
 
 pub async fn fetch_torrentela_rows(
@@ -483,75 +526,22 @@ pub async fn fetch_torrentela_rows(
         url::Url::parse(BASE).map_err(|_| CrawlError::new(format!("Invalid URL: {BASE}")))?;
     let mut all_rows = Vec::new();
     let mut seen_items = HashSet::new();
-    let mut seen_pages: HashSet<String> = HashSet::from([first_url]);
-    let mut fingerprints: HashSet<String> = HashSet::new();
-    let mut queue: Vec<QueuedPage> = Vec::new();
-    let mut pages: Vec<Option<(Page, Option<Expansion>)>> = vec![Some((first_page, None))];
+    let mut plan = ListingPlan::start(&first_url, &first_page);
+    let original = listing_keys(&first_page);
+    let mut pages = vec![Some(first_page)];
     loop {
-        for (page, expansion) in pages.into_iter().flatten() {
+        for page in pages.into_iter().flatten() {
             cancellation(opts.signal.as_ref())?;
-            state.lock().pages_fetched += 1;
-            let mut keys: Vec<String> = page
-                .items
-                .iter()
-                .map(|item| {
-                    crate::engine::search::util::str_or_empty(runtime::first_truthy(
-                        item,
-                        &["href", "info_hash", "magnet_link", "title"],
-                    ))
-                })
-                .collect();
-            keys.sort();
-            let fingerprint = keys.join("|");
-            let repeated = !fingerprint.is_empty() && fingerprints.contains(&fingerprint);
-            if repeated && expansion.is_none() {
-                state.lock().fail(
-                    "source repeated a search page; remaining coverage could not be verified"
-                        .into(),
-                    false,
-                );
-                report();
-                continue;
-            }
-            if !fingerprint.is_empty() {
-                fingerprints.insert(fingerprint);
-            }
-            for next in &page.next {
-                if seen_pages.insert(next.clone()) {
-                    queue.push(QueuedPage {
-                        url: next.clone(),
-                        expansion: None,
-                    });
-                }
-            }
-            for more in &page.expansions {
-                if seen_pages.insert(more.url.clone()) {
-                    queue.push(QueuedPage {
-                        url: more.url.clone(),
-                        expansion: Some(more.clone()),
-                    });
-                }
-            }
-
-            if let Some(expansion) = &expansion {
-                if repeated
-                    && expansion.source_count as i64 >= expansion.capacity
-                    && page.next.is_empty()
-                {
-                    let mut s = state.lock();
-                    s.listing_limit.get_or_insert_with(|| {
-                        format!(
-                            "{SOURCE} shows up to {} results per search, most-seeded first.",
-                            expansion.capacity
-                        )
-                    });
-                    s.note("Increasing the result limit returned the same full page; the site may have ignored the larger limit".into());
-                }
-            }
-            if let Some(limit) = &page.listing_limit {
+            plan.add_links(&page);
+            {
                 let mut s = state.lock();
-                s.listing_limit = Some(limit.clone());
-                s.note(limit.clone());
+                s.pages_fetched += 1;
+                if let Some(reason) = page.load_error {
+                    s.fail(reason, true);
+                }
+                if let Some(limit) = page.listing_limit {
+                    s.listing_limit = Some(limit);
+                }
             }
             let mut candidates = Vec::new();
             for item in page.items {
@@ -593,28 +583,52 @@ pub async fn fetch_torrentela_rows(
             report();
         }
         opts.budget.check()?;
-        if queue.is_empty() {
-            break;
-        }
         cancellation(opts.signal.as_ref())?;
         let stop = state.lock().rate_limit_error.clone();
         if let Some(err) = stop {
             report();
             return Err(err);
         }
-        let take = queue.len().min(3);
-        let chunk: Vec<QueuedPage> = queue.drain(..take).collect();
-
-        pages = map_limit(chunk, 3, |task, _| {
+        if let Some(url) = plan.larger.take() {
+            let expanded = match get.get(&url).await {
+                Ok(html) => torrentela::parse_torrentela_page(&html, &url).await,
+                Err(err) => Err(err),
+            };
+            match expanded {
+                Ok(page) => {
+                    if plan.adopt_larger(&page, &original) {
+                        state.lock().listing_limit = None;
+                    }
+                    // Even a reordered listing can supply new releases.
+                    pages = vec![Some(page)];
+                    continue;
+                }
+                Err(err) if matches!(err.status, Some(400 | 404 | 422)) => {
+                    // Unsupported page size. The normal listing is still valid.
+                }
+                Err(err) => {
+                    cancellation(opts.signal.as_ref())?;
+                    opts.budget.stop(&err);
+                    state.lock().fail(format!("search page unavailable ({})", err.message), true);
+                    report();
+                    opts.budget.check()?;
+                }
+            }
+        }
+        let chunk = plan.batch();
+        if chunk.is_empty() {
+            break;
+        }
+        pages = map_limit(chunk, 3, |url, _| {
             let get = &get;
             let state = &state;
             async move {
-                let result = match get.get(&task.url).await {
-                    Ok(html) => torrentela::parse_torrentela_page(&html, &task.url).await,
+                let result = match get.get(&url).await {
+                    Ok(html) => torrentela::parse_torrentela_page(&html, &url).await,
                     Err(e) => Err(e),
                 };
                 match result {
-                    Ok(page) => Ok(Some((page, task.expansion))),
+                    Ok(page) => Ok(Some(page)),
                     Err(err) => {
                         cancellation(opts.signal.as_ref())?;
                         opts.budget.stop(&err);
@@ -891,6 +905,40 @@ pub(super) async fn resolve_detail(c: &Context, url: &str) -> CrawlResult<Row> {
 #[cfg(test)]
 mod detail_tests {
     use super::*;
+
+    #[test]
+    fn larger_listing_replaces_only_verified_page_sequences() {
+        let url = "https://torrentela.com/all/torrents/test.html";
+        let first = Page {
+            items: vec![runtime::row_of(json!({"href":"one"}))],
+            next: vec![format!("{url}?page=2"), format!("{url}?page=3")],
+            larger_url: Some(format!("{url}?i=250")),
+            ..Page::default()
+        };
+        let keys = listing_keys(&first);
+        let mut plan = ListingPlan::start(url, &first);
+        assert_eq!(plan.larger.take(), first.larger_url);
+        assert!(!plan.adopt_larger(&first, &keys));
+        assert_eq!(plan.batch(), first.next);
+        plan.add_links(&first);
+        assert!(plan.batch().is_empty());
+
+        let mut plan = ListingPlan::start(url, &first);
+        let mut bigger = first.clone();
+        bigger.items.push(runtime::row_of(json!({"href":"two"})));
+        bigger.next = vec![format!("{url}?page=2&i=250")];
+        assert!(plan.adopt_larger(&bigger, &keys));
+        plan.add_links(&bigger);
+        assert_eq!(plan.batch(), bigger.next);
+        bigger.next.clear();
+        let mut fallback = ListingPlan::start(url, &first);
+        assert!(fallback.adopt_larger(&bigger, &keys));
+        assert_eq!(fallback.batch(), first.next);
+        let mut complete = ListingPlan::start(url, &first);
+        bigger.large_page_confirmed = true;
+        assert!(complete.adopt_larger(&bigger, &keys));
+        assert!(complete.batch().is_empty());
+    }
 
     #[tokio::test]
     async fn deferred_and_cached_links_stay_on_the_verified_host() {

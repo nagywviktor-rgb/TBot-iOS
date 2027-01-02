@@ -197,6 +197,7 @@ impl Coverage {
             let reasons: Vec<Option<&Value>> = values.iter().map(|v| v.get("reason")).collect();
             json!({
                 "pagesFetched": json_num(total),
+                "failedRequests": values.iter().filter_map(|v| v["failedRequests"].as_u64()).sum::<u64>(),
                 "partial": values.iter().any(|v| v.get("partial").is_some_and(truthy)),
                 "reason": merge_reasons(&reasons),
                 "skipped": !values.is_empty() && values.iter().all(|v| v.get("skipped").is_some_and(truthy)),
@@ -416,7 +417,44 @@ pub async fn search_source(
         category,
         ..Default::default()
     };
-    run_aliases(source, queries, &coverage, &sink, log, opts).await
+    let saved = run_aliases(source, queries, &coverage, &sink, log, opts.clone()).await?;
+    if source == AdditionalSource::Torrentela {
+        let extra = capped_query(queries, &coverage.queries.lock(), opts.identity.as_ref());
+        if let Some(query) = extra {
+            // Reuse the same filter, request budget and deduplication sink.
+            return run_aliases(source, &[query], &coverage, &sink, log, opts).await;
+        }
+    }
+    Ok(saved)
+}
+
+// Only supplement successful, capped searches. Avoid repeating every alias or
+// adding the premiere year to a series, which would exclude later seasons.
+fn capped_query(
+    queries: &[String],
+    reports: &IndexMap<String, Value>,
+    identity: Option<&Value>,
+) -> Option<String> {
+    if reports.values().any(|v| v["partial"] == true) {
+        return None;
+    }
+    let title = queries.iter().find(|q| {
+        reports.get(*q).and_then(|v| v.get("listingLimit")).is_some_and(truthy)
+    })?;
+    let mut variants = Vec::new();
+    if let Some(movie) = identity.filter(|v| v["mediaType"] == "movie") {
+        let year = js_string(movie.get("year"));
+        if crate::re!(r"^(19|20)[0-9]{2}$").is_match(&year)
+            && !title.split_whitespace().any(|word| word == year)
+        {
+            variants.push(format!("{title} {year}"));
+        }
+    }
+    variants.push(squash(&title.replace('&', " and ").replace(['\'', '’'], "")));
+    variants.push(crate::re!(r"(?i)\band\b").replace_all(title, "&").into_owned());
+    variants.into_iter().find(|variant| {
+        !variant.is_empty() && !queries.iter().any(|q| q.to_lowercase() == variant.to_lowercase())
+    })
 }
 
 struct AliasAbort(Signal);
@@ -550,6 +588,22 @@ fn forget_unsaved(seen: &mut IndexMap<String, Row>, rows: &[Row]) {
 #[cfg(test)]
 mod planning_tests {
     use super::*;
+
+    #[test]
+    fn supplement_only_capped_successful_searches() {
+        let title = "Example".to_owned();
+        let terms = vec![title.clone()];
+        let movie = json!({"mediaType":"movie","year":2020});
+        let mut reports = IndexMap::new();
+        reports.insert(title.clone(), json!({"pagesFetched":1}));
+        assert_eq!(capped_query(&terms, &reports, Some(&movie)), None);
+        reports.insert(title.clone(), json!({"listingLimit":"50"}));
+        assert_eq!(capped_query(&terms, &reports, Some(&movie)).as_deref(), Some("Example 2020"));
+        assert_eq!(capped_query(&terms, &reports, Some(&json!({"mediaType":"tv","year":2020}))), None);
+        assert_eq!(capped_query(&[title.clone(), "Example 2020".into()], &reports, Some(&movie)), None);
+        reports.insert("Other".into(), json!({"partial":true}));
+        assert_eq!(capped_query(&terms, &reports, Some(&movie)), None);
+    }
 
     #[test]
     fn progressive_sources_keep_alias_order_and_imdb_fallback() {

@@ -77,7 +77,11 @@ pub async fn torrentela_page(url: &str) -> CrawlResult<String> {
     let result = load().await;
     if let Err(reason) = &result {
         if url.starts_with("https://torrentela.com/all/torrents/")
-            && matches!(reason.message.as_str(), PAGE_TIMEOUT | CONNECTION_LOST)
+            && !reason.rate_limited
+            && reason.retry_after.is_none()
+            && (matches!(reason.message.as_str(), PAGE_TIMEOUT | CONNECTION_LOST)
+                || reason.code_is("TBOT_LAYOUT")
+                || matches!(reason.status, Some(408 | 500 | 502 | 503 | 504)))
         {
             tokio::time::sleep(Duration::from_millis(RETRY_DELAY_MS)).await;
             return load().await;
@@ -223,6 +227,10 @@ mod tests {
             (listing, &[-1005, -1001][..], PAGE_TIMEOUT),
             (listing, &[-20001][..], "verification"),
             (listing, &[429][..], "429"),
+            (listing, &[403][..], "403"),
+            (listing, &[503, 200][..], "ok"),
+            (listing, &[-20002, 200][..], "ok"),
+            (listing, &[502, 504][..], "504"),
             (detail, &[-1001][..], PAGE_TIMEOUT),
         ] {
             let mut replies = replies.iter();

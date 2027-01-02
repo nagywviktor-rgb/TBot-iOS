@@ -445,7 +445,7 @@ async fn search_variant(
         {
             let mut counts = budget.lock();
             if counts.pages >= 16 || counts.bytes >= 24 * 1024 * 1024 || page > 10 {
-                note_partial("AList page limit reached.");
+                log("AList page limit reached.");
                 break;
             }
             counts.pages += 1;
